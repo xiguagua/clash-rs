@@ -45,6 +45,13 @@ pub async fn new_tcp_stream(
     iface: Option<&OutboundInterface>,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
 ) -> std::io::Result<TcpStream> {
+    if endpoint.ip().is_unspecified() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("cannot connect to unspecified address {endpoint}"),
+        ));
+    }
+
     // On Apple platforms, connect() can fail with EADDRNOTAVAIL (os error 49)
     // in two scenarios:
     //   1. TUN mode with a stale interface binding — the cached interface index
