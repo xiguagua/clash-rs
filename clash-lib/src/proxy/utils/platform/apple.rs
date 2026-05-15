@@ -4,6 +4,17 @@ use tracing::warn;
 
 use crate::app::net::OutboundInterface;
 
+/// Bind a socket to a specific network interface on Apple platforms.
+///
+/// On Apple platforms, `IP_BOUND_IF` / `IPV6_BOUND_IF` is used to bind
+/// sockets to a specific interface index. This is required when TUN mode
+/// is active to prevent routing loops (proxy traffic must exit through
+/// the physical interface, not re-enter via TUN).
+///
+/// Returns `Err(AddrNotAvailable)` when the interface index is stale
+/// (e.g. after a network change on macOS/iOS). The caller is responsible
+/// for handling this — typically by retrying without interface binding
+/// and trusting the OS routing table instead.
 pub(crate) fn must_bind_socket_on_interface(
     socket: &socket2::Socket,
     iface: &OutboundInterface,
@@ -17,30 +28,16 @@ pub(crate) fn must_bind_socket_on_interface(
         );
         return Ok(());
     }
-    let result = match family {
+    match family {
         socket2::Domain::IPV4 => {
             socket.bind_device_by_index_v4(std::num::NonZeroU32::new(index))
         }
         socket2::Domain::IPV6 => {
             socket.bind_device_by_index_v6(std::num::NonZeroU32::new(index))
         }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported socket family",
-            ));
-        }
-    };
-    result.or_else(|e| {
-        if e.kind() == io::ErrorKind::AddrNotAvailable {
-            warn!(
-                "stale interface index {index} for '{}', \
-                 falling back to default route: {e}",
-                iface.name
-            );
-            Ok(())
-        } else {
-            Err(e)
-        }
-    })
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported socket family",
+        )),
+    }
 }
