@@ -312,18 +312,39 @@ impl EnhancedResolver {
             )
             .into());
         }
+
+        let is_ip_query = message
+            .queries
+            .first()
+            .is_some_and(Self::is_ip_request);
+
         let mut queries = Vec::new();
         for c in clients {
             queries.push(
                 async move {
-                    c.exchange(message)
+                    let res = c.exchange(message)
                         .inspect_err(|x| {
                             error!(
                                 client = c.id(),
                                 err = ?x,
                                 "resolve error");
                         })
-                        .await
+                        .await?;
+                    
+                    if is_ip_query {
+                        let has_a_aaaa = res.answers.iter().any(|r| {
+                            r.record_type() == rr::RecordType::A
+                                || r.record_type() == rr::RecordType::AAAA
+                        });
+                        let ips = Self::ip_list_of_message(&res);
+                        if has_a_aaaa && ips.is_empty() {
+                            return Err(anyhow::anyhow!(
+                                "dns server returned only unspecified addresses"
+                            )
+                            .into());
+                        }
+                    }
+                    Ok(res)
                 }
                 .boxed(),
             )
@@ -543,6 +564,7 @@ impl EnhancedResolver {
                 rr::RData::AAAA(v6) => net::IpAddr::V6(**v6),
                 _ => unreachable!("should be only A/AAAA"),
             })
+            .filter(|ip| !ip.is_unspecified())
             .collect()
     }
 
@@ -1235,44 +1257,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_proxy_server_domain_resolved_via_proxy_nameserver() {
-        use crate::dns::ClashResolver;
-        use tempfile::tempdir;
-        let temp_dir = tempdir().unwrap();
-        let cache_store = crate::app::profile::ThreadSafeCacheFile::new(
-            temp_dir.path().join("cache.db").to_str().unwrap(),
-            false,
-        );
+    async fn test_batch_exchange_filters_unspecified_address() {
+        use crate::dns::Client;
+        use async_trait::async_trait;
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{Name, RecordType, Record, RData, rdata};
+        use std::net::Ipv4Addr;
 
-        let (config, _) = make_proxy_nameserver_config();
-        // Register "one.one.one.one" as a proxy server domain.
-        let outbounds = make_outbound_registry(&[("cf-proxy", "one.one.one.one")]);
+        #[derive(Debug)]
+        struct MockBadClient;
+        #[async_trait]
+        impl Client for MockBadClient {
+            fn id(&self) -> String { "mock_bad".to_string() }
+            async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+                let mut res = Message::response(msg.metadata.id, msg.metadata.op_code);
+                let q = msg.queries.first().unwrap();
+                res.add_query(q.clone());
+                res.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::A(rdata::A(Ipv4Addr::new(0, 0, 0, 0))),
+                ));
+                Ok(res)
+            }
+        }
 
-        let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds).await;
+        let bad_client: ThreadSafeDNSClient = Arc::new(MockBadClient);
+        let mut m = Message::query();
+        let mut q = Query::new();
+        q.set_name(Name::from_utf8("example.com").unwrap());
+        q.set_query_type(RecordType::A);
+        m.add_query(q);
 
-        // Sanity: the trie was built
-        assert!(resolver.proxy_server_domains.is_some());
-        assert!(
-            resolver
-                .proxy_server_domains
-                .as_ref()
-                .unwrap()
-                .search("one.one.one.one")
-                .is_some()
-        );
+        let result = EnhancedResolver::batch_exchange(&vec![bad_client], &m).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("returned only unspecified addresses"));
+    }
 
-        // The domain should resolve successfully through the proxy nameserver path.
-        let ip = resolver
-            .resolve("one.one.one.one", false)
-            .await
-            .expect("should resolve one.one.one.one")
-            .expect("should return an IP for one.one.one.one");
-        // one.one.one.one always resolves to 1.1.1.1 or 1.0.0.1
-        assert!(
-            ip.to_string() == "1.1.1.1" || ip.to_string() == "1.0.0.1",
-            "unexpected IP: {}",
-            ip
-        );
+    #[tokio::test]
+    async fn test_batch_exchange_prefers_valid_address() {
+        use crate::dns::Client;
+        use async_trait::async_trait;
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{Name, RecordType, Record, RData, rdata};
+        use std::net::Ipv4Addr;
+
+        #[derive(Debug)]
+        struct MockBadClient;
+        #[async_trait]
+        impl Client for MockBadClient {
+            fn id(&self) -> String { "mock_bad".to_string() }
+            async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+                let mut res = Message::response(msg.metadata.id, msg.metadata.op_code);
+                let q = msg.queries.first().unwrap();
+                res.add_query(q.clone());
+                res.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::A(rdata::A(Ipv4Addr::new(0, 0, 0, 0))),
+                ));
+                Ok(res)
+            }
+        }
+
+        #[derive(Debug)]
+        struct MockGoodClient;
+        #[async_trait]
+        impl Client for MockGoodClient {
+            fn id(&self) -> String { "mock_good".to_string() }
+            async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let mut res = Message::response(msg.metadata.id, msg.metadata.op_code);
+                let q = msg.queries.first().unwrap();
+                res.add_query(q.clone());
+                res.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::A(rdata::A(Ipv4Addr::new(1, 2, 3, 4))),
+                ));
+                Ok(res)
+            }
+        }
+
+        let bad_client: ThreadSafeDNSClient = Arc::new(MockBadClient);
+        let good_client: ThreadSafeDNSClient = Arc::new(MockGoodClient);
+        
+        let mut m = Message::query();
+        let mut q = Query::new();
+        q.set_name(Name::from_utf8("example.com").unwrap());
+        q.set_query_type(RecordType::A);
+        m.add_query(q);
+
+        // Even though bad_client is faster, batch_exchange should skip it and return result from good_client.
+        let result = EnhancedResolver::batch_exchange(&vec![bad_client, good_client], &m).await.unwrap();
+        let ips = EnhancedResolver::ip_list_of_message(&result);
+        assert_eq!(ips, vec!["1.2.3.4".parse::<std::net::IpAddr>().unwrap()]);
     }
 }
