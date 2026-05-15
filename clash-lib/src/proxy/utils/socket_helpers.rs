@@ -39,7 +39,7 @@ pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     s.set_nodelay(true)
 }
 
-#[instrument(skip(so_mark))]
+#[instrument(fields(endpoint = %endpoint, iface = ?iface.map(|i| &i.name)), skip(so_mark))]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
     iface: Option<&OutboundInterface>,
@@ -73,20 +73,19 @@ pub async fn new_tcp_stream(
                 socket2::Domain::IPV6,
             ),
         };
-        debug!("created tcp socket");
 
         if !cfg!(target_os = "android")
             && let Some(iface) = current_iface
         {
             match must_bind_socket_on_interface(&socket, iface, family) {
                 Ok(()) => {
-                    trace!("tcp socket bound to interface: {socket:?}");
+                    trace!("tcp socket bound to interface {}", iface.name);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
                     warn!(
-                        "bind to stale interface {} (index {}) failed: {e}, \
+                        "bind to stale interface {} (index {}) for {} failed: {e}, \
                          retrying without interface binding",
-                        iface.name, iface.index
+                        iface.name, iface.index, endpoint
                     );
                     current_iface = None;
                     continue;
@@ -109,12 +108,26 @@ pub async fn new_tcp_stream(
             TcpSocket::from_std_stream(socket.into()).connect(endpoint);
 
         match timeout(Duration::from_secs(10), connect_fut).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                if attempt > 0 {
+                    debug!(
+                        "connect to {} succeeded on attempt {}{}",
+                        endpoint,
+                        attempt + 1,
+                        current_iface
+                            .as_ref()
+                            .map(|i| format!(" using interface {}", i.name))
+                            .unwrap_or_default()
+                    );
+                }
+                return Ok(stream);
+            }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
                 if attempt == 0 {
                     warn!(
-                        "connect to {endpoint} failed with EADDRNOTAVAIL{}, \
-                         retrying — network may be transitioning",
+                        "connect to {} failed with EADDRNOTAVAIL (attempt 1/2){} — \
+                         network may be transitioning, retrying in 100ms",
+                        endpoint,
                         current_iface
                             .as_ref()
                             .map(|i| format!(" using interface {}", i.name))
@@ -126,6 +139,14 @@ pub async fn new_tcp_stream(
                     current_iface = None;
                     continue;
                 }
+                warn!(
+                    "connect to {} failed with EADDRNOTAVAIL (attempt 2/2){}, giving up",
+                    endpoint,
+                    current_iface
+                        .as_ref()
+                        .map(|i| format!(" using interface {}", i.name))
+                        .unwrap_or_default()
+                );
                 return Err(e);
             }
             Ok(Err(e)) => return Err(e),
