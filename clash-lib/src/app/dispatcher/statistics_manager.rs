@@ -276,7 +276,7 @@ impl Manager {
                 .upload_total
                 .load(std::sync::atomic::Ordering::Relaxed),
             connections,
-            memory: self.memory_usage(),
+            // memory: self.memory_usage(),
         }
     }
 

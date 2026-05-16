@@ -1301,9 +1301,6 @@ name = "clash-ffi"
 version = "0.10.5"
 dependencies = [
  "clash-lib",
- "tracing",
- "tracing-oslog",
- "tracing-subscriber",
 ]
 
 [[package]]
