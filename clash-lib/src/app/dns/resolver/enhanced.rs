@@ -312,18 +312,43 @@ impl EnhancedResolver {
             )
             .into());
         }
+
+        let q = message.queries.first();
+        let is_ip_query = q.is_some_and(Self::is_ip_request);
+        let q_type = q.map(|x| x.query_type());
+
         let mut queries = Vec::new();
         for c in clients {
             queries.push(
                 async move {
-                    c.exchange(message)
+                    let res = c.exchange(message)
                         .inspect_err(|x| {
                             error!(
                                 client = c.id(),
                                 err = ?x,
                                 "resolve error");
                         })
-                        .await
+                        .await?;
+
+                    if is_ip_query {
+                        let t = q_type.unwrap();
+                        let has_matching_record =
+                            res.answers.iter().any(|r| r.record_type() == t);
+                        let ips = Self::ip_list_of_message_by_type(&res, t);
+                        // NOTE: This also rejects intentional DNS sinkholes that return
+                        // 0.0.0.0/:: (e.g., Pi-hole). Those responses will trigger fallback
+                        // resolution or fail, which is the intended anti-poisoning behavior.
+                        if has_matching_record && ips.is_empty() {
+                            return Err(anyhow::anyhow!(
+                                "dns client {} returned only unspecified addresses for {}",
+                                c.id(),
+                                Self::domain_name_of_message(message)
+                                    .unwrap_or_else(|| "unknown".to_string()),
+                            )
+                            .into());
+                        }
+                    }
+                    Ok(res)
                 }
                 .boxed(),
             )
@@ -357,7 +382,8 @@ impl EnhancedResolver {
         m.metadata.recursion_desired = true;
 
         let result = self.exchange(&m).await?;
-        let ip_list = EnhancedResolver::ip_list_of_message(&result);
+        let ip_list =
+            EnhancedResolver::ip_list_of_message_by_type(&result, record_type);
         if ip_list.is_empty() {
             return Err(anyhow!("no record for hostname: {}", host));
         }
@@ -531,18 +557,31 @@ impl EnhancedResolver {
             .map(|x| x.name().to_ascii().trim_end_matches('.').to_owned())
     }
 
+    pub(crate) fn ip_list_of_message_by_type(
+        m: &op::Message,
+        t: rr::RecordType,
+    ) -> Vec<net::IpAddr> {
+        m.answers
+            .iter()
+            .filter(|r| r.record_type() == t)
+            .filter_map(|r| match &r.data {
+                rr::RData::A(v4) => Some(net::IpAddr::V4(**v4)),
+                rr::RData::AAAA(v6) => Some(net::IpAddr::V6(**v6)),
+                _ => None,
+            })
+            .filter(|ip| !ip.is_unspecified())
+            .collect()
+    }
+
     pub(crate) fn ip_list_of_message(m: &op::Message) -> Vec<net::IpAddr> {
         m.answers
             .iter()
-            .filter(|r| {
-                r.record_type() == rr::RecordType::A
-                    || r.record_type() == rr::RecordType::AAAA
+            .filter_map(|r| match &r.data {
+                rr::RData::A(v4) => Some(net::IpAddr::V4(**v4)),
+                rr::RData::AAAA(v6) => Some(net::IpAddr::V6(**v6)),
+                _ => None,
             })
-            .map(|r| match &r.data {
-                rr::RData::A(v4) => net::IpAddr::V4(**v4),
-                rr::RData::AAAA(v6) => net::IpAddr::V6(**v6),
-                _ => unreachable!("should be only A/AAAA"),
-            })
+            .filter(|ip| !ip.is_unspecified())
             .collect()
     }
 
@@ -1273,6 +1312,176 @@ mod tests {
             ip.to_string() == "1.1.1.1" || ip.to_string() == "1.0.0.1",
             "unexpected IP: {}",
             ip
+        );
+    }
+
+    #[tokio::test]
+    async fn test_batch_exchange_filters_unspecified_address() {
+        use crate::dns::Client;
+        use async_trait::async_trait;
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
+        use std::net::Ipv4Addr;
+
+        #[derive(Debug)]
+        struct MockBadClient;
+        #[async_trait]
+        impl Client for MockBadClient {
+            fn id(&self) -> String {
+                "mock_bad".to_string()
+            }
+            async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+                let mut res =
+                    Message::response(msg.metadata.id, msg.metadata.op_code);
+                let q = msg.queries.first().unwrap();
+                res.add_query(q.clone());
+                res.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::A(rdata::A(Ipv4Addr::new(0, 0, 0, 0))),
+                ));
+                Ok(res)
+            }
+        }
+
+        let bad_client: ThreadSafeDNSClient = Arc::new(MockBadClient);
+        let mut m = Message::query();
+        let mut q = Query::new();
+        q.set_name(Name::from_utf8("example.com").unwrap());
+        q.set_query_type(RecordType::A);
+        m.add_query(q);
+
+        let result = EnhancedResolver::batch_exchange(&vec![bad_client], &m).await;
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("returned only unspecified addresses")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_batch_exchange_prefers_valid_address() {
+        use crate::dns::Client;
+        use async_trait::async_trait;
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
+        use std::net::Ipv4Addr;
+
+        #[derive(Debug)]
+        struct MockBadClient;
+        #[async_trait]
+        impl Client for MockBadClient {
+            fn id(&self) -> String {
+                "mock_bad".to_string()
+            }
+            async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+                let mut res =
+                    Message::response(msg.metadata.id, msg.metadata.op_code);
+                let q = msg.queries.first().unwrap();
+                res.add_query(q.clone());
+                res.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::A(rdata::A(Ipv4Addr::new(0, 0, 0, 0))),
+                ));
+                Ok(res)
+            }
+        }
+
+        #[derive(Debug)]
+        struct MockGoodClient;
+        #[async_trait]
+        impl Client for MockGoodClient {
+            fn id(&self) -> String {
+                "mock_good".to_string()
+            }
+            async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let mut res =
+                    Message::response(msg.metadata.id, msg.metadata.op_code);
+                let q = msg.queries.first().unwrap();
+                res.add_query(q.clone());
+                res.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::A(rdata::A(Ipv4Addr::new(1, 2, 3, 4))),
+                ));
+                Ok(res)
+            }
+        }
+
+        let bad_client: ThreadSafeDNSClient = Arc::new(MockBadClient);
+        let good_client: ThreadSafeDNSClient = Arc::new(MockGoodClient);
+
+        let mut m = Message::query();
+        let mut q = Query::new();
+        q.set_name(Name::from_utf8("example.com").unwrap());
+        q.set_query_type(RecordType::A);
+        m.add_query(q);
+
+        // Even though bad_client is faster, batch_exchange should skip it and return result from good_client.
+        let result =
+            EnhancedResolver::batch_exchange(&vec![bad_client, good_client], &m)
+                .await
+                .unwrap();
+        let ips =
+            EnhancedResolver::ip_list_of_message_by_type(&result, RecordType::A);
+        assert_eq!(ips, vec!["1.2.3.4".parse::<std::net::IpAddr>().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn test_batch_exchange_rejects_mixed_poisoned_response() {
+        use crate::dns::Client;
+        use async_trait::async_trait;
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        #[derive(Debug)]
+        struct MockMixedClient;
+        #[async_trait]
+        impl Client for MockMixedClient {
+            fn id(&self) -> String {
+                "mock_mixed".to_string()
+            }
+            async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+                let mut res =
+                    Message::response(msg.metadata.id, msg.metadata.op_code);
+                let q = msg.queries.first().unwrap();
+                res.add_query(q.clone());
+                // Poisoned A record
+                res.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::A(rdata::A(Ipv4Addr::new(0, 0, 0, 0))),
+                ));
+                // Valid AAAA record (should not bypass poisoning check for A query)
+                res.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::AAAA(rdata::AAAA(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1))),
+                ));
+                Ok(res)
+            }
+        }
+
+        let client: ThreadSafeDNSClient = Arc::new(MockMixedClient);
+
+        let mut m = Message::query();
+        let mut q = Query::new();
+        q.set_name(Name::from_utf8("example.com").unwrap());
+        q.set_query_type(RecordType::A);
+        m.add_query(q);
+
+        let result = EnhancedResolver::batch_exchange(&vec![client], &m).await;
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("returned only unspecified addresses")
         );
     }
 }
