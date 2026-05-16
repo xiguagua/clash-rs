@@ -37,9 +37,6 @@ impl ClashResolver for SystemResolver {
         let response = tokio::net::lookup_host(format!("{host}:0"))
             .await?
             .filter_map(|x| {
-                if x.ip().is_unspecified() {
-                    return None;
-                }
                 if self.ipv6() || x.is_ipv4() {
                     Some(x.ip())
                 } else {
@@ -63,7 +60,7 @@ impl ClashResolver for SystemResolver {
         let response = tokio::net::lookup_host(format!("{host}:0"))
             .await?
             .filter_map(|ip| match ip.ip() {
-                std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+                std::net::IpAddr::V4(ip) => Some(ip),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -81,7 +78,7 @@ impl ClashResolver for SystemResolver {
         let response = tokio::net::lookup_host(format!("{host}:0"))
             .await?
             .filter_map(|x| match x.ip() {
-                std::net::IpAddr::V6(ip) if !ip.is_unspecified() => Some(ip),
+                std::net::IpAddr::V6(ip) => Some(ip),
                 _ => None,
             })
             .collect::<Vec<_>>();
