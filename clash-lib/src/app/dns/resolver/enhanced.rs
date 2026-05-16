@@ -337,9 +337,15 @@ impl EnhancedResolver {
                                 || r.record_type() == rr::RecordType::AAAA
                         });
                         let ips = Self::ip_list_of_message(&res);
+                        // NOTE: This also rejects intentional DNS sinkholes that return
+                        // 0.0.0.0/:: (e.g., Pi-hole). Those responses will trigger fallback
+                        // resolution or fail, which is the intended anti-poisoning behavior.
                         if has_a_aaaa && ips.is_empty() {
                             return Err(anyhow::anyhow!(
-                                "dns server returned only unspecified addresses"
+                                "dns client {} returned only unspecified addresses for {}",
+                                c.id(),
+                                Self::domain_name_of_message(message)
+                                    .unwrap_or_else(|| "unknown".to_string()),
                             )
                             .into());
                         }
@@ -1254,6 +1260,48 @@ mod tests {
         assert!(domains.search("vpn.example.net").is_some());
         // IP entries are inserted but DNS queries will never match them
         assert!(domains.search("1.2.3.4").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_proxy_server_domain_resolved_via_proxy_nameserver() {
+        use crate::dns::ClashResolver;
+        use tempfile::tempdir;
+        let temp_dir = tempdir().unwrap();
+        let cache_store = crate::app::profile::ThreadSafeCacheFile::new(
+            temp_dir.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+
+        let (config, _) = make_proxy_nameserver_config();
+        // Register "one.one.one.one" as a proxy server domain.
+        let outbounds = make_outbound_registry(&[("cf-proxy", "one.one.one.one")]);
+
+        let resolver =
+            EnhancedResolver::new(config, cache_store, None, outbounds).await;
+
+        // Sanity: the trie was built
+        assert!(resolver.proxy_server_domains.is_some());
+        assert!(
+            resolver
+                .proxy_server_domains
+                .as_ref()
+                .unwrap()
+                .search("one.one.one.one")
+                .is_some()
+        );
+
+        // The domain should resolve successfully through the proxy nameserver path.
+        let ip = resolver
+            .resolve("one.one.one.one", false)
+            .await
+            .expect("should resolve one.one.one.one")
+            .expect("should return an IP for one.one.one.one");
+        // one.one.one.one always resolves to 1.1.1.1 or 1.0.0.1
+        assert!(
+            ip.to_string() == "1.1.1.1" || ip.to_string() == "1.0.0.1",
+            "unexpected IP: {}",
+            ip
+        );
     }
 
     #[tokio::test]
