@@ -315,13 +315,13 @@ impl EnhancedResolver {
 
         let q = message.queries.first();
         let is_ip_query = q.is_some_and(Self::is_ip_request);
-        let q_type = q.map(|x| x.query_type());
 
         let mut queries = Vec::new();
         for c in clients {
             queries.push(
                 async move {
-                    let res = c.exchange(message)
+                    let res = c
+                        .exchange(message)
                         .inspect_err(|x| {
                             error!(
                                 client = c.id(),
@@ -331,8 +331,6 @@ impl EnhancedResolver {
                         .await?;
 
                     if is_ip_query {
-                        let t = q_type.unwrap();
-                        let _ips = Self::ip_list_of_message_by_type(&res, t);
                         // NOTE: We no longer treat "only unspecified addresses" as a hard error
                         // here to satisfy the requirement that successful responses shouldn't
                         // be treated as errors. Instead, we rely on ip_list_of_message_by_type
@@ -441,11 +439,36 @@ impl EnhancedResolver {
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
         {
-            let ips = Self::ip_list_of_message(msg);
-            let has_answers = !msg.answers.is_empty();
-            let all_unspecified = has_answers && ips.is_empty();
+            let mut has_ip_answer = false;
+            let mut has_valid_ip = false;
+            let mut has_fallback_match = false;
 
-            if !all_unspecified && !ips.iter().any(|ip| self.should_ip_fallback(ip)) {
+            for record in &msg.answers {
+                let ip = match &record.data {
+                    rr::RData::A(v4) => Some(net::IpAddr::V4(**v4)),
+                    rr::RData::AAAA(v6) => Some(net::IpAddr::V6(**v6)),
+                    _ => None,
+                };
+
+                if let Some(ip) = ip {
+                    has_ip_answer = true;
+                    if !ip.is_unspecified() {
+                        has_valid_ip = true;
+                        if self.should_ip_fallback(&ip) {
+                            has_fallback_match = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let skip_cache = if Self::is_ip_request(q) {
+                (has_ip_answer && !has_valid_ip) || has_fallback_match
+            } else {
+                has_fallback_match
+            };
+
+            if !skip_cache {
                 lru.insert(q.clone(), Ok(msg.clone()), Instant::now());
             }
         }
@@ -553,6 +576,8 @@ impl EnhancedResolver {
             .map(|x| x.name().to_ascii().trim_end_matches('.').to_owned())
     }
 
+    /// Extracts a list of IP addresses from a DNS message, filtered by record type
+    /// and excluding unspecified addresses (0.0.0.0 or ::).
     pub(crate) fn ip_list_of_message_by_type(
         m: &op::Message,
         t: rr::RecordType,
@@ -569,6 +594,8 @@ impl EnhancedResolver {
             .collect()
     }
 
+    /// Extracts all IP addresses (A and AAAA) from a DNS message,
+    /// excluding unspecified addresses (0.0.0.0 or ::).
     pub(crate) fn ip_list_of_message(m: &op::Message) -> Vec<net::IpAddr> {
         m.answers
             .iter()
@@ -1351,8 +1378,7 @@ mod tests {
         let result = EnhancedResolver::batch_exchange(&vec![bad_client], &m).await;
         assert!(result.is_ok());
         let msg = result.unwrap();
-        let ips =
-            EnhancedResolver::ip_list_of_message_by_type(&msg, RecordType::A);
+        let ips = EnhancedResolver::ip_list_of_message_by_type(&msg, RecordType::A);
         assert!(ips.is_empty());
     }
 
@@ -1475,20 +1501,19 @@ mod tests {
         let result = EnhancedResolver::batch_exchange(&vec![client], &m).await;
         assert!(result.is_ok());
         let msg = result.unwrap();
-        let ips =
-            EnhancedResolver::ip_list_of_message_by_type(&msg, RecordType::A);
+        let ips = EnhancedResolver::ip_list_of_message_by_type(&msg, RecordType::A);
         assert!(ips.is_empty());
     }
 
     #[tokio::test]
     async fn test_skip_caching_bad_results() {
-        use crate::app::dns::filters::IPNetFilter;
         use crate::app::dns::Client;
+        use crate::app::dns::filters::IPNetFilter;
         use async_trait::async_trait;
         use hickory_proto::op::{Message, Query};
         use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
-        use std::net::Ipv4Addr;
         use ipnet::IpNet;
+        use std::net::Ipv4Addr;
 
         #[derive(Debug)]
         struct MockBadIPClient;
