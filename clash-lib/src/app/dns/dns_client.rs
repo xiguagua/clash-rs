@@ -287,9 +287,8 @@ pub struct DnsClient {
 
 impl DnsClient {
     /// Rebuild the DNS stream with retries, waiting between attempts.
-    /// This is needed because iOS can temporarily return EADDRNOTAVAIL during
-    /// network transitions (Wi-Fi ↔ cellular), and the DNS client's TCP
-    /// connection must be re-established to recover.
+    /// Observed on iOS: EADDRNOTAVAIL during network transitions can break
+    /// DNS client connections; retrying gives the OS time to settle.
     async fn rebuild_with_retries(
         &self,
     ) -> anyhow::Result<(client::Client<DnsRuntimeProvider>, JoinHandle<()>)> {
