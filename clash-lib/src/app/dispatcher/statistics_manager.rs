@@ -74,7 +74,7 @@ pub struct Snapshot {
     download_total: u64,
     upload_total: u64,
     connections: Vec<TrackerInfo>,
-    memory: usize,
+    // memory: usize,
 }
 
 type ConnectionMap = HashMap<uuid::Uuid, (Tracked, Sender<()>)>;
