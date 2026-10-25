@@ -100,20 +100,27 @@ impl Router {
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&RuleEntry>) {
-        let mut sess_resolved = false;
+        // Only try to resolve the destination once per session. A failed
+        // lookup must not be retried for every subsequent rule that needs an
+        // IP: a slow/unreachable DNS backend would otherwise multiply the
+        // lookup timeout by the number of IP-CIDR/GEOIP rules (the connection
+        // then sits there until the client gives up).
+        let mut resolve_attempted = false;
 
         for r in self.rules.iter() {
             // Resolve IP when needed
             if sess.destination.is_domain()
                 && r.matcher.should_resolve_ip()
-                && !sess_resolved
-                && let Ok(Some(ip)) = self
+                && !resolve_attempted
+            {
+                resolve_attempted = true;
+                if let Ok(Some(ip)) = self
                     .dns_resolver
                     .resolve(sess.destination.domain().unwrap(), false)
                     .await
-            {
-                sess.resolved_ip = Some(ip);
-                sess_resolved = true;
+                {
+                    sess.resolved_ip = Some(ip);
+                }
             }
 
             // Lookup geo information with guard clause
