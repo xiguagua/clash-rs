@@ -22,7 +22,7 @@ use hickory_proto::{
 };
 use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{sync::RwLock, task::JoinHandle};
-use tracing::{info, instrument, trace, warn};
+use tracing::{debug, info, instrument, trace, warn};
 
 use crate::{
     Error,
@@ -591,7 +591,7 @@ impl Client for DnsClient {
                 }
                 _ => {
                     // initializing client
-                    info!("initializing dns client: {}", &self.cfg);
+                    debug!("initializing dns client: {}", &self.cfg);
                     let (client, bg) = self.rebuild_with_retries().await?;
                     inner.c.replace(client);
                     inner.bg_handle.replace(bg);

@@ -30,6 +30,15 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::{debug, error, instrument, trace, warn};
 
+/// How long to wait for the `fallback` resolvers after the main resolver's
+/// answer was rejected by `fallback-filter`.
+///
+/// The fallback list is usually made of foreign resolvers that are unreachable
+/// on censored networks. Waiting for the full client timeout (10s) in the rule
+/// matching path means every affected connection is stalled before it is even
+/// routed; the main answer is a much better outcome than that.
+const FALLBACK_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct EnhancedResolver {
     ipv6: AtomicBool,
     hosts: Option<trie::StringTrie<net::IpAddr>>,
@@ -496,25 +505,69 @@ impl EnhancedResolver {
             .await;
         }
 
-        let main_query = EnhancedResolver::batch_exchange(&self.main, message);
+        let Some(fallback) = self.fallback.as_ref() else {
+            return EnhancedResolver::batch_exchange(&self.main, message).await;
+        };
 
-        if self.fallback.is_none() {
-            return main_query.await;
+        // The main resolver is fast and (behind the GFW) usually reachable,
+        // while `fallback` frequently points at resolvers that are blocked or
+        // otherwise unreachable. Waiting for those for the full DNS timeout
+        // used to stall - and then fail - the lookup for every non-CN answer,
+        // which in turn stalled every connection that has to pass an
+        // IP-CIDR/GEOIP rule before reaching MATCH (e.g. x.com/twitter.com).
+        let main_result =
+            EnhancedResolver::batch_exchange(&self.main, message).await;
+        if self.main_answer_is_usable(&main_result) {
+            return main_result;
         }
 
-        let fallback_query = EnhancedResolver::batch_exchange(
-            self.fallback.as_ref().unwrap(),
-            message,
-        );
+        let fallback_result = tokio::time::timeout(
+            FALLBACK_QUERY_TIMEOUT,
+            EnhancedResolver::batch_exchange(fallback, message),
+        )
+        .await;
 
-        if let Ok(main_result) = main_query.await {
-            let ip_list = EnhancedResolver::ip_list_of_message(&main_result);
-            if !ip_list.is_empty() && !self.should_ip_fallback(&ip_list[0]) {
-                return Ok(main_result);
+        let fallback_result = match fallback_result {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("fallback DNS query timed out")),
+        };
+
+        match fallback_result {
+            Ok(fallback_result) => Ok(fallback_result),
+            Err(err) => {
+                // A possibly polluted main answer is still far more useful
+                // than failing the lookup outright: connections to proxied
+                // domains carry the domain name to the proxy anyway, while an
+                // error here means the connection is delayed until the client
+                // gives up (the classic x.com behaviour on a blocked fallback).
+                match main_result {
+                    Ok(main_result) => {
+                        warn!(
+                            "fallback DNS failed ({err:#}), using the main \
+                             resolver's answer for {}",
+                            EnhancedResolver::domain_name_of_message(message)
+                                .unwrap_or_else(|| "unknown".to_string())
+                        );
+                        Ok(main_result)
+                    }
+                    Err(main_err) => Err(anyhow!(
+                        "both main and fallback DNS failed: main: \
+                         {main_err:#}; fallback: {err:#}"
+                    )),
+                }
             }
         }
+    }
 
-        fallback_query.await
+    /// Whether an answer from the main resolver can be used directly, i.e. it
+    /// contains at least one address and none of them look polluted according
+    /// to `fallback-filter`.
+    fn main_answer_is_usable(&self, result: &anyhow::Result<op::Message>) -> bool {
+        let Ok(msg) = result else {
+            return false;
+        };
+        let ip_list = EnhancedResolver::ip_list_of_message(msg);
+        !ip_list.is_empty() && !ip_list.iter().any(|ip| self.should_ip_fallback(ip))
     }
 
     fn should_only_query_fallback(&self, message: &op::Message) -> bool {
@@ -1404,5 +1457,131 @@ mod tests {
 
         let matched = resolver.match_policy(&req);
         assert!(matched.is_some(), "should match policy nameserver");
+    }
+
+    /// Regression test: when `fallback-filter` rejects the main answer (which
+    /// happens for essentially every non-CN answer) and the fallback resolvers
+    /// are unreachable, the lookup must still succeed with the main answer
+    /// instead of failing. Failing here used to stall every connection whose
+    /// routing has to pass an IP-CIDR/GEOIP rule, e.g. x.com/twitter.com.
+    #[tokio::test]
+    async fn test_ip_exchange_uses_main_answer_when_fallback_fails() {
+        use crate::app::dns::filters::FallbackIPFilter;
+
+        struct AlwaysFallback;
+        impl FallbackIPFilter for AlwaysFallback {
+            fn apply(&self, _ip: &std::net::IpAddr) -> bool {
+                true
+            }
+        }
+
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.main = vec![Arc::new(MockDnsClient {
+            id: "main".to_string(),
+            ip: Some(Ipv4Addr::new(162, 159, 140, 229)),
+        }) as ThreadSafeDNSClient];
+        resolver.fallback = Some(vec![Arc::new(MockDnsClient {
+            id: "fallback".to_string(),
+            ip: None,
+        }) as ThreadSafeDNSClient]);
+        resolver.fallback_ip_filters =
+            Some(vec![Box::new(AlwaysFallback) as Box<dyn FallbackIPFilter>]);
+        resolver.lru_cache = None;
+
+        let mut msg = op::Message::query();
+        let mut query = op::Query::new();
+        query.set_name(
+            rr::Name::from_str_relaxed("x.com")
+                .unwrap()
+                .append_domain(&rr::Name::root())
+                .unwrap(),
+        );
+        query.set_query_type(rr::RecordType::A);
+        msg.add_query(query);
+
+        let answer = resolver
+            .ip_exchange(&msg)
+            .await
+            .expect("main answer must be used when fallback is down");
+        assert_eq!(
+            EnhancedResolver::ip_list_of_message(&answer),
+            vec!["162.159.140.229".parse::<std::net::IpAddr>().unwrap()]
+        );
+    }
+
+    /// The fallback resolver must not be consulted at all when the main answer
+    /// is acceptable according to `fallback-filter`.
+    #[tokio::test]
+    async fn test_ip_exchange_skips_fallback_for_usable_main_answer() {
+        struct NeverFallback;
+        impl crate::app::dns::filters::FallbackIPFilter for NeverFallback {
+            fn apply(&self, _ip: &std::net::IpAddr) -> bool {
+                false
+            }
+        }
+
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.main = vec![Arc::new(MockDnsClient {
+            id: "main".to_string(),
+            ip: Some(Ipv4Addr::new(110, 242, 69, 21)),
+        }) as ThreadSafeDNSClient];
+        resolver.fallback = Some(vec![Arc::new(MockDnsClient {
+            id: "fallback".to_string(),
+            ip: None,
+        }) as ThreadSafeDNSClient]);
+        resolver.fallback_ip_filters = Some(vec![Box::new(NeverFallback)
+            as Box<dyn crate::app::dns::filters::FallbackIPFilter>]);
+        resolver.lru_cache = None;
+
+        let mut msg = op::Message::query();
+        let mut query = op::Query::new();
+        query.set_name(
+            rr::Name::from_str_relaxed("www.baidu.com")
+                .unwrap()
+                .append_domain(&rr::Name::root())
+                .unwrap(),
+        );
+        query.set_query_type(rr::RecordType::A);
+        msg.add_query(query);
+
+        let answer = resolver
+            .ip_exchange(&msg)
+            .await
+            .expect("usable main answer should be returned directly");
+        assert_eq!(
+            EnhancedResolver::ip_list_of_message(&answer),
+            vec!["110.242.69.21".parse::<std::net::IpAddr>().unwrap()]
+        );
+    }
+
+    /// Minimal DNS client used to exercise `ip_exchange` without the network.
+    #[derive(Debug)]
+    struct MockDnsClient {
+        id: String,
+        /// `None` makes `exchange` fail, simulating an unreachable resolver.
+        ip: Option<Ipv4Addr>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dns::Client for MockDnsClient {
+        fn id(&self) -> String {
+            self.id.clone()
+        }
+
+        async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+            let Some(ip) = self.ip else {
+                return Err(anyhow::anyhow!("unreachable resolver"));
+            };
+            let q = msg.queries.first().unwrap();
+            let mut res =
+                op::Message::response(msg.metadata.id, msg.metadata.op_code);
+            res.add_query(q.clone());
+            res.add_answer(rr::Record::from_rdata(
+                q.name().clone(),
+                300,
+                rr::RData::A(rr::rdata::A(ip)),
+            ));
+            Ok(res)
+        }
     }
 }
