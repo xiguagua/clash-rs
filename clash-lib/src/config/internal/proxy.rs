@@ -405,6 +405,8 @@ pub struct OutboundTuic {
     pub reduce_rtt: Option<bool>,
     /// millis
     pub request_timeout: Option<u64>,
+    /// QUIC connection idle timeout in millis. Defaults to 30000.
+    pub idle_timeout: Option<u64>,
     pub udp_relay_mode: Option<String>,
     pub congestion_controller: Option<String>,
     /// bytes

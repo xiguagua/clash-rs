@@ -225,11 +225,24 @@ impl Handler {
         let mut quinn_config =
             QuinnConfig::new(Arc::new(QuicClientConfig::try_from(crypto)?));
         let mut transport_config = QuinnTransportConfig::default();
+        // Never let the keep-alive interval exceed the idle timeout, otherwise
+        // the connection would still be torn down between two PINGs.
+        let keep_alive_interval = opts
+            .heartbeat_interval
+            .min(opts.idle_timeout / 2)
+            .max(Duration::from_secs(1));
+
         transport_config
             .max_concurrent_bidi_streams(opts.max_open_stream)
             .max_concurrent_uni_streams(opts.max_open_stream)
             .send_window(opts.send_window)
             .stream_receive_window(opts.receive_window)
+            // TUIC "heartbeat" datagrams are unreliable and are skipped while
+            // no relay tasks are active (see `cyclical_tasks`), so they cannot
+            // be the only thing keeping an idle connection alive. A QUIC PING
+            // (this is what mihomo's KeepAlivePeriod does) is retransmitted and
+            // keeps NAT mappings and the server's idle timer alive.
+            .keep_alive_interval(Some(keep_alive_interval))
             .max_idle_timeout(Some(opts.idle_timeout.try_into().unwrap()));
         match opts.congestion_controller {
             CongestionControl::Cubic => transport_config

@@ -86,10 +86,17 @@ impl TuicConnection {
     }
 
     pub async fn handle_datagram(self: Arc<Self>, dg: Bytes) {
-        tracing::debug!("[relay] incoming datagram");
+        tracing::trace!("[relay] incoming datagram");
 
         let res = match self.inner.accept_datagram(dg) {
             Err(err) => Err(anyhow!(err)),
+            // Servers such as sing-box send TUIC heartbeat datagrams as a
+            // keep-alive. They need no reply and are expected, so don't treat
+            // them as relay errors.
+            Ok(Task::Heartbeat) => {
+                tracing::trace!("[relay] incoming heartbeat datagram");
+                Ok(())
+            }
             Ok(Task::Packet(pkt)) => match self.udp_relay_mode {
                 UdpRelayMode::Native => {
                     self.incoming_udp(pkt).await;

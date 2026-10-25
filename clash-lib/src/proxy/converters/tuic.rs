@@ -54,7 +54,13 @@ impl TryFrom<&OutboundTuic> for Handler {
             request_timeout: Duration::from_millis(
                 s.request_timeout.unwrap_or(4000),
             ),
-            idle_timeout: Duration::from_millis(s.request_timeout.unwrap_or(4000)),
+            // `request-timeout` bounds a single relay request, it has nothing
+            // to do with how long an idle QUIC connection may live. Reusing it
+            // here (4s by default) tore down the TUIC connection after every
+            // idle period, killing in-flight streams and forcing a full
+            // handshake + auth on the next request. mihomo never lowers the
+            // QUIC idle timeout like this; 30s is quinn's own default.
+            idle_timeout: Duration::from_millis(s.idle_timeout.unwrap_or(30_000)),
             congestion_controller: s
                 .congestion_controller
                 .clone()
