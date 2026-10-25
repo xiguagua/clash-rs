@@ -4,8 +4,8 @@ set -e  # Exit on errors
 set -o pipefail  # Fail pipeline if any command fails
 
 # Targets
-IOS_ARCHS=("aarch64-apple-ios" "x86_64-apple-ios" "aarch64-apple-ios-sim")
-MACOS_ARCHS=("aarch64-apple-darwin" "x86_64-apple-darwin")
+IOS_ARCHS=("aarch64-apple-ios" "aarch64-apple-ios-sim")
+MACOS_ARCHS=("aarch64-apple-darwin")
 
 # Min deploy version
 MIN_IOS_VERSION="17.0"
@@ -88,29 +88,6 @@ for target in "${TARGETS[@]}"; do
     cp "target/$target/release/lib${LIB_NAME}.a" "$OUTPUT_DIR/$target/"
 done
 
-# Ensure directories for universal binaries
-mkdir -p "$OUTPUT_DIR/ios-simulator-universal"
-if [ "$FULL_APPLE_BUILD" = "true" ]; then
-    mkdir -p "$OUTPUT_DIR/macos-universal"
-fi
-
-# Lipo operations for universal binaries
-echo "Creating universal binaries using lipo..."
-
-# iOS lipo: x86_64-apple-ios + aarch64-apple-ios-sim
-# lipo -create \
-#     "$OUTPUT_DIR/x86_64-apple-ios/lib${LIB_NAME}.a" \
-#     "$OUTPUT_DIR/aarch64-apple-ios-sim/lib${LIB_NAME}.a" \
-#     -output "$OUTPUT_DIR/ios-simulator-universal/lib${LIB_NAME}.a"
-
-if [ "$FULL_APPLE_BUILD" = "true" ]; then
-    # macOS lipo: aarch64-apple-darwin + x86_64-apple-darwin
-    lipo -create \
-        "$OUTPUT_DIR/aarch64-apple-darwin/lib${LIB_NAME}.a" \
-        "$OUTPUT_DIR/x86_64-apple-darwin/lib${LIB_NAME}.a" \
-        -output "$OUTPUT_DIR/macos-universal/lib${LIB_NAME}.a"
-fi
-
 # Create XCFramework
 echo "Creating XCFramework..."
 rm -rf "$XCFRAMEWORK_DIR"
@@ -119,7 +96,7 @@ if [ "$FULL_APPLE_BUILD" = "true" ]; then
     xcodebuild -create-xcframework \
         -library "$OUTPUT_DIR/aarch64-apple-ios/lib${LIB_NAME}.a" -headers "$HEADERS_DIR" \
         -library "$OUTPUT_DIR/aarch64-apple-ios-sim/lib${LIB_NAME}.a" -headers "$HEADERS_DIR" \
-        -library "$OUTPUT_DIR/macos-universal/lib${LIB_NAME}.a" -headers "$HEADERS_DIR" \
+        -library "$OUTPUT_DIR/aarch64-apple-darwin/lib${LIB_NAME}.a" -headers "$HEADERS_DIR" \
         -output "$XCFRAMEWORK_DIR"
 else
     xcodebuild -create-xcframework \
