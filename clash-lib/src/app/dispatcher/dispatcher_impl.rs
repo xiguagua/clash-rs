@@ -1,9 +1,7 @@
 use crate::{
     app::{
-        dispatcher::tracked::{TrackedDatagram, TrackedStream},
-        dns::ClashResolver,
-        outbound::manager::ThreadSafeOutboundManager,
-        router::ArcRouter,
+        dns::ClashResolver, net::get_interface_by_name,
+        outbound::manager::ThreadSafeOutboundManager, router::ArcRouter,
     },
     common::io::copy_bidirectional,
     config::{
@@ -11,7 +9,7 @@ use crate::{
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{
-        AnyInboundDatagram, ClientStream, datagram::UdpPacket, utils::ToCanonical,
+        AnyInboundDatagram, ProxyStream, datagram::UdpPacket, utils::ToCanonical,
     },
     session::{Session, SocksAddr},
 };
@@ -84,7 +82,7 @@ impl Dispatcher {
     pub async fn dispatch_stream(
         &self,
         mut sess: Session,
-        mut lhs: Box<dyn ClientStream>,
+        mut lhs: Box<dyn ProxyStream>,
     ) {
         let dest: SocksAddr =
             match reverse_lookup(&self.resolver, &sess.destination).await {
@@ -104,10 +102,22 @@ impl Dispatcher {
             RunMode::Direct => (PROXY_DIRECT, None),
         };
 
+        if let Some(interface) = rule.and_then(|rule| rule.interface()) {
+            match get_interface_by_name(interface) {
+                Some(iface) => sess.iface = Some(iface),
+                None => warn!(
+                    "rule-selected interface `{}` was not found; using the default \
+                     interface",
+                    interface
+                ),
+            }
+        }
+        let outbound_name = outbound_name.to_string();
+
         debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
         let mgr = self.outbound_manager.clone();
-        let handler = match mgr.get_outbound(outbound_name).await {
+        let handler = match mgr.get_outbound(&outbound_name).await {
             Some(h) => h,
             None => {
                 debug!("unknown rule: {}, fallback to direct", outbound_name);
@@ -120,13 +130,12 @@ impl Dispatcher {
             .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
             .await
         {
-            Ok(rhs) => {
+            Ok(mut rhs) => {
                 debug!("remote connection established {}", sess);
-                let rhs = TrackedStream::new(
-                    rhs,
+                rhs.install_tracking(
                     self.manager.clone(),
                     sess.clone(),
-                    rule,
+                    rule.map(|r| r.matcher()),
                 )
                 .await;
                 match copy_bidirectional(
@@ -265,7 +274,8 @@ impl Dispatcher {
 
                 // Canonicalize IPv4-mapped IPv6 addresses (e.g. SS2022 on a
                 // dual-stack socket produces ::ffff:x.x.x.x); without this
-                // new_udp_socket picks AF_INET6 with bind_addr 0.0.0.0 → EINVAL.
+                // new_udp_socket picks AF_INET6 with bind_addr 0.0.0.0 →
+                // EINVAL.
                 if let crate::session::SocksAddr::Ip(addr) = &mut packet.dst_addr {
                     *addr = addr.to_canonical();
                     sess.resolved_ip = Some(addr.ip());
@@ -285,7 +295,8 @@ impl Dispatcher {
                 // direct/mod.rs sees sess.source.is_ipv4() == false and picks
                 // bind_addr=:: while family_hint picks AF_INET for the
                 // destination — binding an AF_INET socket to [::]:0 fails with
-                // EAFNOSUPPORT (os error 97), silently dropping all UDP replies.
+                // EAFNOSUPPORT (os error 97), silently dropping all UDP
+                // replies.
                 sess.source = packet
                     .src_addr
                     .clone()
@@ -302,6 +313,16 @@ impl Dispatcher {
                     RunMode::Direct => (PROXY_DIRECT, None),
                 };
 
+                if let Some(interface) = rule.and_then(|rule| rule.interface()) {
+                    match get_interface_by_name(interface) {
+                        Some(iface) => sess.iface = Some(iface),
+                        None => warn!(
+                            "rule-selected interface `{}` was not found; using the \
+                             default interface",
+                            interface
+                        ),
+                    }
+                }
                 let outbound_name = outbound_name.to_string();
 
                 debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
@@ -344,7 +365,7 @@ impl Dispatcher {
                 {
                     None => {
                         debug!("building {} outbound datagram connecting", sess);
-                        let outbound_datagram = match handler
+                        let mut outbound_datagram = match handler
                             .connect_datagram(&sess, resolver.clone())
                             .await
                         {
@@ -357,13 +378,13 @@ impl Dispatcher {
 
                         debug!("{} outbound datagram connected", sess);
 
-                        let outbound_datagram = TrackedDatagram::new(
-                            outbound_datagram,
-                            manager.clone(),
-                            sess.clone(),
-                            rule,
-                        )
-                        .await;
+                        outbound_datagram
+                            .install_tracking(
+                                manager.clone(),
+                                sess.clone(),
+                                rule.map(|r| r.matcher()),
+                            )
+                            .await;
 
                         let (mut remote_w, mut remote_r) = outbound_datagram.split();
                         let (remote_sender, mut remote_forwarder) =
@@ -376,8 +397,10 @@ impl Dispatcher {
                         // to the logical destination (from reverse_lookup) and
                         // saves the original for src_addr restoration.
                         let rw_handle = tokio::spawn(async move {
-                            // Bound the reverse-mapping table to prevent unbounded
-                            // memory growth on long-lived sessions with many dests.
+                            // Bound the reverse-mapping table to prevent
+                            // unbounded
+                            // memory growth on long-lived sessions with many
+                            // dests.
                             const ORIG_MAP_MAX: usize = 256;
                             let mut orig_map: HashMap<SocksAddr, SocksAddr> =
                                 HashMap::new();
@@ -524,9 +547,13 @@ async fn reverse_lookup(
                     trace!("looking up fake ip: {}", socket_addr.ip());
                     let host = resolver.reverse_lookup(ip).await;
                     match host {
-                        Some(host) => (host, socket_addr.port())
-                            .try_into()
-                            .expect("must be valid domain"),
+                        Some(host) => match (host, socket_addr.port()).try_into() {
+                            Ok(d) => d,
+                            Err(e) => {
+                                error!("invalid domain from reverse lookup: {e}");
+                                return None;
+                            }
+                        },
                         None => {
                             error!("failed to reverse lookup fake ip: {}", ip);
                             return None;
@@ -538,16 +565,28 @@ async fn reverse_lookup(
             } else {
                 trace!("looking up resolve cache ip: {}", socket_addr.ip());
                 match resolver.cached_for(socket_addr.ip()).await {
-                    Some(resolved) => (resolved, socket_addr.port())
-                        .try_into()
-                        .expect("must be valid domain"),
+                    Some(resolved) => {
+                        match (resolved, socket_addr.port()).try_into() {
+                            Ok(d) => d,
+                            Err(e) => {
+                                error!("invalid domain from resolver cache: {e}");
+                                return None;
+                            }
+                        }
+                    }
                     _ => (*socket_addr).into(),
                 }
             }
         }
-        crate::session::SocksAddr::Domain(host, port) => (host.to_owned(), *port)
-            .try_into()
-            .expect("must be valid domain"),
+        crate::session::SocksAddr::Domain(host, port) => {
+            match (host.to_owned(), *port).try_into() {
+                Ok(d) => d,
+                Err(e) => {
+                    error!("invalid domain in SocksAddr: {e}");
+                    return None;
+                }
+            }
+        }
     };
     Some(dst)
 }

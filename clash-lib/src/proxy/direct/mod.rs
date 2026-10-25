@@ -5,8 +5,9 @@ pub(crate) mod datagram;
 use crate::{
     app::{
         dispatcher::{
-            BoxedChainedDatagram, BoxedChainedStream, ChainedDatagram,
-            ChainedDatagramWrapper, ChainedStream, ChainedStreamWrapper,
+            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
+            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
+            InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
     },
@@ -15,7 +16,7 @@ use crate::{
     proxy::{
         OutboundHandler,
         direct::datagram::OutboundDatagramImpl,
-        utils::{new_dual_stack_udp_socket, new_tcp_stream},
+        utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
     },
     session::Session,
 };
@@ -68,22 +69,40 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedChainedStream> {
-        let remote_ip = resolver
-            .resolve(sess.destination.host().as_str(), false)
-            .map_err(map_io_error)
-            .await?
-            .ok_or_else(|| std::io::Error::other("no dns result"))?;
+    ) -> std::io::Result<BoxedInstrumentedStream> {
+        let port = sess.destination.port();
+        let addrs: Vec<std::net::SocketAddr> =
+            if let Some(ip) = sess.destination.ip() {
+                vec![std::net::SocketAddr::new(ip, port)]
+            } else {
+                let host = sess.destination.host();
+                let ips = resolver
+                    .resolve_all(host.as_str(), false)
+                    .map_err(map_io_error)
+                    .await?;
+                if ips.is_empty() {
+                    let ip = resolver
+                        .resolve(host.as_str(), false)
+                        .map_err(map_io_error)
+                        .await?
+                        .ok_or_else(|| std::io::Error::other("no dns result"))?;
+                    vec![std::net::SocketAddr::new(ip, port)]
+                } else {
+                    ips.into_iter()
+                        .map(|ip| std::net::SocketAddr::new(ip, port))
+                        .collect()
+                }
+            };
 
-        let s = new_tcp_stream(
-            (remote_ip, sess.destination.port()).into(),
+        let s = new_tcp_stream_happy_eyeballs(
+            &addrs,
             sess.iface.as_ref(),
             #[cfg(target_os = "linux")]
             sess.so_mark,
         )
         .await?;
 
-        let s = ChainedStreamWrapper::new(s);
+        let s = InstrumentedStreamWrapper::new(s);
         s.append_to_chain(self.name()).await;
         Ok(Box::new(s))
     }
@@ -92,7 +111,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedChainedDatagram> {
+    ) -> std::io::Result<BoxedInstrumentedDatagram> {
         // The outbound socket is shared across ALL destinations from the same
         // client (keyed by src_addr only in the dispatcher). Use a dual-stack
         // socket so one socket can send to both IPv4 and IPv6 destinations
@@ -102,8 +121,9 @@ impl OutboundHandler for Handler {
             #[cfg(target_os = "linux")]
             sess.so_mark,
         )?;
-        let d =
-            ChainedDatagramWrapper::new(OutboundDatagramImpl::new(udp, resolver));
+        let d = InstrumentedDatagramWrapper::new(OutboundDatagramImpl::new(
+            udp, resolver,
+        ));
         d.append_to_chain(self.name()).await;
         Ok(Box::new(d))
     }
@@ -117,7 +137,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> std::io::Result<BoxedChainedStream> {
+    ) -> std::io::Result<BoxedInstrumentedStream> {
         let s = connector
             .connect_stream(
                 resolver,
@@ -128,7 +148,7 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        let s = ChainedStreamWrapper::new(s);
+        let s = InstrumentedStreamWrapper::new(s);
         s.append_to_chain(self.name()).await;
         Ok(Box::new(s))
     }
@@ -138,7 +158,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> std::io::Result<BoxedChainedDatagram> {
+    ) -> std::io::Result<BoxedInstrumentedDatagram> {
         let d = connector
             .connect_datagram(
                 resolver,
@@ -149,7 +169,7 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        let d = ChainedDatagramWrapper::new(d);
+        let d = InstrumentedDatagramWrapper::new(d);
         d.append_to_chain(self.name()).await;
         Ok(Box::new(d))
     }

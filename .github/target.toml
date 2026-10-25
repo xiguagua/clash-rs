@@ -47,7 +47,6 @@ target = "aarch64-unknown-linux-gnu"
 release-name = "aarch64-unknown-linux-gnu"
 tool = "cross"
 extra-args = "-F plus"
-zig = "2.17"
 
 [[target]]
 os = "ubuntu-latest"
@@ -193,14 +192,6 @@ rustflags = "-Ctarget-feature=+crt-static --cfg tokio_unstable"
 os = "ubuntu-latest"
 target = "x86_64-unknown-freebsd"
 release-name = "x86_64-unknown-freebsd"
-tool = "cross"
-extra-args = "--no-default-features -F bsd"
-skip-test = true
-
-[[target]]
-os = "ubuntu-latest"
-target = "i686-unknown-freebsd"
-release-name = "i686-unknown-freebsd"
 tool = "cross"
 extra-args = "--no-default-features -F bsd"
 skip-test = true

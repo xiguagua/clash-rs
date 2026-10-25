@@ -5,7 +5,7 @@ use crate::{
     proxy::{
         HandlerCommonOptions,
         anytls::{Handler, HandlerOptions},
-        transport::TlsClient,
+        transport::{TlsClient, TransportLayer},
     },
 };
 
@@ -65,8 +65,10 @@ impl TryFrom<&OutboundAnytls> for Handler {
                         .clone()
                         .or(Some(DEFAULT_ALPN.map(str::to_owned).to_vec())),
                     None,
-                );
-                Some(Box::new(client))
+                    s.tls_cert.as_deref(),
+                    s.tls_key.as_deref(),
+                )?;
+                Some(TransportLayer::Tls(client))
             },
             transport: None,
         }))

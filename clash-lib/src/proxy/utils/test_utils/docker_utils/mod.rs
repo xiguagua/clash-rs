@@ -1,7 +1,7 @@
 use self::docker_runner::RunAndCleanup;
 use crate::{
     app::{
-        dispatcher::{BoxedChainedDatagram, ChainedStream},
+        dispatcher::{BoxedInstrumentedDatagram, InstrumentedStream},
         remote_content_manager::ProxyManager,
     },
     proxy::{OutboundHandler, datagram::UdpPacket},
@@ -136,7 +136,7 @@ fn destination_list(gateway_ip: Option<String>) -> Vec<String> {
         debug!("gateway_ip Ip: {}", ip);
         destination_list.push(ip);
     }
-    if let Some(ip) = std::env::var("CLIENT_IP").ok() {
+    if let Ok(ip) = std::env::var("CLIENT_IP") {
         debug!("client Ip: {}", &ip);
         destination_list.insert(0, ip);
     } else {
@@ -253,7 +253,7 @@ pub async fn ping_pong_test(
         }
     });
 
-    async fn proxy_fn(stream: Box<dyn ChainedStream>) -> anyhow::Result<()> {
+    async fn proxy_fn(stream: Box<dyn InstrumentedStream>) -> anyhow::Result<()> {
         let (mut read_half, mut write_half) = split(stream);
 
         let chunk = "hello";
@@ -374,8 +374,8 @@ pub async fn ping_pong_test(
             }
         }
 
-        // Return the first connection error if available, otherwise return generic
-        // error
+        // Return the first connection error if available, otherwise return
+        // generic error
         if let Some(err) = first_error {
             Err(err)
         } else {
@@ -460,7 +460,7 @@ pub async fn ping_pong_udp_test(
     > = tokio::spawn(async move { destination_fn(rx, listener).await });
 
     async fn proxy_fn(
-        mut datagram: BoxedChainedDatagram,
+        mut datagram: BoxedInstrumentedDatagram,
         src_addr: SocksAddr,
         dst_addr: SocksAddr,
     ) -> anyhow::Result<()> {
@@ -789,18 +789,16 @@ pub async fn clash_process_e2e_throughput(
     let cfg_path = cfg_file.path().to_owned();
 
     // --- spawn clash-rs subprocess ---
-    // Pass --compatibility=false to disable compatibility mode.
-    // When enabled (default), it auto-sets `geosite = "geosite.dat"` which
-    // triggers a network download on CI when the file is absent, causing
-    // concurrent clash-rs instances to race-write the same file and corrupt it
-    // ("geosite decode failed: buffer underflow").  Tests set all required
-    // config values explicitly, so compatibility mode is not needed.
-    // Note: `--compatibility=false` (with `=`) is required for clap bool
-    // value_parser; separate args (`--compatibility false`) are misinterpreted.
+    // Compatibility mode auto-sets `geosite = "geosite.dat"` which triggers a
+    // network download on CI when the file is absent, causing concurrent
+    // clash-rs instances to race-write the same file and corrupt it
+    // ("geosite decode failed: buffer underflow"). Tests set all required
+    // config values explicitly, so compatibility mode is not needed — and
+    // since the binary now defaults `--compatibility` to false, we just omit
+    // the flag entirely.
     let mut child = tokio::process::Command::new(binary)
         .arg("-c")
         .arg(&cfg_path)
-        .arg("--compatibility=false")
         .kill_on_drop(true)
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())

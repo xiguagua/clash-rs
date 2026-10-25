@@ -1,4 +1,3 @@
-#![feature(cfg_version)]
 #![feature(ip)]
 #![feature(duration_millis_float)]
 
@@ -34,7 +33,7 @@ use crate::{
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -113,6 +112,22 @@ impl Config {
             }
             Config::Str(s) => s.parse::<def::Config>()?.try_into(),
         }
+    }
+
+    /// Like [`try_parse`] but additionally validates that the YAML source
+    /// contains no unknown top-level or `dns`-section fields, returning an
+    /// error when any unrecognised key is found.
+    ///
+    /// Enable this via the `--strict-config` CLI flag.
+    pub fn try_parse_strict(self) -> Result<InternalConfig> {
+        let yaml = match self {
+            Config::File(file) => std::fs::read_to_string(file)?,
+            Config::Str(s) => s,
+            // Def/Internal are already structured Rust values — no YAML to
+            // check for unknown fields.
+            other => return other.try_parse(),
+        };
+        def::check_unknown_fields(&yaml)?.try_into()
     }
 }
 
@@ -281,42 +296,38 @@ pub async fn start(
         config_path,
     }));
 
-    let mut api_listener: ArcRunner = Arc::new(app::api::ApiRunner::new(
+    let shared_components = Arc::new(RwLock::new(Arc::new(components)));
+
+    let mut api_runner = Arc::new(app::api::ApiRunner::new(
         controller_cfg.clone(),
         log_tx.clone(),
-        components.inbound_manager.clone(),
-        components.dispatcher.clone(),
+        shared_components.clone(),
         global_state.clone(),
-        components.dns_resolver.clone(),
-        components.outbound_manager.clone(),
-        components.statistics_manager.clone(),
-        components.cache_store.clone(),
-        components.router.clone(),
         cwd.to_string_lossy().to_string(),
         Some(shutdown_token.child_token()),
-        components.dns_listen.clone(),
-        components.dns_enabled,
     ));
 
-    // api_listener is not part of components because it requires components to be
+    // api_runner is not part of components because it requires components to be
     // initialized before it can be initialized. start it manually.
-    api_listener.run_async();
+    api_runner.run_async();
 
     {
         let mut g = global_state.lock().await;
+        let c = shared_components.read().unwrap();
         #[cfg(feature = "tun")]
         {
-            g.tunnel_runner = components.tun_runner.clone();
+            g.tunnel_runner = c.tun_runner.clone();
         }
-        g.dns_listener = components.dns_listener.clone();
+        g.dns_listener = c.dns_listener.clone();
     }
 
-    components.start_all();
+    shared_components.read().unwrap().start_all();
 
     let cwd_clone = cwd.clone();
 
     let reload_token = shutdown_token.child_token();
     tokio::spawn(async move {
+        let mut current_controller_cfg = controller_cfg;
         // Listen for config reload signal and reload config
         while let Some((config, done)) = reload_rx.recv().await {
             info!("reloading config");
@@ -328,51 +339,50 @@ pub async fn start(
                 }
             };
 
-            let controller_cfg = config.general.controller.clone();
+            let new_controller_cfg = config.general.controller.clone();
 
             let new_components =
-                create_components(cwd_clone.clone(), config).await?;
+                match create_components(cwd_clone.clone(), config).await {
+                    Ok(c) => Arc::new(c),
+                    Err(e) => {
+                        error!("failed to reload config: {}", e);
+                        continue;
+                    }
+                };
+
+            let old_components = shared_components.read().unwrap().clone();
+
+            old_components.stop_all().await;
+            new_components.start_all();
+            tokio::task::yield_now().await;
+            *shared_components.write().unwrap() = new_components.clone();
+            {
+                let mut g = global_state.lock().await;
+                #[cfg(feature = "tun")]
+                {
+                    g.tunnel_runner = new_components.tun_runner.clone();
+                }
+                g.dns_listener = new_components.dns_listener.clone();
+            }
+
+            if new_controller_cfg != current_controller_cfg {
+                info!("controller config changed, restarting API server");
+                api_runner.shutdown();
+                let _ = api_runner.join().await;
+                let new_api_runner = Arc::new(app::api::ApiRunner::new(
+                    new_controller_cfg.clone(),
+                    log_tx.clone(),
+                    shared_components.clone(),
+                    global_state.clone(),
+                    cwd_clone.to_string_lossy().to_string(),
+                    Some(reload_token.child_token()),
+                ));
+                new_api_runner.run_async();
+                api_runner = new_api_runner;
+                current_controller_cfg = new_controller_cfg;
+            }
 
             let _ = done.send(());
-
-            components.stop_all();
-            new_components.start_all();
-
-            // TODO: every reload is causing the API server to restart, we should
-            // make the API server reloadable instead of restarting it.
-            // maybe adding APIs to replace components
-            // and only recreate the listeners when necessary (e.g. when the listen
-            // address or port is changed)
-            let new_api_listener: ArcRunner = Arc::new(app::api::ApiRunner::new(
-                controller_cfg,
-                log_tx.clone(),
-                new_components.inbound_manager.clone(),
-                new_components.dispatcher.clone(),
-                global_state.clone(),
-                new_components.dns_resolver.clone(),
-                new_components.outbound_manager.clone(),
-                new_components.statistics_manager.clone(),
-                new_components.cache_store.clone(),
-                new_components.router.clone(),
-                cwd_clone.to_string_lossy().to_string(),
-                Some(reload_token.child_token()),
-                new_components.dns_listen.clone(),
-                new_components.dns_enabled,
-            ));
-            let mut g = global_state.lock().await;
-
-            #[cfg(feature = "tun")]
-            {
-                g.tunnel_runner = new_components.tun_runner.clone();
-            }
-            g.dns_listener = new_components.dns_listener.clone();
-
-            api_listener.shutdown();
-            // Wait for the old API server to fully stop before starting the new
-            // one, to avoid EADDRINUSE on the same port.
-            api_listener.join().await.ok();
-            new_api_listener.run_async();
-            api_listener = new_api_listener;
         }
         Ok::<(), Error>(())
     });
@@ -384,35 +394,41 @@ pub async fn start(
     Ok(())
 }
 
-struct RuntimeComponents {
-    cache_store: profile::ThreadSafeCacheFile,
-    dns_resolver: ThreadSafeDNSResolver,
-    outbound_manager: Arc<OutboundManager>,
-    router: Arc<Router>,
-    dispatcher: Arc<Dispatcher>,
-    statistics_manager: Arc<StatisticsManager>,
+pub struct RuntimeComponents {
+    pub cache_store: profile::ThreadSafeCacheFile,
+    pub dns_resolver: ThreadSafeDNSResolver,
+    pub outbound_manager: Arc<OutboundManager>,
+    pub router: Arc<Router>,
+    pub dispatcher: Arc<Dispatcher>,
+    pub statistics_manager: Arc<StatisticsManager>,
 
     #[cfg(feature = "tun")]
-    tun_runner: ArcRunner,
-    dns_listener: ArcRunner,
-    inbound_manager: Arc<InboundManager>,
-    dns_listen: DNSListenAddr,
-    dns_enabled: bool,
+    pub tun_runner: ArcRunner,
+    pub dns_listener: ArcRunner,
+    pub inbound_manager: Arc<InboundManager>,
+    pub dns_listen: DNSListenAddr,
+    pub dns_enabled: bool,
 }
 
 impl RuntimeComponents {
-    fn start_all(&self) {
+    pub fn start_all(&self) {
         #[cfg(feature = "tun")]
         self.tun_runner.run_async();
         self.dns_listener.run_async();
         self.inbound_manager.run_async();
     }
 
-    fn stop_all(&self) {
+    pub async fn stop_all(&self) {
         #[cfg(feature = "tun")]
-        self.tun_runner.shutdown();
+        {
+            self.tun_runner.shutdown();
+            let _ = self.tun_runner.join().await;
+        }
         self.dns_listener.shutdown();
+        let _ = self.dns_listener.join().await;
         self.inbound_manager.shutdown();
+        let _ = self.inbound_manager.join().await;
+        self.statistics_manager.stop().await;
     }
 }
 
@@ -482,8 +498,9 @@ async fn create_components(
     }
 
     debug!("initializing dns resolver");
-    // Clone the dns.listen for the DNS Server later before we consume the config
-    // TODO: we should separate the DNS resolver and DNS server config here
+    // Clone the dns.listen for the DNS Server later before we consume the
+    // config TODO: we should separate the DNS resolver and DNS server
+    // config here
     let dns_listen = config.dns.listen.clone();
     let dns_enable = config.dns.enable;
 
@@ -500,11 +517,22 @@ async fn create_components(
         .as_ref()
         .map(|_| Arc::new(OnceLock::new()));
 
+    // When `dns.respect-rules` is true, share a `RuleDispatch` between the
+    // resolver and the (later-built) router + outbound manager. The DNS
+    // runtime provider consults the OnceLocks at dial time and falls back to
+    // DIRECT until they are populated.
+    let rule_dispatch: Option<Arc<dns::RuleDispatch>> = if config.dns.respect_rules {
+        Some(dns::RuleDispatch::new())
+    } else {
+        None
+    };
+
     let dns_resolver = dns::new_resolver(
         config.dns,
         Some(cache_store.clone()),
         pending_country_mmdb.clone(),
         outbound_registry.clone(),
+        rule_dispatch.clone(),
     )
     .await;
 
@@ -530,6 +558,15 @@ async fn create_components(
         )
         .await?,
     );
+
+    if let Some(rd) = &rule_dispatch
+        && rd.outbound_manager.set(outbound_manager.clone()).is_err()
+    {
+        warn!(
+            "RuleDispatch outbound_manager OnceLock was already set — this is \
+             unexpected and indicates a double-initialization bug"
+        );
+    }
 
     debug!("initializing mmdb");
     let country_mmdb = if let Some(ref mmdb_file) = country_mmdb_file {
@@ -610,7 +647,22 @@ async fn create_components(
         .await,
     );
 
+    if let Some(rd) = &rule_dispatch
+        && rd.router.set(router.clone()).is_err()
+    {
+        warn!(
+            "RuleDispatch router OnceLock was already set — this is unexpected and \
+             indicates a double-initialization bug"
+        );
+    }
+
     let statistics_manager = StatisticsManager::new();
+
+    // Inject the DNS resolver so statistics_manager can clear DNS caches
+    // under memory pressure (see check_memory_pressure).
+    statistics_manager
+        .set_dns_resolver(dns_resolver.clone())
+        .await;
 
     debug!("initializing dispatcher");
     let dispatcher = Arc::new(Dispatcher::new(
@@ -619,8 +671,28 @@ async fn create_components(
         dns_resolver.clone(),
         config.general.mode,
         statistics_manager.clone(),
-        config.experimental.and_then(|e| e.tcp_buffer_size),
+        config.experimental.as_ref().and_then(|e| e.tcp_buffer_size),
     ));
+
+    let closed_flows_cap = config
+        .experimental
+        .as_ref()
+        .and_then(|e| e.closed_flows_cap)
+        .unwrap_or(crate::app::dispatcher::DEFAULT_CLOSED_FLOWS_CAP);
+    crate::app::dispatcher::set_closed_flows_cap(closed_flows_cap);
+
+    // Set AnyTLS buffer sizes from experimental config (or reset to defaults)
+    let duplex = config
+        .experimental
+        .as_ref()
+        .and_then(|exp| exp.anytls_duplex_buffer_size)
+        .unwrap_or(16 * 1024);
+    let relay = config
+        .experimental
+        .as_ref()
+        .and_then(|exp| exp.anytls_relay_buffer_size)
+        .unwrap_or(4 * 1024);
+    crate::proxy::anytls::set_buffer_config(duplex, relay);
 
     debug!("initializing authenticator");
     let authenticator = Arc::new(auth::PlainAuthenticator::new(config.users));
@@ -632,6 +704,7 @@ async fn create_components(
             authenticator,
             config.listeners,
             Some(cancellation_token.child_token()),
+            Some(dns_resolver.clone()),
         )
         .await,
     );

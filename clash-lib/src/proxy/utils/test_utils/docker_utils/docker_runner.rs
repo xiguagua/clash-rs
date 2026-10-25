@@ -23,11 +23,7 @@ fn create_tar_archive(source: &str, target: &str) -> anyhow::Result<Vec<u8>> {
     let mut ar = tar::Builder::new(Vec::new());
 
     // Remove leading slash for tar path
-    let tar_path = if target.starts_with('/') {
-        &target[1..]
-    } else {
-        target
-    };
+    let tar_path = target.strip_prefix('/').unwrap_or(target);
 
     let source_path = Path::new(source);
     let metadata = std::fs::metadata(source_path)?;
@@ -83,7 +79,7 @@ impl DockerTestRunner {
         image_conf: Option<CreateImageOptions>,
         mut container_conf: ContainerCreateBody,
     ) -> anyhow::Result<Self> {
-        let docker: Docker = if let Some(url) = std::env::var("DOCKER_HOST").ok() {
+        let docker: Docker = if let Ok(url) = std::env::var("DOCKER_HOST") {
             if url.starts_with("http://")
                 || url.starts_with("https://")
                 || url.starts_with("tcp://")
@@ -98,10 +94,26 @@ impl DockerTestRunner {
             Docker::connect_with_socket_defaults()?
         };
 
-        docker
-            .create_image(image_conf, None, None)
-            .try_collect::<Vec<_>>()
-            .await?;
+        let mut pull_attempts = 0;
+        loop {
+            match docker
+                .create_image(image_conf.clone(), None, None)
+                .try_collect::<Vec<_>>()
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if pull_attempts < 3 => {
+                    pull_attempts += 1;
+                    tracing::warn!(
+                        "create_image failed (attempt {}): {}, retrying in 2s...",
+                        pull_attempts,
+                        e
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
 
         // For remote Docker, we need to handle mounts differently
         let mounts = container_conf
@@ -202,7 +214,7 @@ impl DockerTestRunner {
                     ]
                     .into_iter()
                     .find(|(gateway, _)| {
-                        gateway.as_ref().map_or(false, |g| !g.is_empty())
+                        gateway.as_ref().is_some_and(|g| !g.is_empty())
                     })
                     .and_then(|(_, ip)| ip.as_ref())
                     .filter(|ip| !ip.is_empty())
@@ -224,7 +236,7 @@ impl DockerTestRunner {
                     [(&j.gateway), (&j.ipv6_gateway)]
                         .into_iter()
                         .find(|gateway| {
-                            gateway.as_ref().map_or(false, |g| !g.is_empty())
+                            gateway.as_ref().is_some_and(|g| !g.is_empty())
                         })
                         .and_then(|gateway| gateway.as_ref())
                         .filter(|ip| !ip.is_empty())
@@ -430,7 +442,8 @@ impl MultiDockerTestRunner {
                      error: {:?}",
                     e
                 );
-                // Cleanup all previously added containers before returning error
+                // Cleanup all previously added containers before returning
+                // error
                 for runner in std::mem::take(&mut self.runners) {
                     let _ = runner.cleanup().await;
                 }
@@ -559,6 +572,7 @@ impl DockerTestRunnerBuilder {
         self
     }
 
+    #[allow(dead_code)]
     pub fn port(mut self, port: u16) -> Self {
         self._server_port = port;
         self.exposed_ports = vec![format!("{}/tcp", port), format!("{}/udp", port)];
@@ -696,7 +710,6 @@ impl DockerTestRunnerBuilder {
             },
         )
         .await
-        .map_err(Into::into)
     }
 }
 

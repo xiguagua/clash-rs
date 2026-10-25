@@ -19,15 +19,20 @@ use crate::{
 // State
 // ---------------------------------------------------------------------------
 
+use crate::RuntimeComponents;
+use std::sync::RwLock;
+
 #[derive(Clone)]
 pub(crate) struct FlowState {
-    pub statistics_manager: Arc<StatisticsManager>,
+    pub components: Arc<RwLock<Arc<RuntimeComponents>>>,
 }
 
-pub fn routes(statistics_manager: Arc<StatisticsManager>) -> Router<Arc<AppState>> {
+pub fn routes(
+    components: Arc<RwLock<Arc<RuntimeComponents>>>,
+) -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(handle))
-        .with_state(FlowState { statistics_manager })
+        .with_state(FlowState { components })
 }
 
 // ---------------------------------------------------------------------------
@@ -219,12 +224,43 @@ async fn build_flow_records(
         merge_info!(info, chains, true);
     }
 
-    // Closed connections (ring buffer).
+    // Closed connections (ring buffer) — uses ClosedFlowInfo which has
+    // pre-extracted concrete fields (no session_holder/proxy_chain_holder
+    // needed).
     if include_closed {
         let closed = mgr.closed_flows_snapshot().await;
         for info in &closed {
-            let chains = info.proxy_chain_holder.snapshot().await;
-            merge_info!(info, chains, false);
+            let key = FlowKey {
+                dst_host: info.host.clone(),
+                dst_port: info.destination_port,
+                protocol: info.network.clone(),
+            };
+            let acc = map.entry(key).or_insert_with(|| Acc {
+                src_ips: Vec::new(),
+                conn_count: 0,
+                active_count: 0,
+                closed_count: 0,
+                upload_total: 0,
+                download_total: 0,
+                rule: String::new(),
+                rule_payload: String::new(),
+                chains: Vec::new(),
+                country: None,
+                asn: None,
+                last_seen: DateTime::<Utc>::MIN_UTC,
+            });
+            acc.apply(ConnEntry {
+                src_ip: info.source_ip.clone(),
+                upload: info.upload_total,
+                download: info.download_total,
+                rule: info.rule.clone(),
+                rule_payload: info.rule_payload.clone(),
+                chains: info.proxy_chain.clone(),
+                country: info.country.clone(),
+                asn: info.asn.clone(),
+                start_time: info.start_time,
+                is_active: false,
+            });
         }
     }
 
@@ -270,8 +306,8 @@ pub async fn handle(
     let top = q.top.unwrap_or(20).clamp(1, 500);
     let include_closed = q.include_closed.unwrap_or(true);
 
-    let records =
-        build_flow_records(&state.statistics_manager, top, include_closed).await;
+    let mgr = state.components.read().unwrap().statistics_manager.clone();
+    let records = build_flow_records(&mgr, top, include_closed).await;
     Json(records).into_response()
 }
 
@@ -299,9 +335,8 @@ pub async fn ws_handle(
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
         loop {
             ticker.tick().await;
-            let records =
-                build_flow_records(&state.statistics_manager, top, include_closed)
-                    .await;
+            let mgr = state.statistics_manager();
+            let records = build_flow_records(&mgr, top, include_closed).await;
             let body = match serde_json::to_string(&records) {
                 Ok(s) => s,
                 Err(e) => {

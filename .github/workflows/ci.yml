@@ -25,7 +25,7 @@ env:
 jobs:
   build:
     name: Build
-    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@v1.0.13
+    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@v2.0.4
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}
     with:
@@ -34,21 +34,37 @@ jobs:
       target-config-file: ".github/target.toml"
       rustflags: ""
       enable-tmate: true
+      enable-sccache: true
       only-clippy-tests-on-pr: true
 
-  release:
-    name: Release
+  release-watfaq:
+    name: Release (Watfaq)
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@v1.0.13
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
+    secrets:
+      token: ${{ secrets.ADMIN_PAT }}
     with:
       cliff-config: '.github/cliff.toml'
       create-latest-on-push: true
+      target-repository: 'watfaq-legacy/clash-rs'
+
+  release-local:
+    name: Release (local)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
+    needs: [build]
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
+    secrets:
+      token: ${{ secrets.ADMIN_PAT }}
+    with:
+      cliff-config: '.github/cliff.toml'
+      create-latest-on-push: true
+      target-repository: 'ibigbug/clash-rs'
 
   docker:
     name: Docker
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@v1.0.13
+    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@v2.0.4
     with:
       docker-file: '.github/Dockerfile'
       image-name: 'clash-rs'

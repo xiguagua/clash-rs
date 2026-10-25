@@ -13,6 +13,85 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
+/// Tune jemalloc for low-memory environments (e.g. routers with 128MB RAM).
+///
+/// **On-demand activation**: only called when the user has opted into memory
+/// limiting via `CLASH_RS_MEM_LIMIT_MB`.  Users who don't set the limit keep
+/// jemalloc's defaults (10s decay) for maximum throughput.
+///
+/// Sets short decay times so freed pages are returned to the OS quickly,
+/// instead of being cached indefinitely.  This trades a small amount of
+/// CPU (more frequent madvise calls) for significantly lower RSS after
+/// traffic bursts.
+///
+/// Override at runtime with `MALLOC_CONF=dirty_decay_ms:5000,...`.
+#[cfg(all(feature = "jemallocator", not(feature = "dhat-heap")))]
+fn tune_jemalloc() {
+    // If MALLOC_CONF is explicitly provided by the user, honor it and avoid
+    // overriding.
+    if std::env::var("MALLOC_CONF").is_ok() {
+        return;
+    }
+
+    // Only tune when the user has explicitly enabled memory limiting.
+    // Otherwise keep jemalloc defaults (10s decay) for max throughput.
+    let enabled = match std::env::var("CLASH_RS_MEM_LIMIT_MB") {
+        Ok(val) => {
+            let val = val.trim();
+            let num_str = if let Some(rest) = val.strip_suffix(":hard") {
+                rest
+            } else if let Some(rest) = val.strip_suffix(":soft") {
+                rest
+            } else {
+                val
+            };
+            match num_str.parse::<u64>() {
+                Ok(mb) => mb > 0,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    };
+    if !enabled {
+        return;
+    }
+
+    // dirty_decay_ms: how long dirty pages are kept before being purged.
+    // Shorter = faster RSS reclamation, slightly more CPU.
+    //
+    // tikv-jemalloc-ctl 0.7's `opt` module doesn't expose dirty_decay_ms /
+    // muzzy_decay_ms (they are read-only startup options).  We use the raw
+    // mallctl API to set per-arena decay values at runtime.
+    //
+    // IMPORTANT: raw::write requires null-terminated name strings (validated
+    // by `validate_name` which asserts `*name.last() == b'\0'`).  We append
+    // `\0` to every key.  The value type must match jemalloc's `ssize_t`:
+    // on 64-bit it's i64, on 32-bit (e.g. armv7-musl) it's i32.  Using `isize`
+    // matches the platform's native ssize_t size automatically.
+    use tikv_jemalloc_ctl::raw;
+    let decay_ms: isize = 1000;
+
+    // Update decay for already-existing arenas.
+    // (Setting `arenas.dirty_decay_ms` only affects FUTURE arenas created
+    // after this call, and is read-only in some jemalloc builds — so we
+    // iterate existing arenas directly.  New arenas are rare in a long-running
+    // proxy, and they inherit a reasonable default.)
+    let narenas = tikv_jemalloc_ctl::arenas::narenas::read().unwrap_or(0);
+    for i in 0..narenas {
+        // Use CString-style null-terminated bytes; format! + push('\0') avoids
+        // allocating a CString and keeps the lifetime local to the call.
+        let dirty_key = format!("arena.{}.dirty_decay_ms\0", i);
+        let muzzy_key = format!("arena.{}.muzzy_decay_ms\0", i);
+        unsafe {
+            let _ = raw::write(dirty_key.as_bytes(), decay_ms);
+            let _ = raw::write(muzzy_key.as_bytes(), decay_ms);
+        }
+    }
+}
+
+#[cfg(not(all(feature = "jemallocator", not(feature = "dhat-heap"))))]
+fn tune_jemalloc() {}
+
 extern crate clash_lib as clash;
 
 use clap::Parser;
@@ -78,22 +157,41 @@ struct Cli {
 
     #[clap(
         long,
-        value_parser,
-        action = clap::ArgAction::Set,
-        default_value_t = true,
         help = "Enable compatibility mode, which make behaviors more consistent \
                 with mihomo but may cause some issues. It is recommended to enable \
                 this if you are using clash verge."
     )]
     compatibility: bool,
+
+    #[clap(
+        long,
+        help = "Reject configuration files that contain unrecognised fields. By \
+                default clash-rs silently ignores unknown fields so that profiles \
+                shared with other clients (e.g. clash-for-android) load without \
+                errors."
+    )]
+    strict_config: bool,
+}
+
+/// Returns `true` if the env var is set to `1` or `true` (case-insensitive).
+fn env_truthy(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+        Err(_) => false,
+    }
 }
 
 fn main() -> anyhow::Result<()> {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
+    // Tune jemalloc early so all subsequent allocations benefit from short
+    // decay times (faster RSS reclamation on low-memory devices).
+    tune_jemalloc();
+
     // Those arguments are for compatibility with `mihomo`
-    // Technically, I do not think `mihomo` is a modern/standard POSIX Cli program
+    // Technically, I do not think `mihomo` is a modern/standard POSIX Cli
+    // program
     let args: Vec<String> = std::env::args()
         .map(|arg| match arg.as_str() {
             "-ext-ctl-unix" => "--ext-ctl-unix".to_string(),
@@ -101,7 +199,13 @@ fn main() -> anyhow::Result<()> {
             _ => arg,
         })
         .collect();
-    let cli = Cli::parse_from(args);
+    let mut cli = Cli::parse_from(args);
+
+    // Either `--compatibility` OR `CLASH_RS_COMPATIBILITY_MODE=1|true` enables
+    // compatibility mode. The env var is useful when the command line is fixed
+    // (containers, init systems, GUI launchers).
+    cli.compatibility =
+        cli.compatibility || env_truthy("CLASH_RS_COMPATIBILITY_MODE");
 
     if cli.version {
         println!(
@@ -141,8 +245,17 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    let parse_config = || {
+        let cfg = clash::Config::File(file.clone());
+        if cli.strict_config {
+            cfg.try_parse_strict()
+        } else {
+            cfg.try_parse()
+        }
+    };
+
     if cli.test_config {
-        match clash::Config::File(file.clone()).try_parse() {
+        match parse_config() {
             Ok(_) => {
                 println!("configuration file {file} test is successful");
                 exit(0);
@@ -166,16 +279,13 @@ fn main() -> anyhow::Result<()> {
 
     let mut _guard = None;
     if cli.help_improve {
-        _guard = Some(sentry::init((
-            env!("SENTRY_DSN"),
-            sentry::ClientOptions {
-                release: sentry::release_name!(),
-                ..Default::default()
-            },
-        )));
+        let mut options = sentry::ClientOptions::default();
+        options.release = sentry::release_name!();
+        _guard = Some(sentry::init((env!("SENTRY_DSN"), options)));
     }
 
-    let mut config = clash::Config::File(file.clone()).try_parse()?;
+    let mut config = parse_config()
+        .inspect_err(|err| eprintln!("Failed to parse configuration: {err}"))?;
 
     config.general.controller.external_controller_ipc = cli.controller_ipc;
     if cli.compatibility {
@@ -221,4 +331,48 @@ fn main() -> anyhow::Result<()> {
     })
     .inspect_err(|err| eprintln!("Failed to start clash: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod env_truthy_tests {
+    use super::env_truthy;
+    use std::sync::Mutex;
+
+    const KEY: &str = "CLASH_RS_COMPATIBILITY_MODE_TEST";
+    // Cargo runs tests in parallel — serialize env-var mutation within this
+    // module so the three cases don't observe each other's writes.
+    static GUARD: Mutex<()> = Mutex::new(());
+
+    fn with<F: FnOnce()>(value: Option<&str>, f: F) {
+        let _g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        match value {
+            Some(v) => unsafe { std::env::set_var(KEY, v) },
+            None => unsafe { std::env::remove_var(KEY) },
+        }
+        f();
+        unsafe { std::env::remove_var(KEY) };
+    }
+
+    #[test]
+    fn unset_is_false() {
+        with(None, || assert!(!env_truthy(KEY)));
+    }
+
+    #[test]
+    fn accepts_one_and_true_case_insensitive() {
+        for v in ["1", "true", "TRUE", "True", " true ", "  1 "] {
+            with(Some(v), || {
+                assert!(env_truthy(KEY), "{v:?} should be truthy")
+            });
+        }
+    }
+
+    #[test]
+    fn rejects_other_values() {
+        for v in ["0", "false", "yes", "on", "", "2", "truthy"] {
+            with(Some(v), || {
+                assert!(!env_truthy(KEY), "{v:?} should be falsy")
+            });
+        }
+    }
 }

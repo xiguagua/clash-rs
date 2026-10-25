@@ -30,8 +30,8 @@ pub struct OutboundDatagramImpl {
     /// In-flight DNS resolution task for the current queued packet.
     /// Using a JoinHandle (Send + Sync) rather than a raw BoxFuture so that
     /// OutboundDatagramImpl satisfies the Sync bound required by
-    /// ChainedDatagram. The task is spawned once and awaited across polls —
-    /// no query restarts.
+    /// InstrumentedDatagram. The task is spawned once and awaited across polls
+    /// — no query restarts.
     pending_dns: Option<JoinHandle<io::Result<SocketAddr>>>,
     /// Resolved IP for the current queued packet; reused across poll_send_to
     /// retries so we never re-poll an already-completed DNS task.
@@ -105,7 +105,8 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
 
         let dst = match &p.dst_addr {
             SocksAddr::Ip(addr) => {
-                // Explicit IP path: clear any stale DNS state from a prior packet.
+                // Explicit IP path: clear any stale DNS state from a prior
+                // packet.
                 *pending_dns = None;
                 *resolved_dst = None;
                 *addr
@@ -143,8 +144,9 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
                         })
                     });
                     let join_result = ready!(Pin::new(handle).poll(cx));
-                    // Always clear the handle once it has completed (regardless of
-                    // success or failure). If we skip this on the error path the
+                    // Always clear the handle once it has completed (regardless
+                    // of success or failure). If we skip
+                    // this on the error path the
                     // handle stays in `pending_dns` and the next call to
                     // `poll_flush` will try to poll an already-completed
                     // `JoinHandle`, which panics with "JoinHandle polled after

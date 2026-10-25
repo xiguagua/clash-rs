@@ -20,7 +20,7 @@ pub enum OutboundProxy {
 }
 
 impl OutboundProxy {
-    pub(crate) fn name(&self) -> String {
+    pub fn name(&self) -> String {
         match self {
             OutboundProxy::ProxyServer(s) => s.name().to_string(),
             OutboundProxy::ProxyGroup(g) => g.name().to_string(),
@@ -34,14 +34,12 @@ pub fn map_serde_error(
     move |x| {
         if let Some(loc) = x.location() {
             Error::InvalidConfig(format!(
-                "invalid config for {} at line {}, column {} while parsing {}",
-                name,
+                "invalid config for '{name}' at line {}, column {}: {x}",
                 loc.line(),
-                loc.column(),
-                name
+                loc.column()
             ))
         } else {
-            Error::InvalidConfig(format!("error while parsing {name}: {x}"))
+            Error::InvalidConfig(format!("error while parsing '{name}': {x}"))
         }
     }
 }
@@ -89,7 +87,7 @@ pub enum OutboundProxyProtocol {
 }
 
 impl OutboundProxyProtocol {
-    fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         match &self {
             OutboundProxyProtocol::Direct(direct) => &direct.name,
             OutboundProxyProtocol::Reject(reject) => &reject.name,
@@ -240,6 +238,16 @@ pub struct GrpcOpt {
     pub grpc_service_name: Option<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct XhttpOpt {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    pub mode: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub x_padding_bytes: Option<String>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RealityOpt {
@@ -267,6 +275,12 @@ pub struct OutboundAnytls {
     pub idle_session_timeout: Option<u64>,
     /// Parsed for config compatibility; currently not applied by the runtime.
     pub min_idle_session: Option<u64>,
+    /// File path or inline PEM client certificate for mTLS.
+    /// Must be set together with `tls-key`.
+    pub tls_cert: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    /// Must be set together with `tls-cert`.
+    pub tls_key: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -282,6 +296,12 @@ pub struct OutboundTrojan {
     pub network: Option<String>,
     pub grpc_opts: Option<GrpcOpt>,
     pub ws_opts: Option<WsOpt>,
+    /// File path or inline PEM client certificate for mTLS.
+    /// Must be set together with `tls-key`.
+    pub tls_cert: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    /// Must be set together with `tls-cert`.
+    pub tls_key: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -302,6 +322,14 @@ pub struct OutboundVmess {
     pub ws_opts: Option<WsOpt>,
     pub h2_opts: Option<H2Opt>,
     pub grpc_opts: Option<GrpcOpt>,
+    #[serde(alias = "splithttp-opts")]
+    pub xhttp_opts: Option<XhttpOpt>,
+    /// File path or inline PEM client certificate for mTLS.
+    /// Must be set together with `tls-key`.
+    pub tls_cert: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    /// Must be set together with `tls-cert`.
+    pub tls_key: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -319,9 +347,17 @@ pub struct OutboundVless {
     pub ws_opts: Option<WsOpt>,
     pub h2_opts: Option<H2Opt>,
     pub grpc_opts: Option<GrpcOpt>,
+    #[serde(alias = "splithttp-opts")]
+    pub xhttp_opts: Option<XhttpOpt>,
     pub reality_opts: Option<RealityOpt>,
     pub flow: Option<String>,
     pub client_fingerprint: Option<String>,
+    /// File path or inline PEM client certificate for mTLS.
+    /// Must be set together with `tls-key`.
+    pub tls_cert: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    /// Must be set together with `tls-cert`.
+    pub tls_key: Option<String>,
 }
 
 #[cfg(feature = "wireguard")]
@@ -349,6 +385,8 @@ pub struct OutboundWireguard {
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTor {
     pub name: String,
+    pub interface: Option<String>,
+    pub routing_mark: Option<u32>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -381,6 +419,12 @@ pub struct OutboundTuic {
     pub gc_lifetime: Option<u64>,
     pub send_window: Option<u64>,
     pub receive_window: Option<u64>,
+    /// File path or inline PEM client certificate for mTLS.
+    /// Must be set together with `tls-key`.
+    pub tls_cert: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    /// Must be set together with `tls-cert`.
+    pub tls_key: Option<String>,
 }
 
 #[cfg(feature = "shadowquic")]
@@ -479,6 +523,9 @@ pub struct OutboundHysteria2 {
     pub port: u16,
     /// port hopping
     pub ports: Option<String>,
+    /// port hopping interval in seconds (defaults to 30s)
+    #[serde(alias = "hop_interval")]
+    pub hop_interval: Option<u64>,
     pub password: String,
     pub obfs: Option<Hysteria2Obfs>,
     pub obfs_password: Option<String>,
@@ -497,6 +544,12 @@ pub struct OutboundHysteria2 {
     pub disable_mtu_discovery: Option<bool>,
     /// bbr congestion control window
     pub cwnd: Option<u64>,
+    /// File path or inline PEM client certificate for mTLS.
+    /// Must be set together with `tls-key`.
+    pub tls_cert: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    /// Must be set together with `tls-cert`.
+    pub tls_key: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug)]
@@ -679,32 +732,41 @@ pub enum OutboundProxyProviderDef {
     File(OutboundFileProvider),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+impl OutboundProxyProviderDef {
+    pub fn set_name(&mut self, name: String) {
+        match self {
+            OutboundProxyProviderDef::Http(p) => p.name = name,
+            OutboundProxyProviderDef::File(p) => p.name = name,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundHttpProvider {
     #[serde(skip)]
     pub name: String,
     pub url: String,
-    pub interval: u64,
-    pub path: String,
-    pub health_check: HealthCheck,
+    pub interval: Option<u64>,
+    pub path: Option<String>,
+    pub health_check: Option<HealthCheck>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundFileProvider {
     #[serde(skip)]
     pub name: String,
     pub path: String,
     pub interval: Option<u64>,
-    pub health_check: HealthCheck,
+    pub health_check: Option<HealthCheck>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct HealthCheck {
-    pub enable: bool,
-    pub url: String,
-    pub interval: u64,
+    pub enable: Option<bool>,
+    pub url: Option<String>,
+    pub interval: Option<u64>,
     pub lazy: Option<bool>,
 }
 
@@ -883,5 +945,20 @@ mod anytls_tests {
         assert_eq!(config.idle_session_check_interval, Some(30));
         assert_eq!(config.idle_session_timeout, Some(300));
         assert_eq!(config.min_idle_session, Some(2));
+    }
+
+    #[test]
+    fn test_map_serde_error_preserves_reason() {
+        let err: Result<serde_yaml::Value, _> =
+            serde_yaml::from_str("invalid: [unclosed");
+        let serde_err = err.unwrap_err();
+        let mapped = super::map_serde_error("test-proxy".to_string())(serde_err);
+        let msg = mapped.to_string();
+        assert!(
+            msg.contains("test-proxy"),
+            "expected name in message: {msg}"
+        );
+        assert!(msg.contains("line"), "expected line in message: {msg}");
+        assert!(msg.contains("column"), "expected column in message: {msg}");
     }
 }

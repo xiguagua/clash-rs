@@ -107,8 +107,9 @@ impl SocksAddr {
             },
             Self::Domain(domain, port) => {
                 buf.put_u8(SocksAddrType::DOMAIN);
-                buf.put_u8(domain.len() as u8);
-                buf.put_slice(domain.as_bytes());
+                let dlen = domain.floor_char_boundary(255);
+                buf.put_u8(dlen as u8);
+                buf.put_slice(&domain.as_bytes()[..dlen]);
                 buf.put_u16(*port);
             }
         }
@@ -129,9 +130,12 @@ impl SocksAddr {
     }
 
     pub fn must_into_socket_addr(self) -> SocketAddr {
-        let self_clone = self.clone();
-        self.try_into_socket_addr()
-            .unwrap_or_else(|| panic!("not a socket address: {self_clone:?}"))
+        self.try_into_socket_addr().unwrap_or_else(|| {
+            tracing::warn!(
+                "must_into_socket_addr: domain address, falling back to 0.0.0.0:0"
+            );
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        })
     }
 
     pub fn try_into_socket_addr(self) -> Option<SocketAddr> {
@@ -377,16 +381,73 @@ pub enum Type {
     Http,
     HttpConnect,
     Socks5,
-    #[cfg(feature = "tun")]
     Tun,
-    #[cfg(all(target_os = "linux", feature = "tproxy"))]
     Tproxy,
-    #[cfg(all(target_os = "linux", feature = "redir"))]
     Redir,
     Tunnel,
     Shadowsocks,
     Anytls,
+    Hysteria2,
     Ignore,
+}
+
+impl Display for Type {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Http => "HTTP",
+            Self::HttpConnect => "HTTP-CONNECT",
+            Self::Socks5 => "SOCKS5",
+            Self::Tun => "TUN",
+            Self::Tproxy => "TPROXY",
+            Self::Redir => "REDIR",
+            Self::Tunnel => "TUNNEL",
+            Self::Shadowsocks => "SHADOWSOCKS",
+            Self::Anytls => "ANYTLS",
+            Self::Hysteria2 => "HYSTERIA2",
+            Self::Ignore => "IGNORE",
+        })
+    }
+}
+
+impl std::str::FromStr for Type {
+    type Err = crate::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("HTTP") {
+            Ok(Self::Http)
+        } else if s.eq_ignore_ascii_case("HTTPCONNECT")
+            || s.eq_ignore_ascii_case("HTTP-CONNECT")
+        {
+            Ok(Self::HttpConnect)
+        } else if s.eq_ignore_ascii_case("SOCKS") || s.eq_ignore_ascii_case("SOCKS5")
+        {
+            Ok(Self::Socks5)
+        } else if s.eq_ignore_ascii_case("TUN") {
+            Ok(Self::Tun)
+        } else if s.eq_ignore_ascii_case("TPROXY") {
+            Ok(Self::Tproxy)
+        } else if s.eq_ignore_ascii_case("REDIR") {
+            Ok(Self::Redir)
+        } else if s.eq_ignore_ascii_case("TUNNEL") {
+            Ok(Self::Tunnel)
+        } else if s.eq_ignore_ascii_case("SHADOWSOCKS")
+            || s.eq_ignore_ascii_case("SS")
+        {
+            Ok(Self::Shadowsocks)
+        } else if s.eq_ignore_ascii_case("ANYTLS") {
+            Ok(Self::Anytls)
+        } else if s.eq_ignore_ascii_case("HYSTERIA2")
+            || s.eq_ignore_ascii_case("HY2")
+        {
+            Ok(Self::Hysteria2)
+        } else if s.eq_ignore_ascii_case("IGNORE") || s.eq_ignore_ascii_case("INNER")
+        {
+            Ok(Self::Ignore)
+        } else {
+            Err(crate::Error::InvalidConfig(format!("unknown in-type: {s}")))
+        }
+    }
 }
 
 impl Display for Network {

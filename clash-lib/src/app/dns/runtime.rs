@@ -1,15 +1,16 @@
 use std::{
     io,
     net::SocketAddr,
+    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
 
 use crate::{
     app::{
-        dispatcher::{BoxedChainedDatagram, BoxedChainedStream},
-        dns::ThreadSafeDNSResolver,
-        net::OutboundInterface,
+        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
+        dns::{RuleDispatch, ThreadSafeDNSResolver},
+        net::{OutboundInterface, get_interface_by_name},
     },
     common::errors::new_io_error,
     proxy::{AnyOutboundHandler, datagram::UdpPacket},
@@ -30,6 +31,7 @@ pub struct DnsRuntimeProvider {
     dns_resolver: ThreadSafeDNSResolver,
     iface: Option<OutboundInterface>,
     so_mark: Option<u32>,
+    rule_dispatch: Option<Arc<RuleDispatch>>,
 }
 
 impl DnsRuntimeProvider {
@@ -38,6 +40,7 @@ impl DnsRuntimeProvider {
         dns_resolver: ThreadSafeDNSResolver,
         iface: Option<OutboundInterface>,
         so_mark: Option<u32>,
+        rule_dispatch: Option<Arc<RuleDispatch>>,
     ) -> Self {
         Self {
             handle: TokioHandle::default(),
@@ -45,6 +48,7 @@ impl DnsRuntimeProvider {
             dns_resolver,
             iface,
             so_mark,
+            rule_dispatch,
         }
     }
 
@@ -59,13 +63,38 @@ impl DnsRuntimeProvider {
         let proxy = Arc::new(direct::Handler::new(PROXY_DIRECT));
         // SystemResolver::new us trivial,it always return Ok
         let dns_resolver = Arc::new(dns::SystemResolver::new(false).unwrap());
-        Self::new(proxy, dns_resolver, iface, so_mark)
+        Self::new(proxy, dns_resolver, iface, so_mark, None)
+    }
+
+    /// Pick the outbound handler for an upstream DNS dial. When
+    /// `rule_dispatch` is set and both of its `OnceLock`s are populated, this
+    /// asks the rule engine which outbound to use for `sess` (whose
+    /// destination is always an IP — see `connect_tcp` / `bind_udp` — so
+    /// `Router::match_route` never re-enters DNS). Otherwise, falls back to
+    /// the static `outbound` (DIRECT or `#proxy=...`).
+    async fn pick_outbound(&self, sess: &mut Session) -> AnyOutboundHandler {
+        let Some(rd) = &self.rule_dispatch else {
+            return self.outbound.clone();
+        };
+        let (Some(router), Some(mgr)) = (rd.router.get(), rd.outbound_manager.get())
+        else {
+            return self.outbound.clone();
+        };
+        let (name, rule) = router.match_route(sess).await;
+        if let Some(interface) = rule.and_then(|rule| rule.interface())
+            && let Some(iface) = get_interface_by_name(interface)
+        {
+            sess.iface = Some(iface);
+        }
+        mgr.get_outbound(name)
+            .await
+            .unwrap_or_else(|| self.outbound.clone())
     }
 }
 
 impl RuntimeProvider for DnsRuntimeProvider {
     type Handle = TokioHandle;
-    type Tcp = AsyncIoTokioAsStd<BoxedChainedStream>;
+    type Tcp = AsyncIoTokioAsStd<BoxedInstrumentedStream>;
     type Timer = TokioTime;
     type Udp = DnsProxyUdpSocket;
 
@@ -87,9 +116,9 @@ impl RuntimeProvider for DnsRuntimeProvider {
             "[::]:0".parse().unwrap()
         };
 
-        let outbound = self.outbound.clone();
+        let provider = self.clone();
         let dns = self.dns_resolver.clone();
-        let sess = Session {
+        let mut sess = Session {
             source: src,
             network: Network::Tcp,
             typ: Type::Ignore,
@@ -99,6 +128,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
             ..Default::default()
         };
         Box::pin(async move {
+            let outbound = provider.pick_outbound(&mut sess).await;
             let stream = outbound.connect_stream(&sess, dns);
             stream.await.map(AsyncIoTokioAsStd)
         })
@@ -116,9 +146,9 @@ impl RuntimeProvider for DnsRuntimeProvider {
             "[::]:0".parse().unwrap()
         };
 
-        let outbound = self.outbound.clone();
+        let provider = self.clone();
         let dns = self.dns_resolver.clone();
-        let sess = Session {
+        let mut sess = Session {
             source: src,
             network: Network::Udp,
             typ: Type::Ignore,
@@ -129,6 +159,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
         };
 
         Box::pin(async move {
+            let outbound = provider.pick_outbound(&mut sess).await;
             outbound
                 .connect_datagram(&sess, dns)
                 .await
@@ -140,7 +171,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
 // Mutex could be inefficient
 // But this is for DNS, it doesn't require high perf
 // SocketAddr indicates the source address of the UDP socket
-pub struct DnsProxyUdpSocket(Mutex<BoxedChainedDatagram>);
+pub struct DnsProxyUdpSocket(Mutex<BoxedInstrumentedDatagram>);
 
 impl DnsUdpSocket for DnsProxyUdpSocket {
     type Time = TokioTime;

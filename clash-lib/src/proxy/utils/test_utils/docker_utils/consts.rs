@@ -1,7 +1,7 @@
 pub const LOCAL_ADDR: &str = "127.0.0.1";
 
 #[allow(dead_code)]
-pub const IMAGE_WG: &str = "lscr.io/linuxserver/wireguard:1.0.20210914-legacy";
+pub const IMAGE_WG: &str = "docker.io/linuxserver/wireguard:1.0.20210914-legacy";
 // image with v2ray-plugin pre-installed
 #[cfg(feature = "shadowsocks")]
 pub const IMAGE_SS_RUST: &str = "teddysun/shadowsocks-rust:alpine-1.22.0";
@@ -17,7 +17,7 @@ pub const IMAGE_SOCKS5: &str = "v2fly/v2fly-core:v4.45.2";
 #[cfg(all(feature = "ssh", docker_test))]
 pub const IMAGE_OPENSSH: &str = "docker.io/linuxserver/openssh-server:latest";
 pub const IMAGE_HYSTERIA: &str = "tobyxdd/hysteria:latest";
-#[cfg(feature = "tuic")]
+#[cfg(all(feature = "tuic", docker_test, throughput_test))]
 pub const IMAGE_TUIC: &str = "ghcr.io/itsusinn/tuic-server:latest";
 #[cfg(feature = "shadowquic")]
 pub const IMAGE_SHADOWQUIC: &str = "ghcr.io/spongebob888/shadowquic:latest";

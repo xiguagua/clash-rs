@@ -19,8 +19,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::{
     app::{
         dispatcher::{
-            BoxedChainedDatagram, BoxedChainedStream, ChainedStream,
-            ChainedStreamWrapper,
+            BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedStream,
+            InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
     },
@@ -31,7 +31,8 @@ use crate::{
 
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse, ProxyStream, utils::RemoteConnector,
+    OutboundType, PlainProxyAPIResponse,
+    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 
 /// Wrapper for `ChannelStream` for `Debug` trait
@@ -167,8 +168,38 @@ impl OutboundHandler for Handler {
     async fn connect_stream(
         &self,
         sess: &Session,
-        _resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedChainedStream> {
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<BoxedInstrumentedStream> {
+        let dialer = self.connector.read().await;
+
+        self.connect_stream_with_connector(
+            sess,
+            resolver,
+            dialer
+                .as_ref()
+                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
+                .as_ref(),
+        )
+        .await
+    }
+
+    async fn connect_stream_with_connector(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
+    ) -> io::Result<BoxedInstrumentedStream> {
+        let stream = connector
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                #[cfg(target_os = "linux")]
+                sess.so_mark,
+            )
+            .await?;
+
         // key exchange algorithms
         let kex = Cow::Borrowed(KEX_ALGORITHMS);
         // host key algorithms
@@ -198,11 +229,9 @@ impl OutboundHandler for Handler {
         });
         let sh = connector::Client { server_public_key };
 
-        // TODO: adding fw_mark
-        let mut session =
-            client::connect(config, (self.opts.server.as_str(), self.opts.port), sh)
-                .await
-                .map_err(io::Error::other)?;
+        let mut session = client::connect_stream(config, stream, sh)
+            .await
+            .map_err(io::Error::other)?;
 
         auth0(&mut session, &self.opts).await?;
 
@@ -216,11 +245,10 @@ impl OutboundHandler for Handler {
             )
             .await
             .map_err(io::Error::other)?;
-        let s = Box::new(ChannelStreamWrapper {
+        let s: crate::proxy::AnyStream = Box::new(ChannelStreamWrapper {
             inner: channel.into_stream(),
         });
-        let chained: ChainedStreamWrapper<Box<dyn ProxyStream>> =
-            ChainedStreamWrapper::new(s);
+        let chained = InstrumentedStreamWrapper::new(s);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -230,7 +258,7 @@ impl OutboundHandler for Handler {
         &self,
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedChainedDatagram> {
+    ) -> std::io::Result<BoxedInstrumentedDatagram> {
         Err(new_io_error("ssh udp is not implemented yet"))
     }
 
@@ -382,8 +410,8 @@ mod tests {
 
         // IMPORTANT: Container expects sshd_config at /config/sshd/sshd_config
         // Our source has it at ssh_host_keys/sshd_config, but the container
-        // startup script will ignore/delete it from there and generate a default
-        // config if /config/sshd/sshd_config doesn't exist.
+        // startup script will ignore/delete it from there and generate a
+        // default config if /config/sshd/sshd_config doesn't exist.
         // So we need to copy it to the correct location.
         let source_sshd_config = ssh_config_tmp_path
             .join("ssh_host_keys")
@@ -409,8 +437,8 @@ mod tests {
             .await?;
 
         // Generate host key pairs (ecdsa, ed25519, and rsa for test_ssh2)
-        // Note: RSA key generation doesn't need hash parameter (hash is only for
-        // signing)
+        // Note: RSA key generation doesn't need hash parameter (hash is only
+        // for signing)
         let name_and_key_pairs = [
             (
                 "ecdsa",
@@ -870,3 +898,5 @@ rules:
         result
     }
 }
+
+impl crate::proxy::ProxyStream for ChannelStreamWrapper {}
