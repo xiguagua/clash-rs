@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use tracing::debug;
 use tuic_core::quinn::{
     ClientConfig as QuinnConfig, Endpoint as QuinnEndpoint, EndpointConfig,
-    TokioRuntime, TransportConfig as QuinnTransportConfig, VarInt,
+    IdleTimeout, TokioRuntime, TransportConfig as QuinnTransportConfig, VarInt,
     bbr::BbrConfig,
     congestion::{Bbr3Config, CubicConfig, NewRenoConfig},
     crypto::rustls::QuicClientConfig,
@@ -202,6 +202,42 @@ impl Handler {
         }
     }
 
+    /// Compute Quinn `max_idle_timeout` and `keep_alive_interval` from the
+    /// configured `idle_timeout` and `heartbeat_interval`.
+    ///
+    /// - `idle_timeout == 0` disables the local QUIC idle timeout (`None`).
+    /// - `heartbeat_interval == 0` disables QUIC keep-alive PINGs (`None`).
+    /// - Otherwise, the keep-alive interval is capped at `idle_timeout / 2` so
+    ///   at least two PINGs fit inside the idle window (never exceeding the
+    ///   idle timeout even when `idle_timeout < 2s`), with a 1s floor when the
+    ///   idle window allows it.
+    fn compute_timeouts(
+        idle_timeout: Duration,
+        heartbeat_interval: Duration,
+    ) -> Result<(Option<IdleTimeout>, Option<Duration>)> {
+        let max_idle_timeout = if idle_timeout.is_zero() {
+            None
+        } else {
+            Some(
+                idle_timeout
+                    .try_into()
+                    .map_err(|e| anyhow::anyhow!("invalid tuic idle-timeout: {e}"))?,
+            )
+        };
+
+        let keep_alive_interval = if heartbeat_interval.is_zero() {
+            None
+        } else if idle_timeout.is_zero() {
+            Some(heartbeat_interval.max(Duration::from_secs(1)))
+        } else {
+            let half_idle = (idle_timeout / 2).max(Duration::from_millis(1));
+            let floor = Duration::from_secs(1).min(half_idle);
+            Some(heartbeat_interval.min(half_idle).max(floor))
+        };
+
+        Ok((max_idle_timeout, keep_alive_interval))
+    }
+
     async fn init_endpoint(
         opts: HandlerOptions,
         resolver: ThreadSafeDNSResolver,
@@ -225,12 +261,8 @@ impl Handler {
         let mut quinn_config =
             QuinnConfig::new(Arc::new(QuicClientConfig::try_from(crypto)?));
         let mut transport_config = QuinnTransportConfig::default();
-        // Never let the keep-alive interval exceed the idle timeout, otherwise
-        // the connection would still be torn down between two PINGs.
-        let keep_alive_interval = opts
-            .heartbeat_interval
-            .min(opts.idle_timeout / 2)
-            .max(Duration::from_secs(1));
+        let (max_idle_timeout, keep_alive_interval) =
+            Self::compute_timeouts(opts.idle_timeout, opts.heartbeat_interval)?;
 
         transport_config
             .max_concurrent_bidi_streams(opts.max_open_stream)
@@ -242,8 +274,8 @@ impl Handler {
             // be the only thing keeping an idle connection alive. A QUIC PING
             // (this is what mihomo's KeepAlivePeriod does) is retransmitted and
             // keeps NAT mappings and the server's idle timer alive.
-            .keep_alive_interval(Some(keep_alive_interval))
-            .max_idle_timeout(Some(opts.idle_timeout.try_into().unwrap()));
+            .keep_alive_interval(keep_alive_interval)
+            .max_idle_timeout(max_idle_timeout);
         match opts.congestion_controller {
             CongestionControl::Cubic => transport_config
                 .congestion_controller_factory(Arc::new(CubicConfig::default())),
@@ -729,6 +761,52 @@ mod tests {
 
         drop(echo);
         Ok(())
+    }
+
+    #[test]
+    fn test_compute_timeouts_edge_cases() {
+        // Default: 30s idle, 3s heartbeat -> 3s keep-alive
+        let (idle, ka) = Handler::compute_timeouts(
+            Duration::from_secs(30),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(idle.is_some());
+        assert_eq!(ka, Some(Duration::from_secs(3)));
+
+        // idle_timeout == 0 disables max_idle_timeout
+        let (idle, ka) = Handler::compute_timeouts(
+            Duration::ZERO,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(idle.is_none());
+        assert_eq!(ka, Some(Duration::from_secs(3)));
+
+        // heartbeat_interval == 0 disables keep_alive_interval
+        let (idle, ka) = Handler::compute_timeouts(
+            Duration::from_secs(30),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(idle.is_some());
+        assert!(ka.is_none());
+
+        // Small idle_timeout (< 2s) keeps keep_alive_interval <= idle_timeout / 2
+        let (idle, ka) = Handler::compute_timeouts(
+            Duration::from_millis(1000),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(idle.is_some());
+        assert_eq!(ka, Some(Duration::from_millis(500)));
+
+        // Oversized idle_timeout (> VarInt::MAX ms) returns Err instead of panicking
+        let res = Handler::compute_timeouts(
+            Duration::from_millis(u64::MAX),
+            Duration::from_secs(3),
+        );
+        assert!(res.is_err());
     }
 }
 

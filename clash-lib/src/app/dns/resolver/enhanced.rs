@@ -37,7 +37,24 @@ use tracing::{debug, error, instrument, trace, warn};
 /// on censored networks. Waiting for the full client timeout (10s) in the rule
 /// matching path means every affected connection is stalled before it is even
 /// routed; the main answer is a much better outcome than that.
-const FALLBACK_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const FALLBACK_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Initial cooldown after the `fallback` group fails or times out, and the
+/// cap for exponential backoff (`30s -> 60s -> 120s -> 240s -> 300s`).
+const FALLBACK_BASE_COOLDOWN: Duration = Duration::from_secs(30);
+const FALLBACK_MAX_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Maximum DNS record TTL (in seconds) kept when falling back to a
+/// `fallback-filter`-rejected main answer because all fallback resolvers
+/// failed. A short TTL prevents a transient fallback outage from pinning a
+/// potentially polluted answer in `lru_cache` for its full upstream TTL.
+const DEGRADED_MAIN_ANSWER_MAX_TTL: u32 = 60;
+
+#[derive(Default)]
+struct FallbackCooldownState {
+    until: Option<Instant>,
+    consecutive_failures: u32,
+}
 
 pub struct EnhancedResolver {
     ipv6: AtomicBool,
@@ -45,6 +62,8 @@ pub struct EnhancedResolver {
     main: Vec<ThreadSafeDNSClient>,
 
     fallback: Option<Vec<ThreadSafeDNSClient>>,
+    fallback_cooldown: std::sync::Mutex<FallbackCooldownState>,
+    rule_dispatch: Option<Arc<RuleDispatch>>,
     fallback_domain_filters: Option<Vec<Box<dyn FallbackDomainFilter>>>,
     fallback_ip_filters: Option<Vec<Box<dyn FallbackIPFilter>>>,
 
@@ -91,6 +110,10 @@ impl EnhancedResolver {
             )
             .await,
             fallback: None,
+            fallback_cooldown: std::sync::Mutex::new(
+                FallbackCooldownState::default(),
+            ),
+            rule_dispatch: None,
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             lru_cache: None,
@@ -129,6 +152,10 @@ impl EnhancedResolver {
             )
             .await,
             fallback: None,
+            fallback_cooldown: std::sync::Mutex::new(
+                FallbackCooldownState::default(),
+            ),
+            rule_dispatch: None,
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             lru_cache: None,
@@ -218,6 +245,10 @@ impl EnhancedResolver {
             } else {
                 None
             },
+            fallback_cooldown: std::sync::Mutex::new(
+                FallbackCooldownState::default(),
+            ),
+            rule_dispatch: rule_dispatch.clone(),
             fallback_domain_filters: if !cfg.fallback_filter.domain.is_empty() {
                 Some(vec![Box::new(DomainFilter::new(
                     cfg.fallback_filter
@@ -521,6 +552,22 @@ impl EnhancedResolver {
             return main_result;
         }
 
+        // If the fallback group recently failed, skip querying it while the
+        // cooldown is active and immediately degrade to the main answer when
+        // available. If `main` also failed, still try `fallback` as a last
+        // resort rather than failing without attempting it.
+        if main_result.is_ok() && self.is_fallback_in_cooldown() {
+            let mut main_result = main_result.unwrap();
+            Self::clamp_answer_ttl(&mut main_result, DEGRADED_MAIN_ANSWER_MAX_TTL);
+            debug!(
+                "fallback DNS is in cooldown, using the main resolver's answer \
+                 for {}",
+                EnhancedResolver::domain_name_of_message(message)
+                    .unwrap_or_else(|| "unknown".to_string())
+            );
+            return Ok(main_result);
+        }
+
         let fallback_result = tokio::time::timeout(
             FALLBACK_QUERY_TIMEOUT,
             EnhancedResolver::batch_exchange(fallback, message),
@@ -533,15 +580,23 @@ impl EnhancedResolver {
         };
 
         match fallback_result {
-            Ok(fallback_result) => Ok(fallback_result),
+            Ok(fallback_result) => {
+                self.clear_fallback_cooldown();
+                Ok(fallback_result)
+            }
             Err(err) => {
+                self.mark_fallback_failed();
                 // A possibly polluted main answer is still far more useful
                 // than failing the lookup outright: connections to proxied
                 // domains carry the domain name to the proxy anyway, while an
                 // error here means the connection is delayed until the client
                 // gives up (the classic x.com behaviour on a blocked fallback).
                 match main_result {
-                    Ok(main_result) => {
+                    Ok(mut main_result) => {
+                        Self::clamp_answer_ttl(
+                            &mut main_result,
+                            DEGRADED_MAIN_ANSWER_MAX_TTL,
+                        );
                         warn!(
                             "fallback DNS failed ({err:#}), using the main \
                              resolver's answer for {}",
@@ -556,6 +611,52 @@ impl EnhancedResolver {
                     )),
                 }
             }
+        }
+    }
+
+    fn is_fallback_in_cooldown(&self) -> bool {
+        self.fallback_cooldown
+            .lock()
+            .ok()
+            .and_then(|guard| guard.until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn mark_fallback_failed(&self) {
+        // When `respect-rules` is enabled, don't penalize fallback resolvers
+        // for failures during bootstrap before the router and outbound manager
+        // are ready (when dials temporarily fall back to DIRECT).
+        if self
+            .rule_dispatch
+            .as_ref()
+            .is_some_and(|rd| !rd.is_ready())
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.fallback_cooldown.lock() {
+            let cooldown =
+                Self::fallback_backoff_duration(guard.consecutive_failures);
+            guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+            guard.until = Some(Instant::now() + cooldown);
+        }
+    }
+
+    fn clear_fallback_cooldown(&self) {
+        if let Ok(mut guard) = self.fallback_cooldown.lock() {
+            *guard = FallbackCooldownState::default();
+        }
+    }
+
+    fn fallback_backoff_duration(consecutive_failures: u32) -> Duration {
+        let factor = 1u32.checked_shl(consecutive_failures.min(4)).unwrap_or(16);
+        FALLBACK_BASE_COOLDOWN
+            .saturating_mul(factor)
+            .min(FALLBACK_MAX_COOLDOWN)
+    }
+
+    fn clamp_answer_ttl(msg: &mut op::Message, max_ttl: u32) {
+        for rec in &mut msg.answers {
+            rec.ttl = rec.ttl.min(max_ttl);
         }
     }
 
@@ -804,6 +905,7 @@ impl ClashResolver for EnhancedResolver {
             );
             trace!("lru_cache cleared due to memory pressure");
         }
+        self.clear_fallback_cooldown();
     }
 
     fn fake_ip_enabled(&self) -> bool {
@@ -1506,6 +1608,135 @@ mod tests {
         assert_eq!(
             EnhancedResolver::ip_list_of_message(&answer),
             vec!["162.159.140.229".parse::<std::net::IpAddr>().unwrap()]
+        );
+        // Degraded main answers must have their TTL clamped so a transient
+        // fallback outage does not cache a possibly polluted IP for its full
+        // upstream TTL (300s in MockDnsClient).
+        assert!(
+            answer
+                .answers
+                .iter()
+                .all(|r| r.ttl <= super::DEGRADED_MAIN_ANSWER_MAX_TTL),
+            "degraded main answer TTL should be clamped"
+        );
+    }
+
+    /// After the fallback group fails once, subsequent rejected-main lookups
+    /// within the cooldown window must degrade to the main answer immediately
+    /// without consulting the dead fallback resolvers again.
+    #[tokio::test]
+    async fn test_ip_exchange_skips_fallback_while_in_cooldown() {
+        use crate::app::dns::filters::FallbackIPFilter;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AlwaysFallback;
+        impl FallbackIPFilter for AlwaysFallback {
+            fn apply(&self, _ip: &std::net::IpAddr) -> bool {
+                true
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingFailingClient {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::dns::Client for CountingFailingClient {
+            fn id(&self) -> String {
+                "counting-fallback".to_string()
+            }
+
+            async fn exchange(
+                &self,
+                _msg: &op::Message,
+            ) -> anyhow::Result<op::Message> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow::anyhow!("unreachable fallback"))
+            }
+        }
+
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.main = vec![Arc::new(MockDnsClient {
+            id: "main".to_string(),
+            ip: Some(Ipv4Addr::new(162, 159, 140, 229)),
+        }) as ThreadSafeDNSClient];
+        resolver.fallback = Some(vec![Arc::new(CountingFailingClient {
+            calls: fallback_calls.clone(),
+        }) as ThreadSafeDNSClient]);
+        resolver.fallback_ip_filters =
+            Some(vec![Box::new(AlwaysFallback) as Box<dyn FallbackIPFilter>]);
+        resolver.lru_cache = None;
+
+        let build_query = |domain: &str| {
+            let mut msg = op::Message::query();
+            let mut query = op::Query::new();
+            query.set_name(
+                rr::Name::from_str_relaxed(domain)
+                    .unwrap()
+                    .append_domain(&rr::Name::root())
+                    .unwrap(),
+            );
+            query.set_query_type(rr::RecordType::A);
+            msg.add_query(query);
+            msg
+        };
+
+        let first = resolver
+            .ip_exchange(&build_query("x.com"))
+            .await
+            .expect("first lookup should fall back to main answer");
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            first
+                .answers
+                .iter()
+                .all(|r| r.ttl <= super::DEGRADED_MAIN_ANSWER_MAX_TTL)
+        );
+
+        // Second lookup within cooldown must not call the fallback resolver.
+        let second = resolver
+            .ip_exchange(&build_query("twitter.com"))
+            .await
+            .expect("second lookup should use main answer without querying fallback");
+        assert_eq!(
+            fallback_calls.load(Ordering::SeqCst),
+            1,
+            "fallback should not be queried while in cooldown"
+        );
+        assert!(
+            second
+                .answers
+                .iter()
+                .all(|r| r.ttl <= super::DEGRADED_MAIN_ANSWER_MAX_TTL)
+        );
+
+        // Verify exponential backoff schedule: 30s -> 60s -> 120s -> 240s -> 300s (cap)
+        use std::time::Duration;
+        assert_eq!(
+            EnhancedResolver::fallback_backoff_duration(0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            EnhancedResolver::fallback_backoff_duration(1),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            EnhancedResolver::fallback_backoff_duration(2),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            EnhancedResolver::fallback_backoff_duration(3),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            EnhancedResolver::fallback_backoff_duration(4),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            EnhancedResolver::fallback_backoff_duration(10),
+            Duration::from_secs(300)
         );
     }
 

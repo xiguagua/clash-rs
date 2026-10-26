@@ -30,4 +30,8 @@ impl RuleDispatch {
             outbound_manager: Arc::new(OnceLock::new()),
         })
     }
+
+    pub fn is_ready(&self) -> bool {
+        self.router.get().is_some() && self.outbound_manager.get().is_some()
+    }
 }
