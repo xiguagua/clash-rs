@@ -2,7 +2,7 @@ use super::dns::ThreadSafeDNSResolver;
 use crate::{
     app::net::DEFAULT_OUTBOUND_INTERFACE,
     common::{
-        errors::{IntoIoResultExt as _, new_io_error},
+        errors::new_io_error,
         timed_future::TimedFuture,
         tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
@@ -10,7 +10,6 @@ use crate::{
     proxy::{AnyOutboundHandler, OutboundType},
     session::Session,
 };
-use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -942,15 +941,10 @@ impl ProxyManager {
                 ..Default::default()
             };
 
-            let (stream, connect_delay) = tokio::time::timeout(
-                timeout,
-                TimedFuture::new(
-                    outbound.connect_stream(&sess, dns_resolver.clone()),
-                ),
+            let (stream, connect_delay) = TimedFuture::new(
+                outbound.connect_stream(&sess, dns_resolver.clone()),
             )
-            .await
-            .context("URL test timeout")
-            .into_io()?;
+            .await;
 
             let stream = match stream {
                 Ok(s) => s,
@@ -977,15 +971,12 @@ impl ProxyManager {
             let resp = match uri.scheme() {
                 Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
                     let io = TokioIo::new(stream);
-                    let (mut sender, conn) = tokio::time::timeout(
-                        timeout,
-                        hyper::client::conn::http1::handshake(io),
-                    )
-                    .await
-                    .map_err(|_| new_io_error("HTTP handshake timed out"))?
-                    .map_err(|e| {
-                        new_io_error(format!("failed to handshake: {e}"))
-                    })?;
+                    let (mut sender, conn) =
+                        hyper::client::conn::http1::handshake(io)
+                            .await
+                            .map_err(|e| {
+                                new_io_error(format!("failed to handshake: {e}"))
+                            })?;
 
                     tokio::task::spawn(async move {
                         if let Err(err) = conn.await {
@@ -1008,28 +999,22 @@ impl ProxyManager {
                     let connector =
                         tokio_rustls::TlsConnector::from(Arc::new(tls_config));
 
-                    let (stream, delay) = tokio::time::timeout(
-                        timeout,
-                        TimedFuture::new(connector.connect(
-                            host.try_into().expect("must be valid SNI"),
-                            stream,
-                        )),
-                    )
-                    .await?;
+                    let (stream, delay) = TimedFuture::new(connector.connect(
+                        host.try_into().expect("must be valid SNI"),
+                        stream,
+                    ))
+                    .await;
 
                     let stream = stream?;
 
                     let io = TokioIo::new(stream);
 
-                    let (mut sender, conn) = tokio::time::timeout(
-                        timeout,
-                        hyper::client::conn::http1::handshake(io),
-                    )
-                    .await
-                    .map_err(|_| new_io_error("HTTPS handshake timed out"))?
-                    .map_err(|e| {
-                        new_io_error(format!("failed to handshake: {e}"))
-                    })?;
+                    let (mut sender, conn) =
+                        hyper::client::conn::http1::handshake(io)
+                            .await
+                            .map_err(|e| {
+                                new_io_error(format!("failed to handshake: {e}"))
+                            })?;
 
                     tokio::task::spawn(async move {
                         if let Err(err) = conn.await {
@@ -1048,29 +1033,24 @@ impl ProxyManager {
                 }
             };
 
-            let delay = match tokio::time::timeout(timeout, resp).await {
-                Ok((res, delay)) => match res {
-                    Ok(res) => {
-                        trace!(
-                            delay = ?delay,
-                            status = ?res.status(),
-                            "success"
-                        );
-                        Ok(delay)
-                    }
-                    Err(e) => {
-                        warn!(
-                            e = ?e,
-                            "failed"
-                        );
-                        Err(new_io_error(format!(
-                            "urltest for proxy {name} failed: {e}"
-                        )))
-                    }
-                },
-                Err(_) => {
-                    warn!("timed out");
-                    Err(new_io_error(format!("timeout for {url}").as_str()))
+            let (res, delay) = resp.await;
+            let delay = match res {
+                Ok(res) => {
+                    trace!(
+                        delay = ?delay,
+                        status = ?res.status(),
+                        "success"
+                    );
+                    Ok(delay)
+                }
+                Err(e) => {
+                    warn!(
+                        e = ?e,
+                        "failed"
+                    );
+                    Err(new_io_error(format!(
+                        "urltest for proxy {name} failed: {e}"
+                    )))
                 }
             }?;
 
@@ -1080,7 +1060,13 @@ impl ProxyManager {
             ))
         };
 
-        let result = tester.await;
+        let result = match tokio::time::timeout(timeout, tester).await {
+            Ok(res) => res,
+            Err(_) => {
+                warn!("timed out");
+                Err(new_io_error(format!("timeout for {url}")))
+            }
+        };
 
         self.report_alive(
             &name,
@@ -1338,5 +1324,91 @@ mod tests {
         assert!(!manager.alive(PROXY_DIRECT).await);
         assert_eq!(manager.last_delay(PROXY_DIRECT).await, None);
         assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_manager_overall_timeout() {
+        initialize();
+
+        let mut mock_resolver = MockClashResolver::new();
+        mock_resolver.expect_resolve().returning(|_, _| {
+            Ok(Some(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))))
+        });
+
+        let manager =
+            remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
+
+        #[derive(Debug)]
+        struct SlowConnectHandler;
+
+        impl crate::proxy::DialWithConnector for SlowConnectHandler {}
+
+        #[async_trait::async_trait]
+        impl crate::proxy::OutboundHandler for SlowConnectHandler {
+            fn name(&self) -> &str {
+                "slow-connect"
+            }
+
+            fn proto(&self) -> crate::proxy::OutboundType {
+                crate::proxy::OutboundType::Direct
+            }
+
+            async fn support_udp(&self) -> bool {
+                false
+            }
+
+            async fn connect_datagram(
+                &self,
+                _sess: &crate::session::Session,
+                _resolver: crate::app::dns::ThreadSafeDNSResolver,
+            ) -> std::io::Result<crate::app::dispatcher::BoxedInstrumentedDatagram>
+            {
+                unimplemented!()
+            }
+
+            async fn support_connector(&self) -> crate::proxy::ConnectorType {
+                crate::proxy::ConnectorType::Tcp
+            }
+
+            async fn connect_stream(
+                &self,
+                _sess: &crate::session::Session,
+                _resolver: crate::app::dns::ThreadSafeDNSResolver,
+            ) -> std::io::Result<crate::app::dispatcher::BoxedInstrumentedStream>
+            {
+                // Stage 1: connect takes 300ms (< 400ms timeout)
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                // Stage 2: HTTP response waits 300ms (< 400ms timeout),
+                // combined 600ms > 400ms overall timeout.
+                Ok(Box::new(InstrumentedStreamWrapper::new(
+                    tokio_test::io::Builder::new()
+                        .wait(Duration::from_millis(300))
+                        .build(),
+                )))
+            }
+        }
+
+        let handler: crate::proxy::AnyOutboundHandler =
+            Arc::new(SlowConnectHandler);
+        let start = std::time::Instant::now();
+        let result = manager
+            .url_test(
+                handler,
+                "http://www.gstatic.com/generate_204",
+                Some(Duration::from_millis(400)),
+            )
+            .await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("timeout"),
+            "expected timeout error"
+        );
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "overall timeout should cap total duration, took {:?}",
+            elapsed
+        );
     }
 }
