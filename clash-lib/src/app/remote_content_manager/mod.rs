@@ -374,7 +374,6 @@ impl ProxyManager {
         }
     }
 
-    #[cfg(test)]
     pub(crate) async fn report_delay(
         &self,
         name: &str,

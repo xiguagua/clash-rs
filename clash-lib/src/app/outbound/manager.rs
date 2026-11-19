@@ -278,6 +278,20 @@ impl OutboundManager {
             .await
     }
 
+    pub async fn report_group_delay(
+        &self,
+        group_name: &str,
+        result: &std::io::Result<(Duration, Duration)>,
+    ) {
+        let delay = result
+            .as_ref()
+            .map(|(actual, _)| *actual)
+            .unwrap_or_default();
+        self.proxy_manager
+            .report_delay(group_name, result.is_ok(), delay)
+            .await;
+    }
+
     pub fn get_proxy_providers(&self) -> HashMap<String, ArcProxyProvider> {
         self.proxy_providers.clone()
     }
