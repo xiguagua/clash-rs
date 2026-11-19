@@ -130,11 +130,16 @@ pub struct ProxyManager {
     /// A dead proxy is tested once every N rounds; if it succeeds,
     /// `consecutive_failures` resets to 0 and normal per-round testing resumes.
     backoff_rounds: u64,
-    /// Shared semaphore limiting concurrent healthcheck requests across all
-    /// groups and providers.
+    /// Shared semaphore limiting concurrent automatic healthcheck requests
+    /// across all groups and providers (`force = false`).
     /// Configurable via `CLASH_RS_HEALTHCHECK_CONCURRENCY` env var (default 8).
     /// Limits CPU/memory burst on low-RAM routers when many proxies are alive.
-    check_semaphore: Arc<Semaphore>,
+    auto_check_semaphore: Arc<Semaphore>,
+    /// Separate semaphore for manual user-triggered latency tests (`force = true`),
+    /// isolated from background healthchecks so manual tests are not blocked
+    /// behind periodic checks.
+    /// Configurable via `CLASH_RS_MANUAL_CHECK_CONCURRENCY` env var (default 16).
+    manual_check_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Clone, Default)]
@@ -152,18 +157,25 @@ impl ProxyManager {
             .and_then(|s| s.parse().ok())
             .filter(|v: &u64| *v > 0)
             .unwrap_or(12);
-        let concurrency = std::env::var("CLASH_RS_HEALTHCHECK_CONCURRENCY")
+        let auto_concurrency = std::env::var("CLASH_RS_HEALTHCHECK_CONCURRENCY")
             .ok()
             .and_then(|s| s.parse().ok())
             .filter(|v: &usize| *v > 0)
             .unwrap_or(8);
+        let manual_concurrency =
+            std::env::var("CLASH_RS_MANUAL_CHECK_CONCURRENCY")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|v: &usize| *v > 0)
+                .unwrap_or(16);
         Self {
             dns_resolver,
             proxy_state: Default::default(),
             fw_mark,
             check_round: Arc::new(AtomicU64::new(0)),
             backoff_rounds,
-            check_semaphore: Arc::new(Semaphore::new(concurrency)),
+            auto_check_semaphore: Arc::new(Semaphore::new(auto_concurrency)),
+            manual_check_semaphore: Arc::new(Semaphore::new(manual_concurrency)),
         }
     }
 
@@ -246,10 +258,14 @@ impl ProxyManager {
         }
 
         let mut futs = vec![];
-        // Limit concurrency to avoid burst resource consumption on low-RAM
-        // routers. Configurable via CLASH_RS_HEALTHCHECK_CONCURRENCY
-        // env var (default 8).
-        let sem = self.check_semaphore.clone();
+        // Isolate manual user-triggered tests (`force = true`, default 16) from
+        // background automatic healthchecks (`force = false`, default 8) so
+        // periodic checks do not stall manual latency tests.
+        let sem = if force {
+            self.manual_check_semaphore.clone()
+        } else {
+            self.auto_check_semaphore.clone()
+        };
         for outbound in to_test {
             let outbound = outbound.clone();
             let url = url.to_owned();
