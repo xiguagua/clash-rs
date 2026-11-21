@@ -43,7 +43,10 @@ use crate::{
         hysteria2, loadbalance, reject, relay,
         selector::{self, ThreadSafeSelectorControl},
         socks, trojan, urltest,
-        utils::{DirectConnector, OutboundHandlerRegistry, ProxyConnector},
+        utils::{
+            DirectConnector, OutboundHandlerRegistry, ProxyConnector,
+            ProxyRateLimitConfig, RateLimiterRegistry, wrap_rate_limited,
+        },
         vless, vmess,
     },
 };
@@ -100,6 +103,35 @@ impl OutboundManager {
         fw_mark: Option<u32>,
         registry: OutboundHandlerRegistry,
     ) -> Result<Self, Error> {
+        Self::new_with_rate_limits(
+            outbounds,
+            outbound_groups,
+            proxy_providers,
+            proxy_names,
+            dns_resolver,
+            cache_store,
+            cwd,
+            fw_mark,
+            registry,
+            HashMap::new(),
+            Arc::new(RateLimiterRegistry::new()),
+        )
+        .await
+    }
+
+    pub async fn new_with_rate_limits(
+        outbounds: Vec<AnyOutboundHandler>,
+        outbound_groups: Vec<OutboundGroupProtocol>,
+        proxy_providers: HashMap<String, OutboundProxyProviderDef>,
+        proxy_names: Vec<String>,
+        dns_resolver: ThreadSafeDNSResolver,
+        cache_store: ThreadSafeCacheFile,
+        cwd: String,
+        fw_mark: Option<u32>,
+        registry: OutboundHandlerRegistry,
+        proxy_rate_limits: HashMap<String, ProxyRateLimitConfig>,
+        rate_limiter_registry: Arc<RateLimiterRegistry>,
+    ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
         // Once fully assembled it is written into the shared registry so that
         // DNS clients and the HTTP client can look up any handler by name.
@@ -116,8 +148,14 @@ impl OutboundManager {
         };
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(cwd, proxy_providers, dns_resolver)
-            .await?;
+        m.load_proxy_providers(
+            cwd,
+            proxy_providers,
+            dns_resolver,
+            proxy_rate_limits,
+            rate_limiter_registry,
+        )
+        .await?;
 
         debug!("initializing handlers");
         m.load_handlers(
@@ -337,6 +375,20 @@ impl OutboundManager {
         }
 
         Ok(())
+    }
+
+    pub fn load_plain_outbounds_with_rate_limits(
+        outbounds: Vec<OutboundProxyProtocol>,
+        rate_limits: &HashMap<String, ProxyRateLimitConfig>,
+        limiter_registry: &RateLimiterRegistry,
+    ) -> Vec<AnyOutboundHandler> {
+        Self::load_plain_outbounds(outbounds)
+            .into_iter()
+            .map(|h| {
+                let rl = rate_limits.get(h.name());
+                wrap_rate_limited(h, rl, limiter_registry)
+            })
+            .collect()
     }
 
     pub fn load_plain_outbounds(
@@ -944,22 +996,27 @@ impl OutboundManager {
         cwd: String,
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
+        proxy_rate_limits: HashMap<String, ProxyRateLimitConfig>,
+        rate_limiter_registry: Arc<RateLimiterRegistry>,
     ) -> Result<(), Error> {
         let proxy_manager = &self.proxy_manager;
         let provider_registry = &mut self.proxy_providers;
         let registry = self.registry.clone();
+        let proxy_rate_limits = Arc::new(proxy_rate_limits);
         let make_proxy_set_provider =
             move |name: &str,
                   vehicle: ThreadSafeProviderVehicle,
                   interval_secs: u64,
                   hc: HealthCheck|
                   -> Result<ArcProxyProvider, Error> {
-                ProxySetProvider::new(
+                ProxySetProvider::new_with_rate_limits(
                     name.to_owned(),
                     Duration::from_secs(interval_secs),
                     vehicle,
                     hc,
                     Some(registry.clone()),
+                    proxy_rate_limits.clone(),
+                    rate_limiter_registry.clone(),
                 )
                 .map(|p| Arc::new(p) as ArcProxyProvider)
                 .map_err(|x| {

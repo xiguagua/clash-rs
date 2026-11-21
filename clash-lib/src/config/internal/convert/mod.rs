@@ -138,6 +138,7 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
                 (name, provider)
             })
             .collect(),
+        proxy_rate_limits: c.proxy_rate_limits.take().unwrap_or_default(),
     }
     .validate()
 }

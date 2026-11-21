@@ -43,6 +43,8 @@ pub struct Config {
     pub proxy_providers: HashMap<String, OutboundProxyProviderDef>,
     pub listeners: HashSet<InboundOpts>,
     pub inbound_providers: HashMap<String, InboundProviderDef>,
+    pub proxy_rate_limits:
+        HashMap<String, crate::proxy::utils::ProxyRateLimitConfig>,
 }
 
 impl Config {

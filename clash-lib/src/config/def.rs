@@ -495,6 +495,11 @@ pub struct Config {
     #[serde(rename = "inbound-providers")]
     /// Remote or file-based inbound listener providers. Keyed by provider name.
     pub inbound_provider: Option<HashMap<String, InboundProviderDef>>,
+
+    #[serde(rename = "proxy-rate-limits")]
+    /// Optional per-proxy download rate limit rules keyed by proxy name.
+    pub proxy_rate_limits:
+        Option<HashMap<String, crate::proxy::utils::ProxyRateLimitConfig>>,
 }
 
 impl TryFrom<PathBuf> for Config {
