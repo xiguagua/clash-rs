@@ -3,7 +3,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -67,55 +67,42 @@ pub fn parse_bandwidth(input: &str) -> Result<u64, String> {
         return Err(format!("invalid bandwidth value in `{input}`"));
     }
 
-    let unit = unit_raw.trim().to_ascii_lowercase();
-    let bytes_per_sec = match unit.as_str() {
-        "" | "b/s" | "bps_bytes" => value,
-        "bps" | "bit/s" | "bits/s" => value / 8.0,
-        "kbps" | "kb/s_bits" | "kbit/s" => value * 1_000.0 / 8.0,
-        "mbps" | "mbit/s" => value * 1_000_000.0 / 8.0,
-        "gbps" | "gbit/s" => value * 1_000_000_000.0 / 8.0,
-        "kb" | "kb/s" | "kbps_bytes" => value * 1_000.0,
-        "kib" | "kib/s" | "k" => value * 1_024.0,
-        "mb" | "mb/s" => value * 1_000_000.0,
-        "mib" | "mib/s" | "m" => value * 1_048_576.0,
-        "gb" | "gb/s" => value * 1_000_000_000.0,
-        "gib" | "gib/s" | "g" => value * 1_073_741_824.0,
-        _ => {
-            // Handle case-sensitive distinction like "MBps" vs "Mbps" before lowercasing
-            // if someone passes "KBps" / "MBps" / "GBps".
-            return Err(format!(
-                "unsupported bandwidth unit `{unit_raw}` in `{input}`"
-            ));
-        }
+    let unit_trimmed = unit_raw.trim();
+    let bytes_per_sec = match unit_trimmed {
+        // Case-sensitive byte/s forms (distinguished from bit/s `bps`/`Kbps`/`Mbps`/`Gbps`).
+        "Bps" => value,
+        "KBps" => value * 1_000.0,
+        "KiBps" => value * 1_024.0,
+        "MBps" => value * 1_000_000.0,
+        "MiBps" => value * 1_048_576.0,
+        "GBps" => value * 1_000_000_000.0,
+        "GiBps" => value * 1_073_741_824.0,
+        _ => match unit_trimmed.to_ascii_lowercase().as_str() {
+            "" | "b/s" => value,
+            "bps" | "bit/s" | "bits/s" => value / 8.0,
+            "kbps" | "kbit/s" => value * 1_000.0 / 8.0,
+            "mbps" | "mbit/s" => value * 1_000_000.0 / 8.0,
+            "gbps" | "gbit/s" => value * 1_000_000_000.0 / 8.0,
+            "kb" | "kb/s" => value * 1_000.0,
+            "kib" | "kib/s" | "k" => value * 1_024.0,
+            "mb" | "mb/s" => value * 1_000_000.0,
+            "mib" | "mib/s" | "m" => value * 1_048_576.0,
+            "gb" | "gb/s" => value * 1_000_000_000.0,
+            "gib" | "gib/s" | "g" => value * 1_073_741_824.0,
+            _ => {
+                return Err(format!(
+                    "unsupported bandwidth unit `{unit_trimmed}` in `{input}`"
+                ));
+            }
+        },
     };
 
-    Ok(bytes_per_sec.round() as u64)
-}
-
-fn parse_bandwidth_case_aware(input: &str) -> Result<u64, String> {
-    let s = input.trim();
-    let num_end = s
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(s.len());
-    let (num_str, unit_raw) = s.split_at(num_end);
-    let unit = unit_raw.trim();
-    if matches!(unit, "KBps" | "MBps" | "GBps") {
-        let value: f64 = num_str
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid bandwidth number in `{input}`"))?;
-        if !value.is_finite() || value < 0.0 {
-            return Err(format!("invalid bandwidth value in `{input}`"));
-        }
-        let mult = match unit {
-            "KBps" => 1_000.0,
-            "MBps" => 1_000_000.0,
-            "GBps" => 1_000_000_000.0,
-            _ => unreachable!(),
-        };
-        return Ok((value * mult).round() as u64);
+    let rounded = bytes_per_sec.round();
+    if !rounded.is_finite() || rounded > u64::MAX as f64 {
+        return Err(format!("bandwidth value overflow in `{input}`"));
     }
-    parse_bandwidth(input)
+
+    Ok(rounded as u64)
 }
 
 fn deserialize_bandwidth<'de, D>(deserializer: D) -> Result<u64, D::Error>
@@ -133,14 +120,15 @@ where
     match BandwidthValue::deserialize(deserializer)? {
         BandwidthValue::Int(v) => Ok(v),
         BandwidthValue::Float(v) => {
-            if v.is_finite() && v >= 0.0 {
-                Ok(v.round() as u64)
+            let rounded = v.round();
+            if rounded.is_finite() && rounded >= 0.0 && rounded <= u64::MAX as f64 {
+                Ok(rounded as u64)
             } else {
                 Err(serde::de::Error::custom("invalid bandwidth float"))
             }
         }
         BandwidthValue::Str(s) => {
-            parse_bandwidth_case_aware(&s).map_err(serde::de::Error::custom)
+            parse_bandwidth(&s).map_err(serde::de::Error::custom)
         }
     }
 }
@@ -158,13 +146,14 @@ pub fn extract_rate_limit_from_mapping(
             } else if let Some(f) = n.as_f64()
                 && f.is_finite()
                 && f >= 0.0
+                && f.round() <= u64::MAX as f64
             {
                 f.round() as u64
             } else {
                 return None;
             }
         }
-        serde_yaml::Value::String(s) => parse_bandwidth_case_aware(s).ok()?,
+        serde_yaml::Value::String(s) => parse_bandwidth(s).ok()?,
         _ => return None,
     };
 
@@ -277,7 +266,7 @@ impl SharedTokenBucket {
 /// Registry of shared token buckets keyed by `rate-limit-group`.
 #[derive(Debug, Default)]
 pub struct RateLimiterRegistry {
-    buckets: Mutex<HashMap<String, Arc<SharedTokenBucket>>>,
+    buckets: Mutex<HashMap<String, Weak<SharedTokenBucket>>>,
 }
 
 impl RateLimiterRegistry {
@@ -291,14 +280,15 @@ impl RateLimiterRegistry {
         bytes_per_sec: u64,
     ) -> Arc<SharedTokenBucket> {
         let mut guard = self.buckets.lock().unwrap();
-        if let Some(existing) = guard.get(group) {
+        if let Some(existing) = guard.get(group).and_then(Weak::upgrade) {
             existing.update_rate(bytes_per_sec);
-            existing.clone()
-        } else {
-            let bucket = Arc::new(SharedTokenBucket::new(bytes_per_sec));
-            guard.insert(group.to_owned(), bucket.clone());
-            bucket
+            return existing;
         }
+
+        guard.retain(|_, w| w.strong_count() > 0);
+        let bucket = Arc::new(SharedTokenBucket::new(bytes_per_sec));
+        guard.insert(group.to_owned(), Arc::downgrade(&bucket));
+        bucket
     }
 }
 
@@ -517,10 +507,8 @@ impl AsyncWrite for RateLimitedStream {
 }
 
 impl ProxyStream for RateLimitedStream {
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
-        self.inner.underlying_socket()
-    }
+    // Intentionally do NOT forward `underlying_socket()` so Linux `zero_copy`
+    // splice cannot bypass `AsyncRead::poll_read` rate limiting.
 }
 
 #[async_trait]
@@ -663,14 +651,19 @@ mod tests {
 
     #[test]
     fn test_parse_bandwidth_units() {
-        assert_eq!(parse_bandwidth_case_aware("4Mbps").unwrap(), 500_000);
-        assert_eq!(parse_bandwidth_case_aware("3.5 Mbps").unwrap(), 437_500);
-        assert_eq!(parse_bandwidth_case_aware("800Kbps").unwrap(), 100_000);
-        assert_eq!(parse_bandwidth_case_aware("2MB/s").unwrap(), 2_000_000);
-        assert_eq!(parse_bandwidth_case_aware("2MiB/s").unwrap(), 2_097_152);
-        assert_eq!(parse_bandwidth_case_aware("500KBps").unwrap(), 500_000);
-        assert_eq!(parse_bandwidth_case_aware("1024").unwrap(), 1024);
-        assert!(parse_bandwidth_case_aware("invalid").is_err());
+        assert_eq!(parse_bandwidth("4Mbps").unwrap(), 500_000);
+        assert_eq!(parse_bandwidth("3.5 Mbps").unwrap(), 437_500);
+        assert_eq!(parse_bandwidth("800Kbps").unwrap(), 100_000);
+        assert_eq!(parse_bandwidth("800bps").unwrap(), 100);
+        assert_eq!(parse_bandwidth("800Bps").unwrap(), 800);
+        assert_eq!(parse_bandwidth("2MB/s").unwrap(), 2_000_000);
+        assert_eq!(parse_bandwidth("2MiB/s").unwrap(), 2_097_152);
+        assert_eq!(parse_bandwidth("500KBps").unwrap(), 500_000);
+        assert_eq!(parse_bandwidth("2MBps").unwrap(), 2_000_000);
+        assert_eq!(parse_bandwidth("2MiBps").unwrap(), 2_097_152);
+        assert_eq!(parse_bandwidth("1024").unwrap(), 1024);
+        assert!(parse_bandwidth("invalid").is_err());
+        assert!(parse_bandwidth("99999999999999999999GB/s").is_err());
     }
 
     #[test]
