@@ -626,17 +626,14 @@ impl EnhancedResolver {
         // When `respect-rules` is enabled, don't penalize fallback resolvers
         // for failures during bootstrap before the router and outbound manager
         // are ready (when dials temporarily fall back to DIRECT).
-        if self
-            .rule_dispatch
-            .as_ref()
-            .is_some_and(|rd| !rd.is_ready())
-        {
+        if self.rule_dispatch.as_ref().is_some_and(|rd| !rd.is_ready()) {
             return;
         }
         if let Ok(mut guard) = self.fallback_cooldown.lock() {
             let cooldown =
                 Self::fallback_backoff_duration(guard.consecutive_failures);
-            guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+            guard.consecutive_failures =
+                guard.consecutive_failures.saturating_add(1);
             guard.until = Some(Instant::now() + cooldown);
         }
     }
@@ -1699,7 +1696,9 @@ mod tests {
         let second = resolver
             .ip_exchange(&build_query("twitter.com"))
             .await
-            .expect("second lookup should use main answer without querying fallback");
+            .expect(
+                "second lookup should use main answer without querying fallback",
+            );
         assert_eq!(
             fallback_calls.load(Ordering::SeqCst),
             1,

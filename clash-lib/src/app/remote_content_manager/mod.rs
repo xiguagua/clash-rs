@@ -2,9 +2,7 @@ use super::dns::ThreadSafeDNSResolver;
 use crate::{
     app::net::DEFAULT_OUTBOUND_INTERFACE,
     common::{
-        errors::new_io_error,
-        timed_future::TimedFuture,
-        tls::GLOBAL_ROOT_STORE,
+        errors::new_io_error, timed_future::TimedFuture, tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
     },
     proxy::{AnyOutboundHandler, OutboundType},
@@ -162,12 +160,11 @@ impl ProxyManager {
             .and_then(|s| s.parse().ok())
             .filter(|v: &usize| *v > 0)
             .unwrap_or(8);
-        let manual_concurrency =
-            std::env::var("CLASH_RS_MANUAL_CHECK_CONCURRENCY")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .filter(|v: &usize| *v > 0)
-                .unwrap_or(16);
+        let manual_concurrency = std::env::var("CLASH_RS_MANUAL_CHECK_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|v: &usize| *v > 0)
+            .unwrap_or(16);
         Self {
             dns_resolver,
             proxy_state: Default::default(),
@@ -987,11 +984,9 @@ impl ProxyManager {
                 Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
                     let io = TokioIo::new(stream);
                     let (mut sender, conn) =
-                        hyper::client::conn::http1::handshake(io)
-                            .await
-                            .map_err(|e| {
-                                new_io_error(format!("failed to handshake: {e}"))
-                            })?;
+                        hyper::client::conn::http1::handshake(io).await.map_err(
+                            |e| new_io_error(format!("failed to handshake: {e}")),
+                        )?;
 
                     tokio::task::spawn(async move {
                         if let Err(err) = conn.await {
@@ -1025,11 +1020,9 @@ impl ProxyManager {
                     let io = TokioIo::new(stream);
 
                     let (mut sender, conn) =
-                        hyper::client::conn::http1::handshake(io)
-                            .await
-                            .map_err(|e| {
-                                new_io_error(format!("failed to handshake: {e}"))
-                            })?;
+                        hyper::client::conn::http1::handshake(io).await.map_err(
+                            |e| new_io_error(format!("failed to handshake: {e}")),
+                        )?;
 
                     tokio::task::spawn(async move {
                         if let Err(err) = conn.await {
@@ -1403,8 +1396,7 @@ mod tests {
             }
         }
 
-        let handler: crate::proxy::AnyOutboundHandler =
-            Arc::new(SlowConnectHandler);
+        let handler: crate::proxy::AnyOutboundHandler = Arc::new(SlowConnectHandler);
         let start = std::time::Instant::now();
         let result = manager
             .url_test(

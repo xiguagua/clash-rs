@@ -159,7 +159,10 @@ pub async fn new_tcp_stream(
             }
             Ok(Err(e)) => return Err(e),
             Err(elapsed) => {
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, elapsed));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    elapsed,
+                ));
             }
         };
     }
@@ -408,7 +411,10 @@ pub fn new_std_udp_socket(
                         );
                     }
                     Err(e) => {
-                        error!("failed to bind socket to interface {}: {e}", iface.name);
+                        error!(
+                            "failed to bind socket to interface {}: {e}",
+                            iface.name
+                        );
                         return Err(e);
                     }
                 }

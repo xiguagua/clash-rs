@@ -215,15 +215,14 @@ impl Handler {
         idle_timeout: Duration,
         heartbeat_interval: Duration,
     ) -> Result<(Option<IdleTimeout>, Option<Duration>)> {
-        let max_idle_timeout = if idle_timeout.is_zero() {
-            None
-        } else {
-            Some(
-                idle_timeout
-                    .try_into()
-                    .map_err(|e| anyhow::anyhow!("invalid tuic idle-timeout: {e}"))?,
-            )
-        };
+        let max_idle_timeout =
+            if idle_timeout.is_zero() {
+                None
+            } else {
+                Some(idle_timeout.try_into().map_err(|e| {
+                    anyhow::anyhow!("invalid tuic idle-timeout: {e}")
+                })?)
+            };
 
         let keep_alive_interval = if heartbeat_interval.is_zero() {
             None
@@ -775,20 +774,16 @@ mod tests {
         assert_eq!(ka, Some(Duration::from_secs(3)));
 
         // idle_timeout == 0 disables max_idle_timeout
-        let (idle, ka) = Handler::compute_timeouts(
-            Duration::ZERO,
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        let (idle, ka) =
+            Handler::compute_timeouts(Duration::ZERO, Duration::from_secs(3))
+                .unwrap();
         assert!(idle.is_none());
         assert_eq!(ka, Some(Duration::from_secs(3)));
 
         // heartbeat_interval == 0 disables keep_alive_interval
-        let (idle, ka) = Handler::compute_timeouts(
-            Duration::from_secs(30),
-            Duration::ZERO,
-        )
-        .unwrap();
+        let (idle, ka) =
+            Handler::compute_timeouts(Duration::from_secs(30), Duration::ZERO)
+                .unwrap();
         assert!(idle.is_some());
         assert!(ka.is_none());
 

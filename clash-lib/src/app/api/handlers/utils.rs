@@ -71,27 +71,26 @@ pub async fn group_url_test(
         .await
         .and_then(|active| members.iter().position(|p| p.name() == active.name()));
 
-    let selected: std::io::Result<(Duration, Duration)> =
-        if let Some(idx) = active_idx {
-            match results.get(idx) {
-                Some(Ok(latency)) => Ok(*latency),
-                Some(Err(err)) => Err(io::Error::other(err.to_string())),
-                None => Err(io::Error::other(
-                    "missing latency result for active proxy",
-                )),
-            }
-        } else if let Some(best) = results
-            .iter()
-            .filter_map(|r| r.as_ref().ok().copied())
-            .min_by_key(|(actual, _)| *actual)
-        {
-            // Groups without a single active proxy (e.g. LoadBalance, Smart).
-            Ok(best)
-        } else if let Some(Err(err)) = results.first() {
-            Err(io::Error::other(err.to_string()))
-        } else {
-            Err(io::Error::other("no proxies in group"))
-        };
+    let selected: std::io::Result<(Duration, Duration)> = if let Some(idx) =
+        active_idx
+    {
+        match results.get(idx) {
+            Some(Ok(latency)) => Ok(*latency),
+            Some(Err(err)) => Err(io::Error::other(err.to_string())),
+            None => Err(io::Error::other("missing latency result for active proxy")),
+        }
+    } else if let Some(best) = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().copied())
+        .min_by_key(|(actual, _)| *actual)
+    {
+        // Groups without a single active proxy (e.g. LoadBalance, Smart).
+        Ok(best)
+    } else if let Some(Err(err)) = results.first() {
+        Err(io::Error::other(err.to_string()))
+    } else {
+        Err(io::Error::other("no proxies in group"))
+    };
 
     // 将最终选中节点的测速结果同步写入 group 自身的 alive/history,
     // 保证 GET /proxies 中 group 的状态与延迟历史仍然准确。
