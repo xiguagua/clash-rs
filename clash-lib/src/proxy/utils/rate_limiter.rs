@@ -209,14 +209,15 @@ impl std::fmt::Debug for SharedTokenBucket {
 impl SharedTokenBucket {
     pub fn new(bytes_per_sec: u64) -> Self {
         let rate = (bytes_per_sec.max(1)) as f64;
-        // Allow a 250ms burst (minimum 64 KiB) so TLS handshakes and initial
-        // segments do not stall, while steady-state throughput tracks `rate`.
-        let burst = f64::max(64.0 * 1024.0, rate * 0.25);
+        // Allow a 100ms burst cap (minimum 16 KiB) so a single read can cover a
+        // TLS record without micro-fragmenting, while starting empty (0 tokens)
+        // so newly created buckets do not grant an unthrottled initial burst.
+        let burst = f64::max(16.0 * 1024.0, rate * 0.1);
         Self {
             state: Mutex::new(BucketState {
                 rate_bytes_per_sec: rate,
                 burst_bytes: burst,
-                tokens: burst,
+                tokens: 0.0,
                 last_refill: tokio::time::Instant::now(),
             }),
         }
@@ -225,7 +226,7 @@ impl SharedTokenBucket {
     /// Updates the rate if the config changed across a reload.
     pub fn update_rate(&self, bytes_per_sec: u64) {
         let rate = (bytes_per_sec.max(1)) as f64;
-        let burst = f64::max(64.0 * 1024.0, rate * 0.25);
+        let burst = f64::max(16.0 * 1024.0, rate * 0.1);
         let mut guard = self.state.lock().unwrap();
         guard.refill(tokio::time::Instant::now());
         guard.rate_bytes_per_sec = rate;
@@ -235,8 +236,38 @@ impl SharedTokenBucket {
         }
     }
 
-    /// Returns `None` if the bucket has positive tokens and a read may proceed,
-    /// or `Some(wait)` with the duration to sleep before re-checking.
+    /// Reserves up to `max_bytes` from the bucket when at least 1 token is
+    /// available, or returns `Err(wait)` with the duration to sleep before
+    /// re-checking. Unused bytes from a shorter read must be returned via
+    /// [`refund`](Self::refund).
+    pub fn poll_acquire_budget(&self, max_bytes: usize) -> Result<usize, Duration> {
+        let now = tokio::time::Instant::now();
+        let mut guard = self.state.lock().unwrap();
+        guard.refill(now);
+        if guard.tokens >= 1.0 {
+            let available = guard.tokens.floor() as usize;
+            let granted = available.min(max_bytes).max(1);
+            guard.tokens -= granted as f64;
+            Ok(granted)
+        } else {
+            let target = f64::min(4096.0, guard.burst_bytes * 0.25).max(1.0);
+            let deficit = (target - guard.tokens).max(1.0);
+            let secs = (deficit / guard.rate_bytes_per_sec).clamp(0.001, 0.5);
+            Err(Duration::from_secs_f64(secs))
+        }
+    }
+
+    /// Returns unused reserved bytes back to the bucket after a short or pending read.
+    pub fn refund(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        guard.tokens = (guard.tokens + bytes as f64).min(guard.burst_bytes);
+    }
+
+    /// Returns `None` if the bucket has positive tokens and a datagram read may
+    /// proceed, or `Some(wait)` with the duration to sleep before re-checking.
     pub fn poll_acquire(&self) -> Option<Duration> {
         let now = tokio::time::Instant::now();
         let mut guard = self.state.lock().unwrap();
@@ -250,7 +281,7 @@ impl SharedTokenBucket {
         }
     }
 
-    /// Deducts the actual number of bytes read from the bucket.
+    /// Deducts the actual number of bytes read from the bucket (used by datagrams).
     pub fn consume(&self, bytes: usize) {
         let now = tokio::time::Instant::now();
         let mut guard = self.state.lock().unwrap();
@@ -440,6 +471,11 @@ impl AsyncRead for RateLimitedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let max_read = buf.remaining();
+        if max_read == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
         loop {
             if let Some(sleep) = self.sleep.as_mut() {
                 if sleep.as_mut().poll(cx).is_pending() {
@@ -448,22 +484,30 @@ impl AsyncRead for RateLimitedStream {
                 self.sleep = None;
             }
 
-            if let Some(wait) = self.bucket.poll_acquire() {
-                let mut sleep = Box::pin(tokio::time::sleep(wait));
-                if sleep.as_mut().poll(cx).is_pending() {
-                    self.sleep = Some(sleep);
-                    return Poll::Pending;
+            let granted = match self.bucket.poll_acquire_budget(max_read) {
+                Ok(n) => n,
+                Err(wait) => {
+                    let mut sleep = Box::pin(tokio::time::sleep(wait));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        self.sleep = Some(sleep);
+                        return Poll::Pending;
+                    }
+                    continue;
                 }
-                continue;
-            }
+            };
 
-            let before = buf.filled().len();
-            let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-            if let Poll::Ready(Ok(())) = &res {
-                let read_bytes = buf.filled().len().saturating_sub(before);
-                if read_bytes > 0 {
-                    self.bucket.consume(read_bytes);
-                }
+            let (res, read_bytes) = {
+                let mut limited = ReadBuf::new(buf.initialize_unfilled_to(granted));
+                let res = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
+                let n = limited.filled().len();
+                (res, n)
+            };
+            if read_bytes > 0 {
+                buf.advance(read_bytes);
+            }
+            let unused = granted.saturating_sub(read_bytes);
+            if unused > 0 {
+                self.bucket.refund(unused);
             }
             return res;
         }
