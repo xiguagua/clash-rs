@@ -207,12 +207,17 @@ impl std::fmt::Debug for SharedTokenBucket {
 }
 
 impl SharedTokenBucket {
-    pub fn new(bytes_per_sec: u64) -> Self {
+    fn compute_rate_and_burst(bytes_per_sec: u64) -> (f64, f64) {
         let rate = (bytes_per_sec.max(1)) as f64;
         // Allow a 100ms burst cap (minimum 16 KiB) so a single read can cover a
         // TLS record without micro-fragmenting, while starting empty (0 tokens)
         // so newly created buckets do not grant an unthrottled initial burst.
         let burst = f64::max(16.0 * 1024.0, rate * 0.1);
+        (rate, burst)
+    }
+
+    pub fn new(bytes_per_sec: u64) -> Self {
+        let (rate, burst) = Self::compute_rate_and_burst(bytes_per_sec);
         Self {
             state: Mutex::new(BucketState {
                 rate_bytes_per_sec: rate,
@@ -225,8 +230,7 @@ impl SharedTokenBucket {
 
     /// Updates the rate if the config changed across a reload.
     pub fn update_rate(&self, bytes_per_sec: u64) {
-        let rate = (bytes_per_sec.max(1)) as f64;
-        let burst = f64::max(16.0 * 1024.0, rate * 0.1);
+        let (rate, burst) = Self::compute_rate_and_burst(bytes_per_sec);
         let mut guard = self.state.lock().unwrap();
         guard.refill(tokio::time::Instant::now());
         guard.rate_bytes_per_sec = rate;
@@ -241,7 +245,17 @@ impl SharedTokenBucket {
     /// re-checking. Unused bytes from a shorter read must be returned via
     /// [`refund`](Self::refund).
     pub fn poll_acquire_budget(&self, max_bytes: usize) -> Result<usize, Duration> {
-        let now = tokio::time::Instant::now();
+        self.poll_acquire_budget_at(tokio::time::Instant::now(), max_bytes)
+    }
+
+    fn poll_acquire_budget_at(
+        &self,
+        now: tokio::time::Instant,
+        max_bytes: usize,
+    ) -> Result<usize, Duration> {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
         let mut guard = self.state.lock().unwrap();
         guard.refill(now);
         if guard.tokens >= 1.0 {
@@ -266,16 +280,20 @@ impl SharedTokenBucket {
         guard.tokens = (guard.tokens + bytes as f64).min(guard.burst_bytes);
     }
 
-    /// Returns `None` if the bucket has positive tokens and a datagram read may
-    /// proceed, or `Some(wait)` with the duration to sleep before re-checking.
+    /// Returns `None` if the bucket has at least 1 token and a datagram read
+    /// may proceed, or `Some(wait)` with the duration to sleep before
+    /// re-checking.
     pub fn poll_acquire(&self) -> Option<Duration> {
-        let now = tokio::time::Instant::now();
+        self.poll_acquire_at(tokio::time::Instant::now())
+    }
+
+    fn poll_acquire_at(&self, now: tokio::time::Instant) -> Option<Duration> {
         let mut guard = self.state.lock().unwrap();
         guard.refill(now);
-        if guard.tokens > 0.0 {
+        if guard.tokens >= 1.0 {
             None
         } else {
-            let deficit = -guard.tokens + 1.0;
+            let deficit = 1.0 - guard.tokens;
             let secs = (deficit / guard.rate_bytes_per_sec).clamp(0.001, 0.5);
             Some(Duration::from_secs_f64(secs))
         }
@@ -721,10 +739,134 @@ mod tests {
         assert_eq!(cfg.rate_limit_group.as_deref(), Some("sub-123"));
     }
 
+    #[test]
+    fn test_token_bucket_starts_empty_and_reserves_budget() {
+        let bucket = SharedTokenBucket::new(100_000);
+        let t0 = bucket.state.lock().unwrap().last_refill;
+
+        // Starts empty: neither stream nor datagram acquire succeeds at t0.
+        assert!(bucket.poll_acquire_budget_at(t0, 4096).is_err());
+        assert!(bucket.poll_acquire_at(t0).is_some());
+        assert_eq!(bucket.poll_acquire_budget_at(t0, 0).unwrap(), 0);
+
+        // After 50ms at 100 KB/s => 5_000 tokens available.
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(bucket.poll_acquire_budget_at(t1, 3_000).unwrap(), 3_000);
+        // Second concurrent acquire only sees the remaining 2_000 tokens.
+        assert_eq!(bucket.poll_acquire_budget_at(t1, 8_192).unwrap(), 2_000);
+        // Bucket is now empty again.
+        assert!(bucket.poll_acquire_budget_at(t1, 1024).is_err());
+
+        // Refund returns unused tokens and caps at burst_bytes (16 KiB for 100 KB/s).
+        bucket.refund(1_500);
+        assert_eq!(bucket.poll_acquire_budget_at(t1, 4_096).unwrap(), 1_500);
+        bucket.refund(100_000);
+        assert_eq!(
+            bucket.poll_acquire_budget_at(t1, 100_000).unwrap(),
+            16 * 1024
+        );
+
+        // Sub-1.0 token is not enough for poll_acquire (unified >= 1.0 threshold).
+        {
+            let mut guard = bucket.state.lock().unwrap();
+            guard.tokens = 0.5;
+        }
+        assert!(bucket.poll_acquire_at(t1).is_some());
+        assert!(bucket.poll_acquire_budget_at(t1, 1024).is_err());
+
+        // update_rate clamps tokens down to the new burst cap.
+        let big = SharedTokenBucket::new(1_000_000); // burst = 100_000
+        let bt0 = big.state.lock().unwrap().last_refill;
+        {
+            let mut guard = big.state.lock().unwrap();
+            guard.tokens = 100_000.0;
+        }
+        big.update_rate(100_000); // new burst = 16 KiB
+        assert_eq!(big.poll_acquire_budget_at(bt0, 100_000).unwrap(), 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limited_stream_caps_read_and_refunds() {
+        use tokio::io::AsyncWriteExt;
+
+        let bucket = Arc::new(SharedTokenBucket::new(200_000));
+        let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+        let mut stream = RateLimitedStream {
+            inner: Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
+                reader,
+            )),
+            bucket: bucket.clone(),
+            sleep: None,
+        };
+
+        // 1. Poll::Pending refunds the entire reserved budget.
+        {
+            let mut guard = bucket.state.lock().unwrap();
+            guard.tokens = 4096.0;
+            guard.last_refill = tokio::time::Instant::now();
+        }
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut raw = [0u8; 4096];
+        let mut rb = ReadBuf::new(&mut raw);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut rb),
+            Poll::Pending
+        ));
+        assert!(
+            bucket.state.lock().unwrap().tokens >= 4096.0,
+            "pending read must refund full reserved budget"
+        );
+
+        // 2. Zero-length buffer returns immediately without consuming tokens.
+        let tokens_before = bucket.state.lock().unwrap().tokens;
+        let mut empty = [];
+        assert_eq!(stream.read(&mut empty).await.unwrap(), 0);
+        assert!(bucket.state.lock().unwrap().tokens >= tokens_before);
+
+        // 3. Single read is capped to available budget even when more data is ready.
+        writer.write_all(&vec![b'a'; 4096]).await.unwrap();
+        {
+            let mut guard = bucket.state.lock().unwrap();
+            guard.tokens = 1024.0;
+            guard.last_refill = tokio::time::Instant::now();
+        }
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(
+            n <= 1024 + 512,
+            "expected read capped near 1024-byte budget, got {n}"
+        );
+        assert!(n >= 1024);
+
+        // Drain the remainder, then verify short read refunds unused budget.
+        {
+            let mut guard = bucket.state.lock().unwrap();
+            guard.tokens = 16.0 * 1024.0;
+            guard.last_refill = tokio::time::Instant::now();
+        }
+        let mut drain = vec![0u8; 4096 - n];
+        stream.read_exact(&mut drain).await.unwrap();
+
+        writer.write_all(&[b'x'; 500]).await.unwrap();
+        {
+            let mut guard = bucket.state.lock().unwrap();
+            guard.tokens = 4096.0;
+            guard.last_refill = tokio::time::Instant::now();
+        }
+        let short = stream.read(&mut buf).await.unwrap();
+        assert_eq!(short, 500);
+        let remaining_tokens = bucket.state.lock().unwrap().tokens;
+        assert!(
+            remaining_tokens >= 3596.0,
+            "expected >= 3596 refunded tokens after 500-byte short read, got {remaining_tokens}"
+        );
+    }
+
     #[tokio::test]
     async fn test_shared_token_bucket_throttles_concurrent_streams() {
-        // 200 KB/s (burst ~ 64 KB). Two concurrent streams reading 128 KB each
-        // (256 KB total) should take ~ (256 - 64) / 200 = ~0.96s.
+        // 200 KB/s, starting empty (0 tokens). Two concurrent streams reading
+        // 128 KiB each (256 KiB = 262_144 B total) should take ~1.31s.
         let bucket = Arc::new(SharedTokenBucket::new(200_000));
 
         let (mut w1, r1) = tokio::io::duplex(256 * 1024);
@@ -776,8 +918,8 @@ mod tests {
         assert_eq!(n2.unwrap(), 128 * 1024);
         let elapsed = start.elapsed();
         assert!(
-            elapsed >= Duration::from_millis(600),
-            "expected shared throttling >= 600ms, got {elapsed:?}"
+            elapsed >= Duration::from_millis(1100),
+            "expected shared throttling >= 1100ms without initial burst, got {elapsed:?}"
         );
     }
 }
