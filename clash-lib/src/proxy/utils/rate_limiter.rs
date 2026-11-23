@@ -411,7 +411,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         Ok(Box::new(RateLimitedStream {
             inner: stream,
             bucket: self.bucket.clone(),
-            sleep: None,
+            sleep: ReusableSleep::default(),
         }))
     }
 
@@ -424,7 +424,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         Ok(Box::new(RateLimitedDatagram {
             inner: dgram,
             bucket: self.bucket.clone(),
-            sleep: None,
+            sleep: ReusableSleep::default(),
         }))
     }
 
@@ -445,7 +445,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         Ok(Box::new(RateLimitedStream {
             inner: stream,
             bucket: self.bucket.clone(),
-            sleep: None,
+            sleep: ReusableSleep::default(),
         }))
     }
 
@@ -462,7 +462,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         Ok(Box::new(RateLimitedDatagram {
             inner: dgram,
             bucket: self.bucket.clone(),
-            sleep: None,
+            sleep: ReusableSleep::default(),
         }))
     }
 
@@ -475,12 +475,58 @@ impl OutboundHandler for RateLimitedOutboundHandler {
     }
 }
 
+/// Lazily allocated, reusable `tokio::time::Sleep` to avoid heap-allocating a
+/// new timer on every throttle cycle.
+#[derive(Default)]
+struct ReusableSleep {
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    active: bool,
+}
+
+impl ReusableSleep {
+    /// Polls the currently armed timer, returning `true` if still pending.
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> bool {
+        if !self.active {
+            return false;
+        }
+        if let Some(sleep) = self.sleep.as_mut()
+            && sleep.as_mut().poll(cx).is_pending()
+        {
+            return true;
+        }
+        self.active = false;
+        false
+    }
+
+    /// Resets (or lazily allocates) the timer for `wait` and polls it once to
+    /// register the current task's waker. Returns `true` if pending.
+    fn arm_and_poll(&mut self, wait: Duration, cx: &mut Context<'_>) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        let sleep = match self.sleep.as_mut() {
+            Some(s) => {
+                s.as_mut().reset(deadline);
+                s
+            }
+            None => self
+                .sleep
+                .insert(Box::pin(tokio::time::sleep_until(deadline))),
+        };
+        if sleep.as_mut().poll(cx).is_pending() {
+            self.active = true;
+            true
+        } else {
+            self.active = false;
+            false
+        }
+    }
+}
+
 /// Stream wrapper that throttles `AsyncRead::poll_read` using a `SharedTokenBucket`
 /// while forwarding `AsyncWrite`, `ProxyStream`, and `InstrumentedStream`.
 struct RateLimitedStream {
     inner: BoxedInstrumentedStream,
     bucket: Arc<SharedTokenBucket>,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    sleep: ReusableSleep,
 }
 
 impl AsyncRead for RateLimitedStream {
@@ -495,19 +541,14 @@ impl AsyncRead for RateLimitedStream {
         }
 
         loop {
-            if let Some(sleep) = self.sleep.as_mut() {
-                if sleep.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                self.sleep = None;
+            if self.sleep.poll_pending(cx) {
+                return Poll::Pending;
             }
 
             let granted = match self.bucket.poll_acquire_budget(max_read) {
                 Ok(n) => n,
                 Err(wait) => {
-                    let mut sleep = Box::pin(tokio::time::sleep(wait));
-                    if sleep.as_mut().poll(cx).is_pending() {
-                        self.sleep = Some(sleep);
+                    if self.sleep.arm_and_poll(wait, cx) {
                         return Poll::Pending;
                     }
                     continue;
@@ -612,7 +653,7 @@ impl InstrumentedStream for RateLimitedStream {
 struct RateLimitedDatagram {
     inner: BoxedInstrumentedDatagram,
     bucket: Arc<SharedTokenBucket>,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    sleep: ReusableSleep,
 }
 
 impl Stream for RateLimitedDatagram {
@@ -623,17 +664,12 @@ impl Stream for RateLimitedDatagram {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         loop {
-            if let Some(sleep) = self.sleep.as_mut() {
-                if sleep.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                self.sleep = None;
+            if self.sleep.poll_pending(cx) {
+                return Poll::Pending;
             }
 
             if let Some(wait) = self.bucket.poll_acquire() {
-                let mut sleep = Box::pin(tokio::time::sleep(wait));
-                if sleep.as_mut().poll(cx).is_pending() {
-                    self.sleep = Some(sleep);
+                if self.sleep.arm_and_poll(wait, cx) {
                     return Poll::Pending;
                 }
                 continue;
@@ -796,7 +832,7 @@ mod tests {
                 reader,
             )),
             bucket: bucket.clone(),
-            sleep: None,
+            sleep: ReusableSleep::default(),
         };
 
         // 1. Poll::Pending refunds the entire reserved budget.
@@ -891,14 +927,14 @@ mod tests {
                 r1,
             )),
             bucket: bucket.clone(),
-            sleep: None,
+            sleep: ReusableSleep::default(),
         };
         let mut s2 = RateLimitedStream {
             inner: Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
                 r2,
             )),
             bucket,
-            sleep: None,
+            sleep: ReusableSleep::default(),
         };
 
         let start = tokio::time::Instant::now();
@@ -921,5 +957,29 @@ mod tests {
             elapsed >= Duration::from_millis(1100),
             "expected shared throttling >= 1100ms without initial burst, got {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_reusable_sleep_reuses_allocation() {
+        let mut timer = ReusableSleep::default();
+        assert!(timer.sleep.is_none());
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(!timer.poll_pending(&mut cx));
+
+        assert!(timer.arm_and_poll(Duration::from_millis(10), &mut cx));
+        let first_ptr =
+            &**timer.sleep.as_ref().unwrap() as *const tokio::time::Sleep;
+        assert!(timer.poll_pending(&mut cx));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!timer.poll_pending(&mut cx));
+        assert!(!timer.active);
+
+        assert!(timer.arm_and_poll(Duration::from_millis(10), &mut cx));
+        let second_ptr =
+            &**timer.sleep.as_ref().unwrap() as *const tokio::time::Sleep;
+        assert_eq!(first_ptr, second_ptr, "expected Sleep allocation reuse");
     }
 }
