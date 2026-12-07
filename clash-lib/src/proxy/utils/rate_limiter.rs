@@ -189,6 +189,20 @@ impl BucketState {
             self.last_refill = now;
         }
     }
+
+    /// Minimum token threshold required before granting a stream read budget.
+    ///
+    /// Scales with a ~10ms pacing window (capped at 16 KiB and 25% of burst,
+    /// and bounded by the caller's `max_bytes`) so throttled streams do not
+    /// busy-spin on tiny 1..20 byte reads while low-rate streams still wake
+    /// within ~10ms for TLS handshakes and interactive traffic.
+    fn min_read_chunk(&self, max_bytes: usize) -> f64 {
+        (self.rate_bytes_per_sec * 0.01)
+            .clamp(1.0, 16.0 * 1024.0)
+            .min(self.burst_bytes * 0.25)
+            .min(max_bytes as f64)
+            .max(1.0)
+    }
 }
 
 /// Thread-safe shared token bucket for async download rate limiting.
@@ -240,10 +254,10 @@ impl SharedTokenBucket {
         }
     }
 
-    /// Reserves up to `max_bytes` from the bucket when at least 1 token is
-    /// available, or returns `Err(wait)` with the duration to sleep before
-    /// re-checking. Unused bytes from a shorter read must be returned via
-    /// [`refund`](Self::refund).
+    /// Reserves up to `max_bytes` from the bucket when at least one minimum
+    /// pacing chunk is available, or returns `Err(wait)` with the duration to
+    /// sleep before re-checking. Unused bytes from a shorter read must be
+    /// returned via [`refund`](Self::refund).
     pub fn poll_acquire_budget(&self, max_bytes: usize) -> Result<usize, Duration> {
         self.poll_acquire_budget_at(tokio::time::Instant::now(), max_bytes)
     }
@@ -258,14 +272,14 @@ impl SharedTokenBucket {
         }
         let mut guard = self.state.lock().unwrap();
         guard.refill(now);
-        if guard.tokens >= 1.0 {
+        let min_chunk = guard.min_read_chunk(max_bytes);
+        if guard.tokens >= min_chunk {
             let available = guard.tokens.floor() as usize;
             let granted = available.min(max_bytes).max(1);
             guard.tokens -= granted as f64;
             Ok(granted)
         } else {
-            let target = f64::min(4096.0, guard.burst_bytes * 0.25).max(1.0);
-            let deficit = (target - guard.tokens).max(1.0);
+            let deficit = (min_chunk - guard.tokens).max(1.0);
             let secs = (deficit / guard.rate_bytes_per_sec).clamp(0.001, 0.5);
             Err(Duration::from_secs_f64(secs))
         }
@@ -802,6 +816,15 @@ mod tests {
             16 * 1024
         );
 
+        // Sub-chunk tokens wait for a full pacing chunk on large reads,
+        // while small-buffer callers bounded by `max_bytes` still proceed.
+        {
+            let mut guard = bucket.state.lock().unwrap();
+            guard.tokens = 500.0; // below 10ms chunk (1000 B at 100 KB/s)
+        }
+        assert!(bucket.poll_acquire_budget_at(t1, 4_096).is_err());
+        assert_eq!(bucket.poll_acquire_budget_at(t1, 256).unwrap(), 256);
+
         // Sub-1.0 token is not enough for poll_acquire (unified >= 1.0 threshold).
         {
             let mut guard = bucket.state.lock().unwrap();
@@ -864,16 +887,16 @@ mod tests {
         writer.write_all(&vec![b'a'; 4096]).await.unwrap();
         {
             let mut guard = bucket.state.lock().unwrap();
-            guard.tokens = 1024.0;
+            guard.tokens = 2048.0;
             guard.last_refill = tokio::time::Instant::now();
         }
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).await.unwrap();
         assert!(
-            n <= 1024 + 512,
-            "expected read capped near 1024-byte budget, got {n}"
+            n <= 2048 + 512,
+            "expected read capped near 2048-byte budget, got {n}"
         );
-        assert!(n >= 1024);
+        assert!(n >= 2048);
 
         // Drain the remainder, then verify short read refunds unused budget.
         {
@@ -981,5 +1004,149 @@ mod tests {
         let second_ptr =
             &**timer.sleep.as_ref().unwrap() as *const tokio::time::Sleep;
         assert_eq!(first_ptr, second_ptr, "expected Sleep allocation reuse");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_rate_limited_copy_avoids_tiny_read_spin() {
+        use crate::common::io::copy_bidirectional;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingReader {
+            remaining: usize,
+            polls: Arc<AtomicU64>,
+            tiny_reads: Arc<AtomicU64>,
+        }
+        impl AsyncRead for CountingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                if self.remaining == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let n = self.remaining.min(buf.remaining());
+                if n < 512 && self.remaining >= 512 {
+                    self.tiny_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                buf.initialize_unfilled_to(n).fill(0xab);
+                buf.advance(n);
+                self.remaining -= n;
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for CountingReader {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl ProxyStream for CountingReader {}
+
+        struct SinkWriter {
+            work_us: u64,
+        }
+        impl AsyncRead for SinkWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for SinkWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.work_us > 0 {
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_micros(self.work_us) {
+                        std::hint::spin_loop();
+                    }
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl ProxyStream for SinkWriter {}
+
+        // 4 Mbps (500 KB/s) over ~500ms (250 KB) with 10us simulated write work.
+        // Without a minimum read chunk, copy_bidirectional spins with ~5B reads
+        // (>40,000 polls in 500ms). With min_chunk (~5 KB), it should take ~50 polls.
+        let bucket = Arc::new(SharedTokenBucket::new(500_000));
+        let polls = Arc::new(AtomicU64::new(0));
+        let tiny_reads = Arc::new(AtomicU64::new(0));
+
+        let reader = CountingReader {
+            remaining: 250_000,
+            polls: polls.clone(),
+            tiny_reads: tiny_reads.clone(),
+        };
+        let rhs: BoxedInstrumentedStream = Box::new(RateLimitedStream {
+            inner: Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
+                reader,
+            )),
+            bucket,
+            sleep: ReusableSleep::default(),
+        });
+        let lhs: Box<dyn ProxyStream> = Box::new(SinkWriter { work_us: 10 });
+
+        let start = std::time::Instant::now();
+        let (_, down) = copy_bidirectional(
+            lhs,
+            rhs,
+            64 * 1024,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(down, 250_000);
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "expected rate limiting >= 400ms, got {elapsed:?}"
+        );
+        let total_polls = polls.load(Ordering::Relaxed);
+        let total_tiny = tiny_reads.load(Ordering::Relaxed);
+        assert!(
+            total_polls <= 250,
+            "expected <= 250 poll_read calls for 250KB @ 4Mbps, got {total_polls} (tiny_reads={total_tiny})"
+        );
+        assert_eq!(
+            total_tiny, 0,
+            "expected zero tiny (<512B) reads while data remains, got {total_tiny}"
+        );
     }
 }
