@@ -154,9 +154,14 @@ fn setup_logging_inner(
             .append(true)
             .create(true)
             .open(log_path)?;
+        const FILE_APPENDER_BUFFERED_LINES: usize = if cfg!(target_os = "ios") {
+            1_024
+        } else {
+            16_000
+        };
         let (non_blocking, guard) =
             tracing_appender::non_blocking::NonBlockingBuilder::default()
-                .buffered_lines_limit(16_000)
+                .buffered_lines_limit(FILE_APPENDER_BUFFERED_LINES)
                 .lossy(true)
                 .thread_name("clash-logger-appender")
                 .finish(writer);
@@ -266,6 +271,10 @@ fn setup_logging_inner(
         .with_thread_ids(cfg!(debug_assertions))
         .with_writer(std::io::stdout)
         .with_filter(exclude.clone());
+    // iOS: stdout is discarded inside NetworkExtension and OsLogger below
+    // already covers it, so disable the redundant formatting layer.
+    #[cfg(target_os = "ios")]
+    let log_stdout_layer = Some(log_stdout_layer).filter(|_| false);
 
     let subscriber = {
         #[cfg(feature = "telemetry")]
@@ -289,8 +298,8 @@ fn setup_logging_inner(
     };
 
     #[cfg(target_os = "ios")]
-    let subscriber =
-        subscriber.with(Some(OsLogger::new("com.watfaq.clash", "default")));
+    let subscriber = subscriber
+        .with(OsLogger::new("com.watfaq.clash", "default").with_filter(exclude));
 
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|x| anyhow!("setup logging error: {}", x))?;
