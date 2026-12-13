@@ -13,14 +13,24 @@ use tokio::{
 };
 use tracing::{debug, error, instrument, trace, warn};
 
+#[cfg(target_os = "ios")]
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
+#[cfg(not(target_os = "ios"))]
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(10);
+
+#[cfg(target_os = "ios")]
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "ios"))]
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+
 pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         let sock_ref = socket2::SockRef::from(s);
         sock_ref.set_tcp_keepalive(
             &TcpKeepalive::new()
-                .with_time(Duration::from_secs(10))
-                .with_interval(Duration::from_secs(1))
+                .with_time(TCP_KEEPALIVE_TIME)
+                .with_interval(TCP_KEEPALIVE_INTERVAL)
                 .with_retries(3),
         )?;
     }
@@ -29,8 +39,8 @@ pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
         let sock_ref = socket2::SockRef::from(s);
         sock_ref.set_tcp_keepalive(
             &TcpKeepalive::new()
-                .with_time(Duration::from_secs(10))
-                .with_interval(Duration::from_secs(1)),
+                .with_time(TCP_KEEPALIVE_TIME)
+                .with_interval(TCP_KEEPALIVE_INTERVAL),
         )?;
     }
     // Disable Nagle's algorithm so that small writes (e.g. HTTP response

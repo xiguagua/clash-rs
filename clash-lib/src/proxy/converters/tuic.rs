@@ -10,6 +10,16 @@ use crate::{
     },
 };
 
+#[cfg(target_os = "ios")]
+const DEFAULT_TUIC_HEARTBEAT_INTERVAL_MS: u64 = 10_000;
+#[cfg(not(target_os = "ios"))]
+const DEFAULT_TUIC_HEARTBEAT_INTERVAL_MS: u64 = 3_000;
+
+#[cfg(target_os = "ios")]
+const DEFAULT_TUIC_GC_INTERVAL_MS: u64 = 10_000;
+#[cfg(not(target_os = "ios"))]
+const DEFAULT_TUIC_GC_INTERVAL_MS: u64 = 3_000;
+
 impl TryFrom<OutboundTuic> for Handler {
     type Error = crate::Error;
 
@@ -47,7 +57,8 @@ impl TryFrom<&OutboundTuic> for Handler {
                 .map(|s| s.into_bytes())
                 .collect(),
             heartbeat_interval: Duration::from_millis(
-                s.heartbeat_interval.unwrap_or(3000),
+                s.heartbeat_interval
+                    .unwrap_or(DEFAULT_TUIC_HEARTBEAT_INTERVAL_MS),
             ),
             reduce_rtt: s.reduce_rtt.unwrap_or(false)
                 || s.fast_open.unwrap_or(false),
@@ -72,7 +83,9 @@ impl TryFrom<&OutboundTuic> for Handler {
             ip: s.ip.clone(),
             skip_cert_verify: s.skip_cert_verify.unwrap_or(false),
             sni: s.sni.clone(),
-            gc_interval: Duration::from_millis(s.gc_interval.unwrap_or(3000)),
+            gc_interval: Duration::from_millis(
+                s.gc_interval.unwrap_or(DEFAULT_TUIC_GC_INTERVAL_MS),
+            ),
             gc_lifetime: Duration::from_millis(s.gc_lifetime.unwrap_or(15000)),
             send_window: s.send_window.unwrap_or(8 * 1024 * 1024 * 2),
             receive_window: VarInt::from_u64(

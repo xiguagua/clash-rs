@@ -122,6 +122,18 @@ impl Debug for Handler {
 impl Handler {
     const DEFAULT_MAX_IDLE_TIMEOUT: std::time::Duration =
         std::time::Duration::from_secs(300);
+    #[cfg_attr(not(test), allow(dead_code))]
+    const DEFAULT_KEEP_ALIVE_INTERVAL_IOS: std::time::Duration =
+        std::time::Duration::from_secs(15);
+    #[cfg_attr(not(test), allow(dead_code))]
+    const DEFAULT_KEEP_ALIVE_INTERVAL_DEFAULT: std::time::Duration =
+        std::time::Duration::from_secs(10);
+    #[cfg(target_os = "ios")]
+    const DEFAULT_KEEP_ALIVE_INTERVAL: std::time::Duration =
+        Self::DEFAULT_KEEP_ALIVE_INTERVAL_IOS;
+    #[cfg(not(target_os = "ios"))]
+    const DEFAULT_KEEP_ALIVE_INTERVAL: std::time::Duration =
+        Self::DEFAULT_KEEP_ALIVE_INTERVAL_DEFAULT;
 
     pub fn new(opts: HystOption) -> std::io::Result<Self> {
         if opts.ca.is_some() {
@@ -155,7 +167,7 @@ impl Handler {
         transport.max_idle_timeout(Some(
             Self::DEFAULT_MAX_IDLE_TIMEOUT.try_into().unwrap(),
         ));
-        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+        transport.keep_alive_interval(Some(Self::DEFAULT_KEEP_ALIVE_INTERVAL));
 
         let quic_config: QuicClientConfig = tls_config.try_into().unwrap();
         let mut client_config = ClientConfig::new(Arc::new(quic_config));
@@ -1053,5 +1065,25 @@ rules:
                 .map(|_| ())
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod keep_alive_tests {
+    use super::Handler;
+    use std::time::Duration;
+
+    #[test]
+    fn ios_keep_alive_fits_within_half_of_standard_30s_server_idle_timeout() {
+        // Standard Hysteria2 servers advertise maxIdleTimeout = 30s. Keep-alive
+        // must be <= 15s so Quinn sends PINGs well before Timer::Idle fires.
+        assert!(
+            Handler::DEFAULT_KEEP_ALIVE_INTERVAL_IOS <= Duration::from_secs(15),
+            "iOS keep-alive {:?} must be <= 15s to avoid 30s server idle timeout",
+            Handler::DEFAULT_KEEP_ALIVE_INTERVAL_IOS
+        );
+        assert!(
+            Handler::DEFAULT_KEEP_ALIVE_INTERVAL_DEFAULT <= Duration::from_secs(15)
+        );
     }
 }
