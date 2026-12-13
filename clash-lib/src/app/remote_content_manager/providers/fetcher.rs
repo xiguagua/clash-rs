@@ -1,3 +1,4 @@
+#[cfg_attr(target_os = "ios", allow(unused_imports))]
 use std::{
     fs::{self, metadata},
     path::{Path, PathBuf},
@@ -232,6 +233,16 @@ where
     /// editors that replace the inode — vim, VS Code, `sed -i` — keep working,
     /// filtering events down to the target file name. No-op for non-`File`
     /// vehicles.
+    ///
+    /// On iOS (especially inside NetworkExtension), local provider files are
+    /// managed inside the app sandbox rather than live-edited externally, so
+    /// this is a no-op there to avoid an extra kqueue thread and directory FDs.
+    #[cfg(target_os = "ios")]
+    pub async fn start_watch(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "ios"))]
     pub async fn start_watch(&self) -> anyhow::Result<()> {
         use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
 
