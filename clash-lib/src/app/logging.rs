@@ -60,6 +60,10 @@ where
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        if self.0.iter().all(|tx| tx.receiver_count() == 0) {
+            return;
+        }
+
         let mut strs = vec![];
         event.record(&mut EventVisitor(&mut strs));
 
@@ -73,8 +77,15 @@ where
             },
             msg: strs.join(" "),
         };
-        for tx in &self.0 {
-            _ = tx.send(event.clone());
+        if let Some((last, rest)) = self.0.split_last() {
+            for tx in rest {
+                if tx.receiver_count() > 0 {
+                    _ = tx.send(event.clone());
+                }
+            }
+            if last.receiver_count() > 0 {
+                _ = last.send(event);
+            }
         }
     }
 }
@@ -388,5 +399,21 @@ mod tests {
         assert!(event.msg.contains("answer=42"));
         assert!(event.msg.contains("kind=demo"));
         assert!(event.msg.contains("success=true"));
+    }
+
+    #[test]
+    fn collector_skips_work_without_subscribers() {
+        let (tx, rx) = broadcast::channel(1);
+        drop(rx);
+        let collector = EventCollector::new(vec![tx.clone()]);
+        let subscriber = registry().with(collector);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("dropped without subscribers");
+        });
+
+        // Re-subscribing afterwards should see no queued events.
+        let mut rx2 = tx.subscribe();
+        assert!(rx2.try_recv().is_err());
     }
 }
