@@ -89,9 +89,42 @@ pub struct Options {
     pub config_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokioRuntime {
+    /// Multi-threaded runtime using Tokio's default worker thread count.
     MultiThread,
+    /// Multi-threaded runtime with an explicit worker thread count (values
+    /// smaller than `1` are clamped to `1`).
+    MultiThreadWithWorkers(usize),
+    /// Single-threaded (`current_thread`) runtime.
     SingleThread,
+}
+
+impl TokioRuntime {
+    /// Build a [`TokioRuntime`] from a desired worker thread count:
+    /// - `0`: Tokio's default multi-threaded runtime (CPU core count)
+    /// - `1`: [`TokioRuntime::SingleThread`]
+    /// - `n >= 2`: [`TokioRuntime::MultiThreadWithWorkers(n)`]
+    pub fn with_threads(threads: usize) -> Self {
+        match threads {
+            0 => Self::MultiThread,
+            1 => Self::SingleThread,
+            n => Self::MultiThreadWithWorkers(n),
+        }
+    }
+
+    fn build(&self) -> io::Result<tokio::runtime::Runtime> {
+        let mut builder = match self {
+            Self::MultiThread => tokio::runtime::Builder::new_multi_thread(),
+            Self::MultiThreadWithWorkers(workers) => {
+                let mut b = tokio::runtime::Builder::new_multi_thread();
+                b.worker_threads((*workers).max(1));
+                b
+            }
+            Self::SingleThread => tokio::runtime::Builder::new_current_thread(),
+        };
+        builder.enable_all().build()
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -144,14 +177,11 @@ pub struct GlobalState {
 }
 
 pub fn start_scaffold(opts: Options) -> Result<()> {
-    let rt = match opts.rt.as_ref().unwrap_or(&TokioRuntime::MultiThread) {
-        TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?,
-        TokioRuntime::SingleThread => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?,
-    };
+    let rt = opts
+        .rt
+        .as_ref()
+        .unwrap_or(&TokioRuntime::MultiThread)
+        .build()?;
     let config_path = opts.config_path.or_else(|| {
         if let Config::File(ref p) = opts.config {
             Some(p.clone())
@@ -213,15 +243,7 @@ pub fn start_scaffold_instance(
     let token_clone = token.clone();
 
     let handle = std::thread::spawn(move || {
-        let rt = match rt_kind {
-            TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread(),
-            TokioRuntime::SingleThread => {
-                tokio::runtime::Builder::new_current_thread()
-            }
-        }
-        .enable_all()
-        .build()
-        .expect("Failed to build runtime");
+        let rt = rt_kind.build().expect("Failed to build runtime");
 
         let (log_tx, _) = tokio::sync::broadcast::channel(100);
 
@@ -763,7 +785,7 @@ async fn create_components(
 
 #[cfg(test)]
 mod tests {
-    use crate::{Config, Options, shutdown, start_scaffold};
+    use crate::{Config, Options, TokioRuntime, shutdown, start_scaffold};
     use std::{sync::Once, thread, time::Duration};
 
     static INIT: Once = Once::new();
@@ -773,6 +795,43 @@ mod tests {
             env_logger::init();
             crate::setup_default_crypto_provider();
         });
+    }
+
+    #[test]
+    fn tokio_runtime_with_threads_mapping() {
+        assert_eq!(TokioRuntime::with_threads(0), TokioRuntime::MultiThread);
+        assert_eq!(TokioRuntime::with_threads(1), TokioRuntime::SingleThread);
+        assert_eq!(
+            TokioRuntime::with_threads(2),
+            TokioRuntime::MultiThreadWithWorkers(2)
+        );
+        assert_eq!(
+            TokioRuntime::with_threads(4),
+            TokioRuntime::MultiThreadWithWorkers(4)
+        );
+    }
+
+    #[test]
+    fn tokio_runtime_build_honors_worker_count() {
+        let single = TokioRuntime::SingleThread.build().unwrap();
+        assert_eq!(
+            single.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+
+        let two = TokioRuntime::MultiThreadWithWorkers(2).build().unwrap();
+        assert_eq!(
+            two.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        );
+        assert_eq!(two.metrics().num_workers(), 2);
+
+        let clamped = TokioRuntime::MultiThreadWithWorkers(0).build().unwrap();
+        assert_eq!(
+            clamped.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        );
+        assert_eq!(clamped.metrics().num_workers(), 1);
     }
 
     #[test]
