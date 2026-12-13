@@ -19,6 +19,11 @@ use super::statistics_manager::{Manager, ProxyChain, TrackerInfo};
 pub struct Tracked(uuid::Uuid, Arc<TrackerInfo>);
 
 impl Tracked {
+    #[cfg(test)]
+    pub(crate) fn new(id: uuid::Uuid, info: Arc<TrackerInfo>) -> Self {
+        Self(id, info)
+    }
+
     pub fn id(&self) -> uuid::Uuid {
         self.0
     }

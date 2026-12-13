@@ -1,13 +1,17 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{
+        Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use chrono::Utc;
 use memory_stats::memory_stats;
 use portable_atomic::AtomicU64;
 use serde::Serialize;
-use tokio::sync::{Mutex, RwLock, oneshot::Sender};
+use tokio::sync::{Mutex, Notify, RwLock, oneshot::Sender};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{app::dns::ThreadSafeDNSResolver, session::Session};
@@ -39,16 +43,20 @@ pub struct UserTraffic {
 }
 
 #[derive(Default, Clone, Debug)]
-pub struct ProxyChain(Arc<RwLock<Vec<String>>>);
+pub struct ProxyChain(Arc<StdRwLock<Vec<String>>>);
 
 impl ProxyChain {
     pub async fn push(&self, s: String) {
-        let mut chain = self.0.write().await;
+        let mut chain = self.0.write().unwrap_or_else(|e| e.into_inner());
         chain.push(s);
     }
 
     pub async fn snapshot(&self) -> Vec<String> {
-        self.0.read().await.clone()
+        self.snapshot_sync()
+    }
+
+    pub(crate) fn snapshot_sync(&self) -> Vec<String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -162,8 +170,8 @@ impl ClosedFlowInfo {
     /// Create from a `TrackerInfo` by snapshotting atomic counters and
     /// extracting concrete fields from session_holder. The heavy
     /// `session_holder` and `proxy_chain_holder` are NOT carried over.
-    pub async fn from_tracker_info(info: &TrackerInfo) -> Self {
-        let chain = info.proxy_chain_holder.snapshot().await;
+    pub fn from_tracker_info(info: &TrackerInfo) -> Self {
+        let chain = info.proxy_chain_holder.snapshot_sync();
         Self {
             uuid: info.uuid,
             upload_total: info.upload_total.load(Ordering::Acquire),
@@ -186,11 +194,11 @@ impl ClosedFlowInfo {
 }
 
 pub struct Manager {
-    connections: Arc<Mutex<ConnectionMap>>,
+    connections: Arc<StdMutex<ConnectionMap>>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
     /// to avoid retaining `Session` and `ProxyChain` after close.
-    closed_flows: Arc<Mutex<VecDeque<ClosedFlowInfo>>>,
+    closed_flows: Arc<StdMutex<VecDeque<ClosedFlowInfo>>>,
     upload_temp: AtomicU64,
     download_temp: AtomicU64,
     upload_blip: AtomicU64,
@@ -199,7 +207,7 @@ pub struct Manager {
     download_total: AtomicU64,
     /// Bytes accumulated from **closed** connections, keyed by inbound_user.
     /// Drained (and reset) by [`Manager::drain_user_stats`].
-    user_period_stats: Arc<Mutex<HashMap<String, UserTraffic>>>,
+    user_period_stats: Arc<StdMutex<HashMap<String, UserTraffic>>>,
     /// Memory limit in bytes. 0 = unlimited.
     mem_limit_bytes: AtomicU64,
     /// Current memory limit mode.
@@ -219,7 +227,14 @@ pub struct Manager {
     /// Cached memory usage in bytes, periodically refreshed by `kick_off`.
     mem_usage_cached: AtomicU64,
     /// Indicates whether the background stats loop is active.
-    running: Arc<std::sync::atomic::AtomicBool>,
+    running: Arc<AtomicBool>,
+    /// True when the background stats loop is parked waiting for traffic,
+    /// memory-limit activation, or shutdown instead of waking every 1s.
+    idle: AtomicBool,
+    /// Wakes `kick_off` from its idle sleep when traffic or config arrives.
+    activity_notify: Notify,
+    /// Cancels `kick_off` immediately on `stop()` even mid-sleep.
+    stop_token: CancellationToken,
 }
 
 /// Default capacity of the `closed_flows` ring buffer.
@@ -299,15 +314,15 @@ impl Manager {
         };
 
         let v = Arc::new(Self {
-            connections: Arc::new(Mutex::new(HashMap::new())),
-            closed_flows: Arc::new(Mutex::new(VecDeque::new())),
+            connections: Arc::new(StdMutex::new(HashMap::new())),
+            closed_flows: Arc::new(StdMutex::new(VecDeque::new())),
             upload_temp: AtomicU64::new(0),
             download_temp: AtomicU64::new(0),
             upload_blip: AtomicU64::new(0),
             download_blip: AtomicU64::new(0),
             upload_total: AtomicU64::new(0),
             download_total: AtomicU64::new(0),
-            user_period_stats: Arc::new(Mutex::new(HashMap::new())),
+            user_period_stats: Arc::new(StdMutex::new(HashMap::new())),
             mem_limit_bytes: AtomicU64::new(limit_bytes),
             mem_limit_mode: Mutex::new(mode),
             mem_pressure_closes: AtomicU64::new(0),
@@ -315,7 +330,10 @@ impl Manager {
             dns_resolver: RwLock::new(None),
             mem_hard_ratio_x100: AtomicU64::new(hard_ratio_x100),
             mem_usage_cached: AtomicU64::new(0),
-            running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            running: Arc::new(AtomicBool::new(true)),
+            idle: AtomicBool::new(false),
+            activity_notify: Notify::new(),
+            stop_token: CancellationToken::new(),
         });
         let c = v.clone();
         tokio::spawn(async move {
@@ -324,11 +342,24 @@ impl Manager {
         v
     }
 
+    #[inline]
+    fn wake_if_idle(&self) {
+        if self.idle.load(Ordering::SeqCst)
+            && self.idle.swap(false, Ordering::SeqCst)
+        {
+            self.activity_notify.notify_one();
+        }
+    }
+
     /// Set memory limit at runtime (bytes). 0 = unlimited.
     pub async fn set_memory_limit(&self, bytes: u64, mode: MemLimitMode) {
-        self.mem_limit_bytes.store(bytes, Ordering::Relaxed);
+        self.mem_limit_bytes.store(bytes, Ordering::SeqCst);
         let mut m = self.mem_limit_mode.lock().await;
         *m = mode;
+        drop(m);
+        if bytes > 0 {
+            self.wake_if_idle();
+        }
     }
 
     /// Returns the configured memory limit in bytes (0 = unlimited).
@@ -369,71 +400,68 @@ impl Manager {
             }
         }
 
-        let mut connections = self.connections.lock().await;
+        let mut connections =
+            self.connections.lock().unwrap_or_else(|e| e.into_inner());
         connections.insert(item.id(), (item, Some(close_notify)));
     }
 
-    /// Untrack a connection.
-    /// This method is not async because it is called in Drop.
+    /// Untrack a connection synchronously from `Drop` without spawning a task.
     /// When the connection has an inbound_user, its final byte counts are
     /// accumulated into `user_period_stats` so they survive connection close.
     pub fn untrack(&self, id: uuid::Uuid) {
-        let connections = self.connections.clone();
-        let user_period_stats = self.user_period_stats.clone();
-        let closed_flows = self.closed_flows.clone();
+        // Phase 1: hold connections lock only to remove the entry.
+        // We must NOT acquire user_period_stats or closed_flows while
+        // holding connections, because drain_user_stats acquires
+        // user_period_stats -> connections (reverse order = AB-BA
+        // deadlock).
+        let info = {
+            let mut connections =
+                self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            connections
+                .remove(&id)
+                .map(|(tracked, _)| tracked.tracker_info())
+        };
+        // --- connections lock released ---
 
-        tokio::spawn(async move {
-            // Phase 1: hold connections lock only to remove the entry.
-            // We must NOT acquire user_period_stats or closed_flows while
-            // holding connections, because drain_user_stats acquires
-            // user_period_stats -> connections (reverse order = AB-BA
-            // deadlock).
-            let info = {
-                let mut connections = connections.lock().await;
-                connections
-                    .remove(&id)
-                    .map(|(tracked, _)| tracked.tracker_info())
-            };
-            // --- connections lock released ---
-
-            if let Some(info) = info {
-                // Phase 2: update user stats (no connections lock held).
-                let upload = info.user_upload.swap(0, Ordering::AcqRel);
-                let download = info.user_download.swap(0, Ordering::AcqRel);
-                if let Some(ref user) = info.session_holder.inbound_user
-                    && (upload > 0 || download > 0)
-                {
-                    let mut stats = user_period_stats.lock().await;
-                    let entry = stats
-                        .entry(user.clone())
-                        .or_insert_with(UserTraffic::default);
-                    entry.upload += upload;
-                    entry.download += download;
-                }
-
-                // Phase 3: push lightweight ClosedFlowInfo to closed_flows.
-                // This avoids retaining session_holder and proxy_chain_holder
-                // in the ring buffer, which was the root cause of memory
-                // growing after speed test stops.
-                let flow = ClosedFlowInfo::from_tracker_info(&info).await;
-                // info (Arc<TrackerInfo>) is dropped here — no more references
-                // to the heavy Session/ProxyChain from the ring buffer.
-                drop(info);
-                let mut ring = closed_flows.lock().await;
-                let cap = closed_flows_cap();
-                ring.push_back(flow);
-                while ring.len() > cap {
-                    ring.pop_front();
-                }
+        if let Some(info) = info {
+            // Phase 2: update user stats (no connections lock held).
+            let upload = info.user_upload.swap(0, Ordering::AcqRel);
+            let download = info.user_download.swap(0, Ordering::AcqRel);
+            if let Some(ref user) = info.session_holder.inbound_user
+                && (upload > 0 || download > 0)
+            {
+                let mut stats = self
+                    .user_period_stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = stats.entry(user.clone()).or_default();
+                entry.upload += upload;
+                entry.download += download;
             }
-        });
+
+            // Phase 3: push lightweight ClosedFlowInfo to closed_flows.
+            // This avoids retaining session_holder and proxy_chain_holder
+            // in the ring buffer, which was the root cause of memory
+            // growing after speed test stops.
+            let flow = ClosedFlowInfo::from_tracker_info(&info);
+            // info (Arc<TrackerInfo>) is dropped here — no more references
+            // to the heavy Session/ProxyChain from the ring buffer.
+            drop(info);
+            let mut ring =
+                self.closed_flows.lock().unwrap_or_else(|e| e.into_inner());
+            let cap = closed_flows_cap();
+            ring.push_back(flow);
+            while ring.len() > cap {
+                ring.pop_front();
+            }
+        }
     }
 
     /// Return `Arc<TrackerInfo>` for every currently-active connection.
     /// Unlike `snapshot()`, this preserves the full `session_holder` so
     /// callers can access destination, source, and network fields directly.
     pub async fn active_connections_snapshot(&self) -> Vec<Arc<TrackerInfo>> {
-        let conns = self.connections.lock().await;
+        let conns = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         conns
             .values()
             .map(|(tracked, _)| tracked.tracker_info())
@@ -442,7 +470,7 @@ impl Manager {
 
     /// Return a snapshot of recently closed connections.
     pub async fn closed_flows_snapshot(&self) -> Vec<ClosedFlowInfo> {
-        let ring = self.closed_flows.lock().await;
+        let ring = self.closed_flows.lock().unwrap_or_else(|e| e.into_inner());
         ring.iter().cloned().collect()
     }
 
@@ -453,14 +481,18 @@ impl Manager {
     pub async fn drain_user_stats(&self) -> HashMap<String, UserTraffic> {
         // Drain the closed-connection accumulator.
         let mut result: HashMap<String, UserTraffic> = {
-            let mut stats = self.user_period_stats.lock().await;
+            let mut stats = self
+                .user_period_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *stats)
         };
 
         // Include bytes from still-active connections by atomically swapping
         // their user counters to 0. upload_total/download_total are untouched
         // so /connections keeps seeing the correct cumulative values.
-        let connections = self.connections.lock().await;
+        let connections =
+            self.connections.lock().unwrap_or_else(|e| e.into_inner());
         for (tracked, _) in connections.values() {
             let info = tracked.tracker_info();
             if let Some(ref user) = info.session_holder.inbound_user {
@@ -478,41 +510,48 @@ impl Manager {
     }
 
     pub async fn close(&self, id: uuid::Uuid) {
-        let connections = self.connections.clone();
-
-        tokio::spawn(async move {
-            let mut connections = connections.lock().await;
-            if let Some((_, close_notify_opt)) = connections.get_mut(&id)
-                && let Some(close_notify) = close_notify_opt.take()
-            {
-                let _ = close_notify.send(());
-            }
-        });
+        let close_notify = {
+            let mut connections =
+                self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            connections
+                .get_mut(&id)
+                .and_then(|(_, close_notify_opt)| close_notify_opt.take())
+        };
+        if let Some(close_notify) = close_notify {
+            let _ = close_notify.send(());
+        }
     }
 
     pub async fn close_all(&self) {
-        let connections = self.connections.clone();
-
-        let mut connections = connections.lock().await;
-        for (_, close_notify_opt) in connections.values_mut() {
-            if let Some(close_notify) = close_notify_opt.take() {
-                let _ = close_notify.send(());
-            }
+        let pending: Vec<Sender<()>> = {
+            let mut connections =
+                self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            connections
+                .values_mut()
+                .filter_map(|(_, close_notify_opt)| close_notify_opt.take())
+                .collect()
+        };
+        for close_notify in pending {
+            let _ = close_notify.send(());
         }
     }
 
     pub fn push_uploaded(&self, n: usize) {
-        self.upload_temp
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.upload_total
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        if n == 0 {
+            return;
+        }
+        self.upload_temp.fetch_add(n as u64, Ordering::SeqCst);
+        self.upload_total.fetch_add(n as u64, Ordering::Relaxed);
+        self.wake_if_idle();
     }
 
     pub fn push_downloaded(&self, n: usize) {
-        self.download_temp
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.download_total
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        if n == 0 {
+            return;
+        }
+        self.download_temp.fetch_add(n as u64, Ordering::SeqCst);
+        self.download_total.fetch_add(n as u64, Ordering::Relaxed);
+        self.wake_if_idle();
     }
 
     pub fn now(&self) -> (u64, u64) {
@@ -525,10 +564,10 @@ impl Manager {
 
     pub async fn snapshot(&self) -> Snapshot {
         let mut connections = vec![];
-        let conns = self.connections.lock().await;
+        let conns = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         for v in conns.values() {
             let t = v.0.tracker_info();
-            let chain = t.proxy_chain_holder.0.read().await;
+            let chain = t.proxy_chain_holder.snapshot_sync();
             connections.push(TrackerInfo {
                 uuid: t.uuid,
                 upload_total: AtomicU64::new(t.upload_total.load(Ordering::Acquire)),
@@ -536,7 +575,7 @@ impl Manager {
                     t.download_total.load(Ordering::Acquire),
                 ),
                 start_time: t.start_time,
-                proxy_chain: chain.clone(),
+                proxy_chain: chain,
                 rule: t.rule.clone(),
                 rule_payload: t.rule_payload.clone(),
                 session: t.session_holder.as_map(),
@@ -579,7 +618,10 @@ impl Manager {
         upload: u64,
         download: u64,
     ) {
-        let mut stats = self.user_period_stats.lock().await;
+        let mut stats = self
+            .user_period_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let entry = stats.entry(user.to_string()).or_default();
         entry.upload += upload;
         entry.download += download;
@@ -587,32 +629,133 @@ impl Manager {
 
     /// Stop the background ticker and release injected references.
     pub async fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::SeqCst);
+        self.stop_token.cancel();
+        self.activity_notify.notify_one();
         let mut guard = self.dns_resolver.write().await;
         *guard = None;
     }
 
     async fn kick_off(&self) {
-        // Memory check runs every 5 seconds (not every 1s) to reduce CPU load.
-        // Traffic blip still updates every 1s.
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
-        let mut mem_check_counter: u32 = 0;
-        while self.running.load(Ordering::Relaxed) {
-            ticker.tick().await;
-            self.upload_blip
-                .store(self.upload_temp.load(Ordering::Relaxed), Ordering::Relaxed);
-            self.upload_temp.store(0, Ordering::Relaxed);
-            self.download_blip.store(
-                self.download_temp.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            self.download_temp.store(0, Ordering::Relaxed);
+        // Memory check runs every 5 seconds (not every 1s) to reduce CPU load,
+        // tracked via a monotonic deadline across active/idle transitions so
+        // intermittent traffic bursts never starve it.
+        // Traffic blip updates every 1s while traffic is active, and parks
+        // completely idle (0 timer wakeups) when traffic is zero and no memory
+        // limit is configured.
+        const BLIP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+        const MEM_CHECK_INTERVAL: std::time::Duration =
+            std::time::Duration::from_secs(5);
 
-            // Memory pressure check every 5 seconds
-            mem_check_counter += 1;
-            if mem_check_counter >= 5 {
-                mem_check_counter = 0;
+        let mut next_mem_check = tokio::time::Instant::now() + MEM_CHECK_INTERVAL;
+
+        while self.running.load(Ordering::SeqCst) {
+            let up = self.upload_temp.swap(0, Ordering::SeqCst);
+            let down = self.download_temp.swap(0, Ordering::SeqCst);
+            self.upload_blip.store(up, Ordering::Relaxed);
+            self.download_blip.store(down, Ordering::Relaxed);
+
+            let has_mem_limit = self.mem_limit_bytes.load(Ordering::SeqCst) > 0;
+            if has_mem_limit && tokio::time::Instant::now() >= next_mem_check {
                 self.check_memory_pressure().await;
+                next_mem_check = tokio::time::Instant::now() + MEM_CHECK_INTERVAL;
+            }
+
+            if up == 0 && down == 0 {
+                self.idle.store(true, Ordering::SeqCst);
+                if !self.running.load(Ordering::SeqCst) {
+                    self.idle.store(false, Ordering::SeqCst);
+                    break;
+                }
+                let now_has_mem_limit =
+                    self.mem_limit_bytes.load(Ordering::SeqCst) > 0;
+                if self.upload_temp.load(Ordering::SeqCst) != 0
+                    || self.download_temp.load(Ordering::SeqCst) != 0
+                    || (!has_mem_limit && now_has_mem_limit)
+                {
+                    self.idle.store(false, Ordering::SeqCst);
+                    if !has_mem_limit && now_has_mem_limit {
+                        next_mem_check =
+                            tokio::time::Instant::now() + MEM_CHECK_INTERVAL;
+                    }
+                    if self.upload_temp.load(Ordering::SeqCst) != 0
+                        || self.download_temp.load(Ordering::SeqCst) != 0
+                    {
+                        tokio::select! {
+                            _ = self.stop_token.cancelled() => break,
+                            _ = tokio::time::sleep(BLIP_INTERVAL) => {}
+                        }
+                    }
+                    continue;
+                }
+
+                if has_mem_limit {
+                    // No active traffic, so sleep directly until next_mem_check
+                    // instead of waking every 1s just to count ticks.
+                    tokio::select! {
+                        _ = self.stop_token.cancelled() => {
+                            self.idle.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                        _ = self.activity_notify.notified() => {
+                            self.idle.store(false, Ordering::SeqCst);
+                            if self.upload_temp.load(Ordering::SeqCst) != 0
+                                || self.download_temp.load(Ordering::SeqCst) != 0
+                            {
+                                tokio::select! {
+                                    _ = self.stop_token.cancelled() => break,
+                                    _ = tokio::time::sleep(BLIP_INTERVAL) => {}
+                                }
+                            }
+                        }
+                        _ = tokio::time::sleep_until(next_mem_check) => {
+                            self.idle.store(false, Ordering::SeqCst);
+                            if !self.running.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            self.check_memory_pressure().await;
+                            next_mem_check =
+                                tokio::time::Instant::now() + MEM_CHECK_INTERVAL;
+                            if self.upload_temp.load(Ordering::SeqCst) != 0
+                                || self.download_temp.load(Ordering::SeqCst) != 0
+                            {
+                                tokio::select! {
+                                    _ = self.stop_token.cancelled() => break,
+                                    _ = tokio::time::sleep(BLIP_INTERVAL) => {}
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        _ = self.stop_token.cancelled() => {
+                            self.idle.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                        _ = self.activity_notify.notified() => {
+                            self.idle.store(false, Ordering::SeqCst);
+                            if self.mem_limit_bytes.load(Ordering::SeqCst) > 0 {
+                                next_mem_check = tokio::time::Instant::now()
+                                    + MEM_CHECK_INTERVAL;
+                            }
+                            if self.upload_temp.load(Ordering::SeqCst) != 0
+                                || self.download_temp.load(Ordering::SeqCst) != 0
+                            {
+                                tokio::select! {
+                                    _ = self.stop_token.cancelled() => break,
+                                    _ = tokio::time::sleep(BLIP_INTERVAL) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Active traffic: wait a full 1s blip window (interruptible on stop).
+            tokio::select! {
+                _ = self.stop_token.cancelled() => break,
+                _ = tokio::time::sleep(BLIP_INTERVAL) => {}
             }
         }
     }
@@ -657,7 +800,8 @@ impl Manager {
         if (current as u64) > limit_u64 {
             // 1. Clear closed_flows ring buffer (biggest business-layer cache)
             {
-                let mut ring = self.closed_flows.lock().await;
+                let mut ring =
+                    self.closed_flows.lock().unwrap_or_else(|e| e.into_inner());
                 let freed = ring.len();
                 if freed > 0 {
                     ring.clear();
@@ -723,7 +867,8 @@ impl Manager {
                 // freeze all new connections.  Read-decide-remove under the
                 // lock, then drop the lock before signaling.
                 let (count, to_close, mut pending_close) = {
-                    let mut connections = self.connections.lock().await;
+                    let mut connections =
+                        self.connections.lock().unwrap_or_else(|e| e.into_inner());
                     let count = connections.len() as u64;
                     if count == 0 {
                         return;
@@ -811,7 +956,9 @@ impl Manager {
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::SeqCst);
+        self.stop_token.cancel();
+        self.activity_notify.notify_one();
     }
 }
 
@@ -880,5 +1027,144 @@ mod tests {
             u.download, 280,
             "download should be sum of both connections"
         );
+    }
+
+    #[tokio::test]
+    async fn test_untrack_updates_closed_flows_synchronously() {
+        let mgr = Manager::new();
+        let id = uuid::Uuid::new_v4();
+        let mut sess = Session::default();
+        sess.inbound_user = Some("alice".to_string());
+        let info = Arc::new(TrackerInfo {
+            uuid: id,
+            session_holder: sess,
+            ..Default::default()
+        });
+        info.account_upload(&mgr, 128);
+        info.account_download(&mgr, 256);
+
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        mgr.track(Tracked::new(id, info), tx).await;
+        assert_eq!(mgr.active_connections_snapshot().await.len(), 1);
+
+        // untrack is synchronous: active list, closed_flows, and user stats
+        // must reflect removal immediately without sleeping/yielding.
+        mgr.untrack(id);
+
+        assert!(mgr.active_connections_snapshot().await.is_empty());
+        let closed = mgr.closed_flows_snapshot().await;
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].uuid, id);
+        assert_eq!(closed[0].upload_total, 128);
+        assert_eq!(closed[0].download_total, 256);
+
+        let stats = mgr.drain_user_stats().await;
+        assert_eq!(stats["alice"].upload, 128);
+        assert_eq!(stats["alice"].download, 256);
+
+        mgr.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_kick_off_parks_when_idle_and_wakes_on_traffic() {
+        let mgr = Manager::new();
+        // Let kick_off run its initial poll and park idle.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(
+            mgr.idle.load(Ordering::SeqCst),
+            "manager should park idle when there is no traffic or mem limit"
+        );
+
+        mgr.push_uploaded(1024);
+        mgr.push_downloaded(2048);
+        // Let kick_off wake from activity_notify and arm its 1s blip sleep.
+        tokio::task::yield_now().await;
+
+        // Advance 1s for the active tick to publish the blip.
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(mgr.now(), (1024, 2048));
+
+        // After one more quiet second, blip drops back to zero and manager
+        // parks idle again.
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(mgr.now(), (0, 0));
+        assert!(
+            mgr.idle.load(Ordering::SeqCst),
+            "manager should return to idle after traffic stops"
+        );
+
+        mgr.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_intermittent_traffic_does_not_starve_memory_pressure_check() {
+        let mgr = Manager::new();
+        // Configure a 1-byte soft limit so check_memory_pressure always updates
+        // mem_usage_cached when it runs.
+        mgr.set_memory_limit(1, MemLimitMode::Soft).await;
+        tokio::task::yield_now().await;
+
+        // Simulate intermittent bursts (< 5s) separated by idle gaps (>= 1s).
+        // Over 12s of virtual time, check_memory_pressure() must still fire
+        // instead of being starved by counter resets on every idle transition.
+        for _ in 0..3 {
+            mgr.push_uploaded(64);
+            tokio::task::yield_now().await;
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            mgr.push_uploaded(64);
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            // 2s quiet gap forces an active -> idle -> active transition.
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            mgr.mem_usage_cached.load(Ordering::Relaxed) > 0,
+            "intermittent traffic bursts must not starve check_memory_pressure()"
+        );
+
+        mgr.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_traffic_blip_survives_after_idle_mem_check_wakeup() {
+        let mgr = Manager::new();
+        // High soft limit so memory check runs without rejecting traffic.
+        mgr.set_memory_limit(u64::MAX / 2, MemLimitMode::Soft).await;
+
+        // Let manager enter idle state with mem_limit active.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Advance past the 5s idle memory check wakeup.
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Push traffic immediately after the 5s idle wakeup. The published
+        // blip must stay visible for a full 1s window instead of being
+        // immediately zeroed by a stale un-reset ticker.
+        mgr.push_uploaded(512);
+        mgr.push_downloaded(1024);
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            mgr.now(),
+            (512, 1024),
+            "traffic blip must not be prematurely zeroed after 5s idle mem check"
+        );
+
+        // Blip must still be visible mid-window (e.g. +200ms later).
+        tokio::time::advance(std::time::Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(mgr.now(), (512, 1024));
+
+        mgr.stop().await;
     }
 }
