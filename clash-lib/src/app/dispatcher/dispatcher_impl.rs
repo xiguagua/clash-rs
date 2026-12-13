@@ -617,17 +617,26 @@ impl TimeoutUdpSessionManager {
 
         let cleaner = tokio::spawn(async move {
             trace!("timeout udp session cleaner scanning");
-            let mut interval = tokio::time::interval(timeout);
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + timeout,
+                timeout,
+            );
+            interval.set_missed_tick_behavior(
+                tokio::time::MissedTickBehavior::Delay,
+            );
 
             loop {
                 interval.tick().await;
+                if map_cloned.read().await.0.is_empty() {
+                    continue;
+                }
                 trace!("timeout udp session cleaner ticking");
 
                 let mut g = map_cloned.write().await;
+                let now = Instant::now();
                 let mut alived = 0;
                 let mut expired = 0;
                 g.0.retain(|k, val| {
-                    let now = Instant::now();
                     let alive = now.duration_since(val.last_active) < timeout;
                     if !alive {
                         expired += 1;

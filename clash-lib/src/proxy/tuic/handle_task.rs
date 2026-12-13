@@ -192,11 +192,15 @@ impl TuicConnection {
         gc_interval: Duration,
         gc_lifetime: Duration,
     ) -> anyhow::Error {
-        let mut heartbeat_interval = tokio::time::interval(
-            heartbeat_interval.max(Duration::from_millis(100)),
-        );
-        let mut gc_interval =
-            tokio::time::interval(gc_interval.max(Duration::from_millis(100)));
+        let heartbeat_dur = heartbeat_interval.max(Duration::from_millis(100));
+        let gc_dur = gc_interval.max(Duration::from_millis(100));
+        let now = tokio::time::Instant::now();
+        let mut heartbeat_interval =
+            tokio::time::interval_at(now + heartbeat_dur, heartbeat_dur);
+        heartbeat_interval
+            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut gc_interval = tokio::time::interval_at(now + gc_dur, gc_dur);
+        gc_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = heartbeat_interval.tick() => match self.heartbeat().await {
