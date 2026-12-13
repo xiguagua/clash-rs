@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Combines performance metrics and site preference functionality,
 /// utilizing traffic statistics from session data when available.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SiteStats {
     /// History of connection delays (milliseconds) - Public for bincode
     /// serialization

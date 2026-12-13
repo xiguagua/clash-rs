@@ -348,6 +348,7 @@ pub async fn start(
     let cwd_clone = cwd.clone();
 
     let reload_token = shutdown_token.child_token();
+    let shutdown_components = shared_components.clone();
     tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
         // Listen for config reload signal and reload config
@@ -362,6 +363,12 @@ pub async fn start(
             };
 
             let new_controller_cfg = config.general.controller.clone();
+
+            // Flush any coalesced cache.db mutations before create_components
+            // reads cache.db from disk (old components keep running in case
+            // create_components fails).
+            let cache_store = shared_components.read().unwrap().cache_store.clone();
+            cache_store.flush().await;
 
             let new_components =
                 match create_components(cwd_clone.clone(), config).await {
@@ -413,6 +420,8 @@ pub async fn start(
         result = tokio::signal::ctrl_c() => { result.map_err(Error::Io)?; }
         _ = shutdown_token.cancelled() => {}
     }
+    let components_to_flush = shutdown_components.read().unwrap().clone();
+    components_to_flush.cache_store.stop().await;
     Ok(())
 }
 
@@ -451,6 +460,7 @@ impl RuntimeComponents {
         self.inbound_manager.shutdown();
         let _ = self.inbound_manager.join().await;
         self.statistics_manager.stop().await;
+        self.cache_store.stop().await;
     }
 }
 

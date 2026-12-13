@@ -15,7 +15,7 @@ use super::{
 };
 
 /// Serializable data for smart state persistence
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SmartStateData {
     /// Penalty tracking per proxy
     pub penalty: HashMap<String, ProxyPenalty>,
