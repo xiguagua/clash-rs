@@ -25,7 +25,12 @@ use crate::{
         AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType,
         group::{GroupProxyAPIResponse, selector::SelectorControl},
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        utils::{
+            RemoteConnector,
+            provider_helper::{
+                get_proxies_from_providers, get_proxies_from_providers_arc,
+            },
+        },
     },
     session::Session,
 };
@@ -65,10 +70,14 @@ impl CircuitBreakerState {
         }
     }
 
-    fn record_success(&mut self, name: &str) {
+    fn record_success(&mut self, name: &str) -> bool {
         if let Some(record) = self.nodes.get_mut(name) {
+            let was_tripped = record.tripped_until.is_some();
             record.consecutive_failures = 0;
             record.tripped_until = None;
+            was_tripped
+        } else {
+            false
         }
     }
 
@@ -277,6 +286,7 @@ impl Handler {
         if let Ok(mut cb) = self.circuit_breaker.lock() {
             let newly_tripped = cb.record_failure(name, Instant::now());
             if newly_tripped {
+                self.proxy_manager.bump_route_epoch();
                 warn!(
                     proxy = name,
                     group = self.name(),
@@ -288,8 +298,10 @@ impl Handler {
     }
 
     pub(crate) fn record_success(&self, name: &str) {
-        if let Ok(mut cb) = self.circuit_breaker.lock() {
-            cb.record_success(name);
+        if let Ok(mut cb) = self.circuit_breaker.lock()
+            && cb.record_success(name)
+        {
+            self.proxy_manager.bump_route_epoch();
         }
     }
 
@@ -304,6 +316,13 @@ impl Handler {
 
     async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
         get_proxies_from_providers(&self.providers, touch).await
+    }
+
+    async fn get_proxies_arc(
+        &self,
+        touch: bool,
+    ) -> std::sync::Arc<[AnyOutboundHandler]> {
+        get_proxies_from_providers_arc(&self.providers, touch).await
     }
 
     /// Select fastest node, including adaptive tolerance + traffic skip + force
@@ -322,9 +341,7 @@ impl Handler {
     /// 4. **Normal tolerance logic**: Current delay > (fastest delay +
     ///    tolerance) before switching.
     async fn fastest(&self, touch: bool) -> Option<AnyOutboundHandler> {
-        let proxy_manager = self.proxy_manager.clone();
-
-        let proxies = self.get_proxies(touch).await;
+        let proxies = self.get_proxies_arc(touch).await;
         if proxies.is_empty() {
             return None;
         }
@@ -334,7 +351,7 @@ impl Handler {
         // auto-switching. If locked node was removed, clear lock and
         // resume auto selection.
         if let Ok(mut lock) = self.manual_lock.lock()
-            && let Some(locked_name) = lock.clone()
+            && let Some(locked_name) = lock.as_deref()
         {
             if let Some((idx, proxy)) = proxies
                 .iter()
@@ -346,9 +363,9 @@ impl Handler {
                 self.force_switch.swap(false, Ordering::Relaxed);
                 return Some(proxy.clone());
             } else {
-                *lock = None;
+                let removed = lock.take().unwrap_or_default();
                 warn!(
-                    locked_name = locked_name,
+                    locked_name = removed,
                     "manual_lock: node no longer exists, lock cleared"
                 );
             }
@@ -366,43 +383,55 @@ impl Handler {
         let mut current_alive = false;
         let mut current_tripped = false;
         let mut current_delay = Duration::MAX;
-        for (index, proxy) in proxies.iter().enumerate() {
-            let (alive, delay) =
-                proxy_manager.alive_and_last_delay(proxy.name()).await;
-            let is_tripped = if let Ok(cb) = self.circuit_breaker.lock() {
-                cb.is_tripped(proxy.name(), now)
-            } else {
-                false
-            };
 
-            if index == current_fastest_index {
-                current_alive = alive;
-                current_tripped = is_tripped;
-            }
-            if !alive {
-                continue;
-            }
+        // Snapshot all proxy liveness/delays AND max test round under a single
+        // read lock and a single circuit_breaker lock instead of N+1 async
+        // lock acquisitions + N mutex locks per connection/packet.
+        let current_round = self
+            .proxy_manager
+            .with_liveness_snapshot(|view| {
+                let cb = self.circuit_breaker.lock().ok();
+                let mut max_round = 0u64;
+                for (index, proxy) in proxies.iter().enumerate() {
+                    let (alive, delay, round) = view.get(proxy.name());
+                    if round > max_round {
+                        max_round = round;
+                    }
+                    let is_tripped = cb
+                        .as_ref()
+                        .is_some_and(|cb| cb.is_tripped(proxy.name(), now));
 
-            let delay = delay.unwrap_or(Duration::MAX);
-            if index == current_fastest_index {
-                current_delay = delay;
-            }
-            if match fastest_any {
-                None => true,
-                Some((_, fastest_delay)) => delay < fastest_delay,
-            } {
-                fastest_any = Some((index, delay));
-            }
+                    if index == current_fastest_index {
+                        current_alive = alive;
+                        current_tripped = is_tripped;
+                    }
+                    if !alive {
+                        continue;
+                    }
 
-            if !is_tripped
-                && match fastest_untripped {
-                    None => true,
-                    Some((_, fastest_delay)) => delay < fastest_delay,
+                    let delay = delay.unwrap_or(Duration::MAX);
+                    if index == current_fastest_index {
+                        current_delay = delay;
+                    }
+                    if match fastest_any {
+                        None => true,
+                        Some((_, fastest_delay)) => delay < fastest_delay,
+                    } {
+                        fastest_any = Some((index, delay));
+                    }
+
+                    if !is_tripped
+                        && match fastest_untripped {
+                            None => true,
+                            Some((_, fastest_delay)) => delay < fastest_delay,
+                        }
+                    {
+                        fastest_untripped = Some((index, delay));
+                    }
                 }
-            {
-                fastest_untripped = Some((index, delay));
-            }
-        }
+                max_round
+            })
+            .await;
 
         let fastest = fastest_untripped.or(fastest_any);
 
@@ -454,9 +483,6 @@ impl Handler {
         // Do not update last_seen_round when traffic is high; process this
         // round after traffic drops (avoids permanent loss of adaptive
         // data due to traffic skip)
-        let current_round = proxy_manager
-            .last_test_round_for(proxies.iter().map(|p| p.name()))
-            .await;
         let is_new_round = if !traffic_skip && current_round > 0 {
             if let Ok(mut state) = self.adaptive_state.lock() {
                 if current_round != state.last_seen_round {
@@ -731,7 +757,8 @@ impl GroupProxyAPIResponse for Handler {
     /// Next fastest() call will ignore tolerance and directly choose lowest
     /// latency node.
     fn force_fastest(&self) {
-        self.force_switch.store(true, Ordering::Relaxed);
+        self.force_switch.store(true, Ordering::Release);
+        self.proxy_manager.bump_route_epoch();
         warn!("force_fastest: flag set, will switch on next fastest() call");
     }
 }
@@ -751,7 +778,10 @@ impl SelectorControl for Handler {
                     || name.eq_ignore_ascii_case("default")))
         {
             if let Ok(mut lock) = self.manual_lock.lock() {
-                *lock = None;
+                let had_lock = lock.take().is_some();
+                if had_lock {
+                    self.proxy_manager.bump_route_epoch();
+                }
                 warn!("manual_lock: cleared, resuming auto mode");
                 return Ok(());
             } else {
@@ -765,7 +795,8 @@ impl SelectorControl for Handler {
             if let Ok(mut lock) = self.manual_lock.lock() {
                 *lock = Some(proxy.name().to_string());
                 self.fastest_proxy_index
-                    .store(idx as u16, Ordering::Relaxed);
+                    .store(idx as u16, Ordering::Release);
+                self.proxy_manager.bump_route_epoch();
                 warn!(node = name, "manual_lock: locked to node");
                 Ok(())
             } else {

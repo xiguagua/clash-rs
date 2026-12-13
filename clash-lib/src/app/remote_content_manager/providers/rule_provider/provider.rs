@@ -195,6 +195,31 @@ impl RuleProviderImpl {
         geodata: Option<GeoDataLookup>,
         inline_rules: Option<Vec<String>>,
     ) -> Self {
+        Self::new_with_epoch(
+            name,
+            behavior,
+            format,
+            interval,
+            vehicle,
+            mmdb,
+            geodata,
+            inline_rules,
+            Arc::new(portable_atomic::AtomicU64::new(1)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_epoch(
+        name: String,
+        behavior: RuleSetBehavior,
+        format: RuleSetFormat,
+        interval: Option<Duration>,
+        vehicle: Option<ThreadSafeProviderVehicle>,
+        mmdb: Option<MmdbLookup>,
+        geodata: Option<GeoDataLookup>,
+        inline_rules: Option<Vec<String>>,
+        rule_epoch: Arc<portable_atomic::AtomicU64>,
+    ) -> Self {
         let inner = Arc::new(tokio::sync::RwLock::new(Inner {
             content: match behavior {
                 RuleSetBehavior::Domain => {
@@ -214,10 +239,13 @@ impl RuleProviderImpl {
             Box::new(move |input: RuleContent| -> BoxFuture<'static, ()> {
                 let n = n.clone(); // Clone name for the async block
                 let inner: Arc<tokio::sync::RwLock<Inner>> = inner_clone.clone();
+                let rule_epoch = rule_epoch.clone();
                 Box::pin(async move {
                     let mut inner = inner.write().await;
                     trace!("updated rules for provider: {}", n);
                     inner.content = input;
+                    drop(inner);
+                    rule_epoch.fetch_add(1, portable_atomic::Ordering::Release);
                 })
             });
 

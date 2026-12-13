@@ -17,7 +17,12 @@ use crate::{
         AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType,
         group::GroupProxyAPIResponse,
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        utils::{
+            RemoteConnector,
+            provider_helper::{
+                get_proxies_from_providers, get_proxies_from_providers_arc,
+            },
+        },
     },
     session::Session,
 };
@@ -43,6 +48,7 @@ pub struct Handler {
     opts: HandlerOptions,
     providers: Vec<ArcProxyProvider>,
     current_selected_index: Arc<AtomicU16>,
+    route_epoch: Arc<portable_atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -54,10 +60,26 @@ impl std::fmt::Debug for Handler {
 }
 
 impl Handler {
+    #[cfg(test)]
     pub async fn new(
         opts: HandlerOptions,
         providers: Vec<ArcProxyProvider>,
         selected: Option<String>,
+    ) -> Self {
+        Self::new_with_epoch(
+            opts,
+            providers,
+            selected,
+            Arc::new(portable_atomic::AtomicU64::new(1)),
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_epoch(
+        opts: HandlerOptions,
+        providers: Vec<ArcProxyProvider>,
+        selected: Option<String>,
+        route_epoch: Arc<portable_atomic::AtomicU64>,
     ) -> Self {
         let proxies = match providers.first() {
             Some(provider) => provider.proxies().await,
@@ -73,24 +95,20 @@ impl Handler {
                     .unwrap_or(0) as u16,
             )
             .into(),
+            route_epoch,
         }
     }
 
     async fn selected_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
-        let proxies = get_proxies_from_providers(&self.providers, touch).await;
+        let proxies = get_proxies_from_providers_arc(&self.providers, touch).await;
         let current_fastest_index = self
             .current_selected_index
-            .load(std::sync::atomic::Ordering::Relaxed);
-        for (idx, proxy) in proxies.iter().enumerate() {
-            if idx == current_fastest_index as usize {
-                return Some(proxy.clone());
-            }
+            .load(std::sync::atomic::Ordering::Relaxed)
+            as usize;
+        if let Some(proxy) = proxies.get(current_fastest_index) {
+            return Some(proxy.clone());
         }
-        let proxy_name = proxies
-            .get(current_fastest_index as usize)
-            .map(|p| p.name())
-            .unwrap_or("<unknown>");
-        warn!("selected proxy `{}` not found", proxy_name);
+        warn!("selected proxy `<unknown>` not found");
         // in the case the selected proxy is not found(stale cache), return the
         // first one
         proxies.first().cloned()
@@ -101,11 +119,15 @@ impl Handler {
 impl SelectorControl for Handler {
     async fn select(&self, name: &str) -> Result<(), Error> {
         let proxies = get_proxies_from_providers(&self.providers, false).await;
-        if proxies.iter().any(|x| x.name() == name) {
-            self.current_selected_index.store(
-                proxies.iter().position(|p| p.name() == name).unwrap() as u16,
-                std::sync::atomic::Ordering::Relaxed,
+        if let Some(pos) = proxies.iter().position(|p| p.name() == name) {
+            let prev = self.current_selected_index.swap(
+                pos as u16,
+                std::sync::atomic::Ordering::AcqRel,
             );
+            if prev != pos as u16 {
+                self.route_epoch
+                    .fetch_add(1, portable_atomic::Ordering::Release);
+            }
             Ok(())
         } else {
             Err(Error::Operation(format!("proxy {name} not found")))

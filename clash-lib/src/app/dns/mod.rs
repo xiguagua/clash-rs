@@ -129,3 +129,18 @@ pub trait ClashResolver: Sync + Send {
 pub(crate) fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {
     host.parse().ok()
 }
+
+/// Monotonically increasing generation counter bumped when DNS / Fake-IP caches
+/// are cleared (e.g. under memory pressure or via `/cache/fakeip/flush`).
+static DNS_CACHE_EPOCH: portable_atomic::AtomicU64 =
+    portable_atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn current_dns_cache_epoch() -> u64 {
+    DNS_CACHE_EPOCH.load(portable_atomic::Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn bump_dns_cache_epoch() {
+    DNS_CACHE_EPOCH.fetch_add(1, portable_atomic::Ordering::Release);
+}

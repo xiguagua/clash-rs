@@ -37,6 +37,7 @@ pub struct Router {
     country_mmdb: Option<MmdbLookup>,
     asn_mmdb: Option<MmdbLookup>,
     rule_providers: HashMap<String, ThreadSafeRuleProvider>,
+    rule_epoch: Arc<portable_atomic::AtomicU64>,
 }
 
 pub type ArcRouter = Arc<Router>;
@@ -59,6 +60,7 @@ impl Router {
         cwd: String,
     ) -> Self {
         let mut rule_provider_registry = HashMap::new();
+        let rule_epoch = Arc::new(portable_atomic::AtomicU64::new(1));
 
         Self::load_rule_providers(
             rule_providers,
@@ -67,6 +69,7 @@ impl Router {
             country_mmdb.clone(),
             geodata.clone(),
             cwd,
+            rule_epoch.clone(),
         )
         .await
         .ok();
@@ -88,7 +91,13 @@ impl Router {
             country_mmdb,
             asn_mmdb,
             rule_providers: rule_provider_registry,
+            rule_epoch,
         }
+    }
+
+    #[inline]
+    pub(crate) fn route_epoch(&self) -> u64 {
+        self.rule_epoch.load(portable_atomic::Ordering::Acquire)
     }
 
     pub fn get_rule_providers(&self) -> &HashMap<String, ThreadSafeRuleProvider> {
@@ -211,6 +220,7 @@ impl Router {
         mmdb: Option<MmdbLookup>,
         geodata: Option<GeoDataLookup>,
         cwd: String,
+        rule_epoch: Arc<portable_atomic::AtomicU64>,
     ) -> Result<(), Error> {
         for (name, provider) in rule_providers.into_iter() {
             match provider {
@@ -226,7 +236,7 @@ impl Router {
 
                     // Default to yaml if not specified
                     let format = http.format.unwrap_or_default();
-                    let provider = RuleProviderImpl::new(
+                    let provider = RuleProviderImpl::new_with_epoch(
                         name.clone(),
                         http.behavior,
                         format,
@@ -235,6 +245,7 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         http.inline_rules,
+                        rule_epoch.clone(),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));
@@ -253,7 +264,7 @@ impl Router {
                     // loaded at startup and live-reloaded via an OS file
                     // watcher, so polling is only an occasional fallback.
                     let interval = file.interval.map(Duration::from_secs);
-                    let provider = RuleProviderImpl::new(
+                    let provider = RuleProviderImpl::new_with_epoch(
                         name.clone(),
                         file.behavior,
                         format,
@@ -262,12 +273,13 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         file.inline_rules,
+                        rule_epoch.clone(),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));
                 }
                 RuleProviderDef::Inline(inline) => {
-                    let provider = RuleProviderImpl::new(
+                    let provider = RuleProviderImpl::new_with_epoch(
                         name.clone(),
                         inline.behavior,
                         Default::default(), /* format really doesn't matter for
@@ -277,6 +289,7 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         Some(inline.inline_rules),
+                        rule_epoch.clone(),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));

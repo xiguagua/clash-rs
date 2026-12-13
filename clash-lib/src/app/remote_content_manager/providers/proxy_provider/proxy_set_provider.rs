@@ -1,4 +1,4 @@
-use super::ProxyProvider;
+use super::{ProxyProvider, dedup_proxies};
 #[cfg(feature = "shadowsocks")]
 use crate::proxy::shadowsocks;
 #[cfg(feature = "ssh")]
@@ -49,7 +49,7 @@ struct ProviderScheme {
 }
 
 struct Inner {
-    proxies: Vec<AnyOutboundHandler>,
+    proxies: Arc<[AnyOutboundHandler]>,
 }
 
 type ProxyUpdater = Box<
@@ -106,7 +106,8 @@ impl ProxySetProvider {
             });
         }
 
-        let inner = Arc::new(tokio::sync::RwLock::new(Inner { proxies: vec![] }));
+        let inner =
+            Arc::new(tokio::sync::RwLock::new(Inner { proxies: [].into() }));
 
         let inner_clone = inner.clone();
 
@@ -160,8 +161,9 @@ impl ProxySetProvider {
                     {
                         let mut inner = inner.write().await;
                         debug!("updating {} proxies for: {}", n, input.len());
-                        inner.proxies.clone_from(&input);
+                        inner.proxies = dedup_proxies(input.clone());
                     }
+                    hc.bump_route_epoch();
                     hc.update(input).await;
                     tokio::spawn(async move {
                         hc.check(false).await;
@@ -372,6 +374,10 @@ impl Provider for ProxySetProvider {
 impl ProxyProvider for ProxySetProvider {
     async fn proxies(&self) -> Vec<AnyOutboundHandler> {
         self.inner.read().await.proxies.to_vec()
+    }
+
+    async fn proxies_arc(&self) -> Arc<[AnyOutboundHandler]> {
+        self.inner.read().await.proxies.clone()
     }
 
     async fn touch(&self) {

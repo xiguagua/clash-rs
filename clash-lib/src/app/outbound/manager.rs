@@ -187,6 +187,12 @@ impl OutboundManager {
         Ok(m)
     }
 
+    /// Instance-scoped generation counter bumped on any outbound/group mutation.
+    #[inline]
+    pub(crate) fn route_epoch(&self) -> u64 {
+        self.proxy_manager.route_epoch()
+    }
+
     /// Look up a handler by name. Returns `None` when the name is not
     /// registered.  The registry is read under a shared lock, so this method
     /// is `async` — callers must `.await` the result.
@@ -196,10 +202,9 @@ impl OutboundManager {
             return Some(h);
         }
         for provider in self.proxy_providers.values() {
-            for proxy in provider.proxies().await {
-                if proxy.name() == name {
-                    return Some(proxy);
-                }
+            let proxies = provider.proxies_arc().await;
+            if let Some(proxy) = proxies.iter().find(|p| p.name() == name) {
+                return Some(proxy.clone());
             }
         }
         None
@@ -349,8 +354,11 @@ impl OutboundManager {
         // RST-blocked upstream (e.g. AnyTLS on a filtered port).
         let mut all_handlers = handlers.clone();
         for provider in self.proxy_providers.values() {
-            for proxy in provider.proxies().await {
-                all_handlers.entry(proxy.name().to_owned()).or_insert(proxy);
+            let proxies = provider.proxies_arc().await;
+            for proxy in proxies.iter() {
+                all_handlers
+                    .entry(proxy.name().to_owned())
+                    .or_insert_with(|| proxy.clone());
             }
         }
 
@@ -612,7 +620,7 @@ impl OutboundManager {
             }
         }
 
-        let h = selector::Handler::new(
+        let h = selector::Handler::new_with_epoch(
             selector::HandlerOptions {
                 name: PROXY_GLOBAL.to_owned(),
                 udp: true,
@@ -623,6 +631,7 @@ impl OutboundManager {
             },
             providers,
             stored_selection,
+            self.proxy_manager.route_epoch_handle(),
         )
         .await;
 
@@ -924,7 +933,7 @@ impl OutboundManager {
                     let stored_selection =
                         cache_store.get_selected(&proto.name).await;
 
-                    let selector = selector::Handler::new(
+                    let selector = selector::Handler::new_with_epoch(
                         selector::HandlerOptions {
                             name: proto.name.clone(),
                             udp: proto.udp.unwrap_or(true),
@@ -936,6 +945,7 @@ impl OutboundManager {
                         },
                         providers,
                         stored_selection,
+                        self.proxy_manager.route_epoch_handle(),
                     )
                     .await;
 

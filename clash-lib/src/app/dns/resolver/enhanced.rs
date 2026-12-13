@@ -903,6 +903,7 @@ impl ClashResolver for EnhancedResolver {
             trace!("lru_cache cleared due to memory pressure");
         }
         self.clear_fallback_cooldown();
+        crate::app::dns::bump_dns_cache_epoch();
     }
 
     fn fake_ip_enabled(&self) -> bool {
@@ -933,6 +934,7 @@ impl ClashResolver for EnhancedResolver {
             let mut fake_dns = fake_dns.write().await;
             fake_dns.flush().await;
         }
+        crate::app::dns::bump_dns_cache_epoch();
     }
 }
 

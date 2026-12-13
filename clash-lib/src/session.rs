@@ -130,7 +130,11 @@ impl SocksAddr {
     }
 
     pub fn must_into_socket_addr(self) -> SocketAddr {
-        self.try_into_socket_addr().unwrap_or_else(|| {
+        self.must_as_socket_addr()
+    }
+
+    pub fn must_as_socket_addr(&self) -> SocketAddr {
+        self.try_as_socket_addr().unwrap_or_else(|| {
             tracing::warn!(
                 "must_into_socket_addr: domain address, falling back to 0.0.0.0:0"
             );
@@ -139,8 +143,12 @@ impl SocksAddr {
     }
 
     pub fn try_into_socket_addr(self) -> Option<SocketAddr> {
+        self.try_as_socket_addr()
+    }
+
+    pub fn try_as_socket_addr(&self) -> Option<SocketAddr> {
         match self {
-            SocksAddr::Ip(addr) => Some(addr),
+            SocksAddr::Ip(addr) => Some(*addr),
             SocksAddr::Domain(..) => None,
         }
     }

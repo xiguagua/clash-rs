@@ -65,6 +65,11 @@ impl HealthCheck {
         &self.url
     }
 
+    #[inline]
+    pub(crate) fn bump_route_epoch(&self) {
+        self.proxy_manager.bump_route_epoch();
+    }
+
     pub async fn kick_off(&self) {
         let interval = self.interval;
         let lazy = self.lazy;

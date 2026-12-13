@@ -22,7 +22,7 @@ impl RuleMatcher for Process {
 
             sock2proc::find_process_name(
                 Some(sess.source),
-                sess.destination.clone().try_into_socket_addr(),
+                sess.destination.try_as_socket_addr(),
                 match sess.network {
                     Network::Tcp => sock2proc::NetworkProtocol::TCP,
                     Network::Udp => sock2proc::NetworkProtocol::UDP,

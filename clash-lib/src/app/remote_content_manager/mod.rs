@@ -113,6 +113,21 @@ struct ProxyState {
     last_test_round: u64,
 }
 
+pub(crate) struct ProxyLivenessView<'a>(&'a HashMap<String, ProxyState>);
+
+impl ProxyLivenessView<'_> {
+    #[inline]
+    pub(crate) fn get(&self, name: &str) -> (bool, Option<Duration>, u64) {
+        self.0.get(name).map_or((true, None, 0), |s| {
+            (
+                s.alive.load(Ordering::Relaxed),
+                s.delay_history.back().map(|h| h.delay),
+                s.last_test_round,
+            )
+        })
+    }
+}
+
 /// ProxyManager is the latency registry.
 #[derive(Clone)]
 pub struct ProxyManager {
@@ -138,6 +153,9 @@ pub struct ProxyManager {
     /// behind periodic checks.
     /// Configurable via `CLASH_RS_MANUAL_CHECK_CONCURRENCY` env var (default 16).
     manual_check_semaphore: Arc<Semaphore>,
+    /// Instance-scoped generation counter bumped whenever proxy health, delay,
+    /// circuit-breaker, manual selection, or provider membership mutates.
+    route_epoch: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Default)]
@@ -173,7 +191,23 @@ impl ProxyManager {
             backoff_rounds,
             auto_check_semaphore: Arc::new(Semaphore::new(auto_concurrency)),
             manual_check_semaphore: Arc::new(Semaphore::new(manual_concurrency)),
+            route_epoch: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    #[inline]
+    pub(crate) fn route_epoch(&self) -> u64 {
+        self.route_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn route_epoch_handle(&self) -> Arc<AtomicU64> {
+        self.route_epoch.clone()
+    }
+
+    #[inline]
+    pub(crate) fn bump_route_epoch(&self) {
+        self.route_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Handy wrapper of `url_test` that checks multiple proxies
@@ -366,6 +400,33 @@ impl ProxyManager {
             })
     }
 
+    /// Execute `f` with a read-only view of all proxy liveness, last-delay, and
+    /// test-round entries under a single `proxy_state` read lock acquisition.
+    pub(crate) async fn with_liveness_snapshot<R, F>(&self, f: F) -> R
+    where
+        F: FnOnce(ProxyLivenessView<'_>) -> R,
+    {
+        let state = self.proxy_state.read().await;
+        f(ProxyLivenessView(&state))
+    }
+
+    /// Return the first proxy in `proxies` marked alive (untested proxies
+    /// default to alive) under a single `proxy_state` read lock acquisition.
+    pub(crate) async fn first_alive(
+        &self,
+        proxies: &[AnyOutboundHandler],
+    ) -> Option<AnyOutboundHandler> {
+        let state = self.proxy_state.read().await;
+        proxies
+            .iter()
+            .find(|proxy| {
+                state
+                    .get(proxy.name())
+                    .is_none_or(|s| s.alive.load(Ordering::Relaxed))
+            })
+            .cloned()
+    }
+
     pub async fn report_alive(
         &self,
         name: &str,
@@ -385,6 +446,8 @@ impl ProxyManager {
                 entry.delay_history.pop_front();
             }
         }
+        drop(state);
+        self.bump_route_epoch();
     }
 
     pub(crate) async fn report_delay(

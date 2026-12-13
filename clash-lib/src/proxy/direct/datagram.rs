@@ -2,51 +2,68 @@ use crate::{
     app::dns::ThreadSafeDNSResolver, common::errors::new_io_error,
     proxy::datagram::UdpPacket, session::SocksAddr,
 };
-use futures::{Sink, Stream, ready};
+use futures::{Sink, Stream, future::BoxFuture, ready};
 use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
+    sync::Mutex as StdMutex,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::{io::ReadBuf, net::UdpSocket, task::JoinHandle};
+use tokio::{io::ReadBuf, net::UdpSocket};
 
 const UDP_DOMAIN_MAP_TTL: Duration = Duration::from_secs(60);
+const UDP_DOMAIN_CACHE_TTL: Duration = Duration::from_secs(30);
+const UDP_DOMAIN_CACHE_MAX: usize = 256;
 
 #[must_use = "sinks do nothing unless polled"]
 // TODO: maybe we should use abstract datagram IO interface instead of the
 // Stream + Sink trait
 pub struct OutboundDatagramImpl {
     inner: UdpSocket,
+    /// Cached socket address family (`AF_INET6` vs `AF_INET`) to avoid two
+    /// `getsockname` syscalls on every outgoing UDP packet.
+    is_ipv6: Option<bool>,
     resolver: ThreadSafeDNSResolver,
     flushed: bool,
     pkt: Option<UdpPacket>,
     recv_buf: Vec<u8>,
-    // real upstream IP → dst_addr of the most recent outgoing packet to that
-    // IP; used in poll_next to translate src_addr back to dst_addr.
+    // real upstream IP → dst_addr of the most recent outgoing domain packet to
+    // that IP; used in poll_next to translate src_addr back to dst_addr.
     ip_to_logical: HashMap<SocketAddr, (SocksAddr, Instant)>,
-    /// In-flight DNS resolution task for the current queued packet.
-    /// Using a JoinHandle (Send + Sync) rather than a raw BoxFuture so that
-    /// OutboundDatagramImpl satisfies the Sync bound required by
-    /// InstrumentedDatagram. The task is spawned once and awaited across polls
-    /// — no query restarts.
-    pending_dns: Option<JoinHandle<io::Result<SocketAddr>>>,
-    /// Resolved IP for the current queued packet; reused across poll_send_to
-    /// retries so we never re-poll an already-completed DNS task.
+    last_logical_prune: Instant,
+    // domain → (resolved IP, timestamp) cache so a stream of UDP packets to a
+    // domain (e.g. Fake-IP / reverse-lookup QUIC flow) does not re-query the
+    // resolver on every single packet.
+    domain_to_ip: HashMap<String, (IpAddr, Instant)>,
+    domain_cache_epoch: u64,
+    /// In-flight DNS resolution future for the current queued packet on cache
+    /// miss. Wrapped in `std::sync::Mutex` so `OutboundDatagramImpl` satisfies
+    /// the `Sync` bound required by `InstrumentedDatagram`, while `poll_flush`
+    /// accesses it lock-free via `Mutex::get_mut(&mut self)` without spawning a
+    /// Tokio task.
+    pending_dns: Option<StdMutex<BoxFuture<'static, io::Result<IpAddr>>>>,
+    /// Resolved destination for the current queued packet; reused across
+    /// `poll_send_to` retries so we never re-poll an already-completed future.
     resolved_dst: Option<SocketAddr>,
 }
 
 impl OutboundDatagramImpl {
     pub fn new(udp: UdpSocket, resolver: ThreadSafeDNSResolver) -> Self {
+        let is_ipv6 = udp.local_addr().ok().map(|a| a.is_ipv6());
         Self {
             inner: udp,
+            is_ipv6,
             resolver,
             flushed: true,
             pkt: None,
             recv_buf: vec![0u8; 65535],
             ip_to_logical: HashMap::new(),
+            last_logical_prune: Instant::now(),
+            domain_to_ip: HashMap::new(),
+            domain_cache_epoch: crate::app::dns::current_dns_cache_epoch(),
             pending_dns: None,
             resolved_dst: None,
         }
@@ -72,9 +89,7 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let pin = self.get_mut();
-        if let Some(handle) = pin.pending_dns.take() {
-            handle.abort();
-        }
+        pin.pending_dns = None;
         pin.pkt = Some(item);
         pin.flushed = false;
         pin.resolved_dst = None;
@@ -91,13 +106,26 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
 
         let Self {
             ref mut inner,
+            ref mut is_ipv6,
             ref mut pkt,
             ref resolver,
             ref mut ip_to_logical,
+            ref mut last_logical_prune,
+            ref mut domain_to_ip,
+            ref mut domain_cache_epoch,
             ref mut pending_dns,
             ref mut resolved_dst,
             ..
         } = *self;
+
+        let sock_is_ipv6 = match *is_ipv6 {
+            Some(v) => v,
+            None => {
+                let v = inner.local_addr()?.is_ipv6();
+                *is_ipv6 = Some(v);
+                v
+            }
+        };
 
         let p = pkt
             .as_ref()
@@ -112,17 +140,28 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
                 *addr
             }
             SocksAddr::Domain(domain, port) => {
+                let live_dns_epoch = crate::app::dns::current_dns_cache_epoch();
+                if *domain_cache_epoch != live_dns_epoch {
+                    domain_to_ip.clear();
+                    *domain_cache_epoch = live_dns_epoch;
+                }
+
                 if let Some(addr) = *resolved_dst {
                     // Already resolved on a prior poll; skip DNS entirely.
                     addr
+                } else if let Some((ip, ts)) = domain_to_ip.get_mut(domain)
+                    && ts.elapsed() < UDP_DOMAIN_CACHE_TTL
+                {
+                    let ip = *ip;
+                    let addr = SocketAddr::from((ip, *port));
+                    *resolved_dst = Some(addr);
+                    addr
                 } else {
-                    let is_ipv6 = inner.local_addr()?.is_ipv6();
-                    let handle = pending_dns.get_or_insert_with(|| {
+                    let fut_mutex = pending_dns.get_or_insert_with(|| {
                         let resolver = resolver.clone();
                         let domain = domain.clone();
-                        let port = *port;
-                        tokio::spawn(async move {
-                            let ip = if is_ipv6 {
+                        StdMutex::new(Box::pin(async move {
+                            let ip = if sock_is_ipv6 {
                                 resolver.resolve(&domain, false).await.map_err(
                                     |_| io::Error::other("resolve domain failed"),
                                 )?
@@ -136,30 +175,39 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
                                     .map(IpAddr::V4)
                             };
                             match ip {
-                                Some(ip) => Ok(SocketAddr::from((ip, port))),
+                                Some(ip) => Ok(ip),
                                 None => Err(io::Error::other(format!(
                                     "resolve domain failed: {domain}"
                                 ))),
                             }
-                        })
+                        }))
                     });
-                    let join_result = ready!(Pin::new(handle).poll(cx));
-                    // Always clear the handle once it has completed (regardless
-                    // of success or failure). If we skip
-                    // this on the error path the
-                    // handle stays in `pending_dns` and the next call to
-                    // `poll_flush` will try to poll an already-completed
-                    // `JoinHandle`, which panics with "JoinHandle polled after
-                    // completion".
+                    let fut = fut_mutex
+                        .get_mut()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let dns_result = ready!(fut.as_mut().poll(cx));
+                    // Always clear the future once it has completed (regardless
+                    // of success or failure) so subsequent retries start fresh.
                     *pending_dns = None;
-                    let addr = match join_result {
-                        Ok(result) => result?,
-                        Err(e) => {
-                            return Poll::Ready(Err(io::Error::other(format!(
-                                "DNS task panicked: {e}"
-                            ))));
+                    let ip = dns_result?;
+
+                    let now = Instant::now();
+                    if domain_to_ip.len() >= UDP_DOMAIN_CACHE_MAX {
+                        domain_to_ip.retain(|_, (_, ts)| {
+                            now.duration_since(*ts) < UDP_DOMAIN_CACHE_TTL
+                        });
+                        if domain_to_ip.len() >= UDP_DOMAIN_CACHE_MAX
+                            && let Some(oldest) = domain_to_ip
+                                .iter()
+                                .min_by_key(|(_, (_, ts))| *ts)
+                                .map(|(k, _)| k.clone())
+                        {
+                            domain_to_ip.remove(&oldest);
                         }
-                    };
+                    }
+                    domain_to_ip.insert(domain.clone(), (ip, now));
+
+                    let addr = SocketAddr::from((ip, *port));
                     *resolved_dst = Some(addr);
                     addr
                 }
@@ -170,7 +218,7 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
         // destinations to be expressed as IPv4-mapped IPv6 addresses
         // (::ffff:x.x.x.x). Tokio's poll_send_to does not do this automatically
         // and will return EINVAL otherwise.
-        let send_dst = match (inner.local_addr()?.is_ipv6(), dst) {
+        let send_dst = match (sock_is_ipv6, dst) {
             (true, SocketAddr::V4(v4)) => {
                 SocketAddr::V6(std::net::SocketAddrV6::new(
                     v4.ip().to_ipv6_mapped(),
@@ -184,14 +232,35 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
 
         let n = ready!(inner.poll_send_to(cx, p.data.as_slice(), send_dst))?;
 
-        let now = Instant::now();
-        ip_to_logical
-            .retain(|_, (_, ts)| now.duration_since(*ts) < UDP_DOMAIN_MAP_TTL);
-        ip_to_logical.insert(dst, (p.dst_addr.clone(), now));
-        // Save length before clearing pkt (NLL ends p's borrow after this).
-        let data_len = p.data.len();
+        let sent_pkt = pkt.take().expect("packet present");
+        let data_len = sent_pkt.data.len();
 
-        *pkt = None;
+        match sent_pkt.dst_addr {
+            SocksAddr::Ip(_) => {
+                if !ip_to_logical.is_empty() {
+                    ip_to_logical.remove(&dst);
+                }
+            }
+            logical @ SocksAddr::Domain(..) => {
+                let now = Instant::now();
+                if ip_to_logical.len() >= UDP_DOMAIN_CACHE_MAX
+                    || now.duration_since(*last_logical_prune) >= UDP_DOMAIN_MAP_TTL
+                {
+                    ip_to_logical.retain(|_, (_, ts)| {
+                        now.duration_since(*ts) < UDP_DOMAIN_MAP_TTL
+                    });
+                    *last_logical_prune = now;
+                }
+                match ip_to_logical.get_mut(&dst) {
+                    Some((existing, ts)) if *existing == logical => {
+                        *ts = now;
+                    }
+                    _ => {
+                        ip_to_logical.insert(dst, (logical, now));
+                    }
+                }
+            }
+        }
         self.flushed = true;
 
         if n == data_len {
@@ -461,5 +530,81 @@ mod tests {
         assert_eq!(pkt.data, b"unsolicited");
         // src_addr is the raw IP because the sender is not in ip_to_logical.
         assert_eq!(pkt.src_addr, SocksAddr::Ip(third_party_addr));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(dns_cache_epoch)]
+    async fn test_repeated_packets_to_same_domain_resolve_once() {
+        let echo_port = spawn_echo_server().await;
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve_v4()
+            .times(1)
+            .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagram = OutboundDatagramImpl::new(udp, Arc::new(resolver));
+
+        let dst = SocksAddr::Domain("cached.test".to_owned(), echo_port);
+        for i in 0..16u8 {
+            datagram
+                .send(UdpPacket {
+                    data: vec![i],
+                    dst_addr: dst.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
+                .await
+                .expect("timed out")
+                .expect("stream ended");
+            assert_eq!(pkt.src_addr, dst);
+            assert_eq!(pkt.data, vec![i]);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(dns_cache_epoch)]
+    async fn test_dns_cache_epoch_bump_invalidates_domain_cache() {
+        let echo_port = spawn_echo_server().await;
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve_v4()
+            .times(2)
+            .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagram = OutboundDatagramImpl::new(udp, Arc::new(resolver));
+
+        let dst = SocksAddr::Domain("flushed.test".to_owned(), echo_port);
+        datagram
+            .send(UdpPacket {
+                data: vec![1],
+                dst_addr: dst.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), datagram.next())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Simulate memory-pressure / Fake-IP DNS cache flush.
+        crate::app::dns::bump_dns_cache_epoch();
+
+        // Next send must re-resolve immediately rather than serving stale IP.
+        datagram
+            .send(UdpPacket {
+                data: vec![2],
+                dst_addr: dst.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt.data, vec![2]);
     }
 }

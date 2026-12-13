@@ -15,7 +15,12 @@ use crate::{
         AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType,
         group::GroupProxyAPIResponse,
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        utils::{
+            RemoteConnector,
+            provider_helper::{
+                get_proxies_from_providers, get_proxies_from_providers_arc,
+            },
+        },
     },
     session::Session,
 };
@@ -59,12 +64,10 @@ impl Handler {
     }
 
     async fn find_alive_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
-        let proxies = self.get_proxies(touch).await;
-        for proxy in proxies.iter() {
-            if self.proxy_manager.alive(proxy.name()).await {
-                debug!("`{}` fallback to `{}`", self.name(), proxy.name());
-                return Some(proxy.clone());
-            }
+        let proxies = get_proxies_from_providers_arc(&self.providers, touch).await;
+        if let Some(proxy) = self.proxy_manager.first_alive(&proxies).await {
+            debug!("`{}` fallback to `{}`", self.name(), proxy.name());
+            return Some(proxy);
         }
         proxies.first().cloned()
     }

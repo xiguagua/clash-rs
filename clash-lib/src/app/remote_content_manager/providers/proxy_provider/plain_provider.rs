@@ -13,14 +13,14 @@ use crate::{
     proxy::AnyOutboundHandler,
 };
 
-use super::ProxyProvider;
+use super::{ProxyProvider, dedup_proxies};
 
 /// A plain provider that holds a list of outbound handlers (proxies).
 /// No vehicle no background update.
 /// Used in GroupOutbounds to manage proxy health checks.
 pub struct PlainProvider {
     name: String,
-    proxies: Vec<AnyOutboundHandler>,
+    proxies: Arc<[AnyOutboundHandler]>,
     hc: Arc<HealthCheck>,
 }
 
@@ -46,7 +46,11 @@ impl PlainProvider {
             });
         }
 
-        Ok(Self { name, proxies, hc })
+        Ok(Self {
+            name,
+            proxies: dedup_proxies(proxies),
+            hc,
+        })
     }
 }
 
@@ -89,6 +93,10 @@ impl Provider for PlainProvider {
 #[async_trait]
 impl ProxyProvider for PlainProvider {
     async fn proxies(&self) -> Vec<AnyOutboundHandler> {
+        self.proxies.to_vec()
+    }
+
+    async fn proxies_arc(&self) -> Arc<[AnyOutboundHandler]> {
         self.proxies.clone()
     }
 
