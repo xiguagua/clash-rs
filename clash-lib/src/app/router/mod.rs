@@ -106,6 +106,7 @@ impl Router {
         // lookup timeout by the number of IP-CIDR/GEOIP rules (the connection
         // then sits there until the client gives up).
         let mut resolve_attempted = false;
+        let mut geo_populated_ip: Option<std::net::IpAddr> = None;
 
         for r in self.rules.iter() {
             // Resolve IP when needed
@@ -123,8 +124,11 @@ impl Router {
                 }
             }
 
-            // Lookup geo information with guard clause
-            if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
+            // Lookup geo information at most once per IP across the rule loop
+            if let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
+                && geo_populated_ip != Some(ip)
+            {
+                geo_populated_ip = Some(ip);
                 Self::populate_geo_for_ip(
                     ip,
                     &self.country_mmdb,
@@ -720,5 +724,117 @@ mod tests {
             "UDP-PROXY",
             "should match UDP network rule"
         );
+    }
+
+    #[tokio::test]
+    async fn test_match_route_looks_up_mmdb_at_most_once() {
+        use crate::common::mmdb::{MmdbLookupCountry, MockMmdbLookupTrait};
+
+        let mut mock_resolver = MockClashResolver::new();
+        mock_resolver.expect_resolve().returning(|_, _| Ok(None));
+        let mock_resolver = Arc::new(mock_resolver);
+
+        // Public IP found in MMDB: should only be queried once across multiple
+        // non-matching rules and multiple GEOIP rules (GeoIP reuses sess.country).
+        let mut mock_mmdb = MockMmdbLookupTrait::new();
+        mock_mmdb.expect_lookup_country().times(1).returning(|_| {
+            std::result::Result::Ok(MmdbLookupCountry {
+                country_code: "US".to_string(),
+            })
+        });
+
+        let router = super::Router::new(
+            vec![
+                RuleKind::DomainSuffix {
+                    domain_suffix: "a.example".to_string(),
+                    target: "A".to_string(),
+                }
+                .into(),
+                RuleKind::DomainSuffix {
+                    domain_suffix: "b.example".to_string(),
+                    target: "B".to_string(),
+                }
+                .into(),
+                RuleKind::GeoIP {
+                    target: "CN-PROXY".to_string(),
+                    country_code: "CN".to_string(),
+                }
+                .into(),
+                RuleKind::GeoIP {
+                    target: "US-PROXY".to_string(),
+                    country_code: "US".to_string(),
+                }
+                .into(),
+            ],
+            Default::default(),
+            mock_resolver.clone(),
+            Some(Arc::new(mock_mmdb)),
+            None,
+            None,
+            std::env::temp_dir().to_str().unwrap().to_string(),
+        )
+        .await;
+
+        let mut sess = Session {
+            destination: crate::session::SocksAddr::Ip(
+                "8.8.8.8:443".parse().unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(router.match_route(&mut sess).await.0, "US-PROXY");
+        assert_eq!(sess.country.as_deref(), Some("US"));
+
+        // Private IP returning NotFound: populate_geo_for_ip must still run only
+        // once across all non-GEOIP rules instead of once per rule.
+        let mut not_found_mmdb = MockMmdbLookupTrait::new();
+        not_found_mmdb
+            .expect_lookup_country()
+            .times(1)
+            .returning(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "country not found",
+                ))
+            });
+
+        let router_private = super::Router::new(
+            vec![
+                RuleKind::DomainSuffix {
+                    domain_suffix: "a.example".to_string(),
+                    target: "A".to_string(),
+                }
+                .into(),
+                RuleKind::DomainSuffix {
+                    domain_suffix: "b.example".to_string(),
+                    target: "B".to_string(),
+                }
+                .into(),
+                RuleKind::DomainSuffix {
+                    domain_suffix: "c.example".to_string(),
+                    target: "C".to_string(),
+                }
+                .into(),
+                RuleKind::Match {
+                    target: "DIRECT".to_string(),
+                }
+                .into(),
+            ],
+            Default::default(),
+            mock_resolver,
+            Some(Arc::new(not_found_mmdb)),
+            None,
+            None,
+            std::env::temp_dir().to_str().unwrap().to_string(),
+        )
+        .await;
+
+        let mut private_sess = Session {
+            destination: crate::session::SocksAddr::Ip(
+                "192.168.1.1:80".parse().unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(router_private.match_route(&mut private_sess).await.0, "DIRECT");
+        assert_eq!(private_sess.country, None);
     }
 }

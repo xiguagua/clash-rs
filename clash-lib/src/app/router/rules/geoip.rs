@@ -23,6 +23,9 @@ impl RuleMatcher for GeoIP {
 
         if let Some(ip) = ip {
             if let Some(mmdb) = &self.mmdb {
+                if let Some(ref country) = sess.country {
+                    return country == &self.country_code;
+                }
                 // Check if the IP matches the country code
                 mmdb.lookup_country(ip)
                     .is_ok_and(|country| country.country_code == self.country_code)
@@ -52,5 +55,60 @@ impl RuleMatcher for GeoIP {
 
     fn should_resolve_ip(&self) -> bool {
         !self.no_resolve
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        common::mmdb::MockMmdbLookupTrait,
+        session::{Session, SocksAddr},
+    };
+
+    #[test]
+    fn geoip_does_not_match_prepopulated_country_without_ip() {
+        let mock_mmdb = MockMmdbLookupTrait::new();
+        let rule = GeoIP {
+            target: "US-PROXY".to_string(),
+            country_code: "US".to_string(),
+            no_resolve: true,
+            mmdb: Some(Arc::new(mock_mmdb)),
+        };
+
+        let sess = Session {
+            destination: SocksAddr::Domain("example.com".to_string(), 443),
+            resolved_ip: None,
+            country: Some("US".to_string()),
+            ..Default::default()
+        };
+
+        assert!(
+            !rule.apply(&sess),
+            "GeoIP with no IP (no-resolve) must not match pre-populated sess.country"
+        );
+    }
+
+    #[test]
+    fn geoip_does_not_match_when_mmdb_is_missing() {
+        let rule = GeoIP {
+            target: "US-PROXY".to_string(),
+            country_code: "US".to_string(),
+            no_resolve: false,
+            mmdb: None,
+        };
+
+        let sess = Session {
+            destination: SocksAddr::Ip("8.8.8.8:443".parse().unwrap()),
+            country: Some("US".to_string()),
+            ..Default::default()
+        };
+
+        assert!(
+            !rule.apply(&sess),
+            "GeoIP without MMDB must return false even if sess.country is set"
+        );
     }
 }
