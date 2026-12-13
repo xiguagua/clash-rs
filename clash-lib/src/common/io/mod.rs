@@ -133,8 +133,7 @@ impl CopyBuffer {
         cx: &mut Context<'_>,
         mut reader: Pin<&mut R>,
         mut writer: Pin<&mut W>,
-        mut idle_timeout: Option<&mut Pin<Box<tokio::time::Sleep>>>,
-        idle_timeout_duration: Option<Duration>,
+        mut made_progress: Option<&mut bool>,
     ) -> Poll<io::Result<u64>>
     where
         R: AsyncRead + ?Sized,
@@ -169,13 +168,8 @@ impl CopyBuffer {
                 } else {
                     self.pos = 0;
                     self.cap = n;
-                    // Reset idle timeout on successful read
-                    if let (Some(timeout), Some(duration)) =
-                        (idle_timeout.as_mut(), idle_timeout_duration)
-                    {
-                        timeout
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + duration);
+                    if let Some(flag) = made_progress.as_deref_mut() {
+                        *flag = true;
                     }
                 }
             }
@@ -209,13 +203,8 @@ impl CopyBuffer {
                     self.bytes_since_yield =
                         self.bytes_since_yield.saturating_add(i as u64);
                     self.need_flush = true;
-                    // Reset idle timeout on successful write
-                    if let (Some(timeout), Some(duration)) =
-                        (idle_timeout.as_mut(), idle_timeout_duration)
-                    {
-                        timeout
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + duration);
+                    if let Some(flag) = made_progress.as_deref_mut() {
+                        *flag = true;
                     }
                 }
 
@@ -279,6 +268,10 @@ struct CopyBidirectional<'a, A: ?Sized, B: ?Sized> {
     b_to_a_timeout_duration: Duration,
     idle_timeout: Pin<Box<tokio::time::Sleep>>,
     idle_timeout_duration: Duration,
+    /// Last observed I/O activity timestamp. Recorded lazily when `poll` yields
+    /// after making progress; `idle_timeout` is only re-armed when it actually
+    /// fires, avoiding per-read/write timer wheel mutations on the hot path.
+    last_activity: Option<tokio::time::Instant>,
 }
 
 impl<A, B> Future for CopyBidirectional<'_, A, B>
@@ -303,30 +296,52 @@ where
             b_to_a_timeout_duration,
             idle_timeout,
             idle_timeout_duration,
+            last_activity,
         } = &mut *self;
 
         let mut a = Pin::new(a);
         let mut b = Pin::new(b);
 
-        // Check idle timeout - if expired, force both directions to shutdown
+        // Check idle timeout — if the timer fired, lazily re-arm it if I/O
+        // activity occurred since it was last armed; otherwise force both
+        // directions to shut down.
         if idle_timeout.as_mut().poll(cx).is_ready() {
-            if !matches!(a_to_b, TransferState::Done) {
-                let count = match a_to_b {
-                    TransferState::Running(buf) => buf.amount_transferred(),
-                    TransferState::ShuttingDown(count) => *count,
-                    TransferState::Done => 0,
-                };
-                *a_to_b = TransferState::ShuttingDown(count);
-            }
-            if !matches!(b_to_a, TransferState::Done) {
-                let count = match b_to_a {
-                    TransferState::Running(buf) => buf.amount_transferred(),
-                    TransferState::ShuttingDown(count) => *count,
-                    TransferState::Done => 0,
-                };
-                *b_to_a = TransferState::ShuttingDown(count);
+            let now = tokio::time::Instant::now();
+            let expired = match last_activity
+                .take()
+                .map(|ts| ts + *idle_timeout_duration)
+                .filter(|deadline| *deadline > now)
+            {
+                Some(deadline) => {
+                    idle_timeout.as_mut().reset(deadline);
+                    // Re-register the waker for the new deadline; if the clock
+                    // already crossed it, treat as expired.
+                    idle_timeout.as_mut().poll(cx).is_ready()
+                }
+                None => true,
+            };
+
+            if expired {
+                if !matches!(a_to_b, TransferState::Done) {
+                    let count = match a_to_b {
+                        TransferState::Running(buf) => buf.amount_transferred(),
+                        TransferState::ShuttingDown(count) => *count,
+                        TransferState::Done => 0,
+                    };
+                    *a_to_b = TransferState::ShuttingDown(count);
+                }
+                if !matches!(b_to_a, TransferState::Done) {
+                    let count = match b_to_a {
+                        TransferState::Running(buf) => buf.amount_transferred(),
+                        TransferState::ShuttingDown(count) => *count,
+                        TransferState::Done => 0,
+                    };
+                    *b_to_a = TransferState::ShuttingDown(count);
+                }
             }
         }
+
+        let mut made_progress = false;
 
         loop {
             match a_to_b {
@@ -335,8 +350,7 @@ where
                         cx,
                         a.as_mut(),
                         b.as_mut(),
-                        Some(idle_timeout),
-                        Some(*idle_timeout_duration),
+                        Some(&mut made_progress),
                     );
                     match res {
                         Poll::Ready(Ok(count)) => {
@@ -391,8 +405,7 @@ where
                         cx,
                         b.as_mut(),
                         a.as_mut(),
-                        Some(idle_timeout),
-                        Some(*idle_timeout_duration),
+                        Some(&mut made_progress),
                     );
                     match res {
                         Poll::Ready(Ok(count)) => {
@@ -443,7 +456,12 @@ where
 
             match (&a_to_b, &b_to_a) {
                 (TransferState::Done, TransferState::Done) => break,
-                _ => return Poll::Pending,
+                _ => {
+                    if made_progress {
+                        *last_activity = Some(tokio::time::Instant::now());
+                    }
+                    return Poll::Pending;
+                }
             }
         }
 
@@ -535,6 +553,7 @@ where
         b_to_a_timeout_duration,
         idle_timeout: Box::pin(tokio::time::sleep(idle_timeout_duration)),
         idle_timeout_duration,
+        last_activity: None,
     }
     .await
 }
@@ -663,5 +682,99 @@ mod tests {
         assert_eq!(a_to_b, data.len() as u64);
         assert_eq!(b_to_a, 0);
         assert_eq!(received, data);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_copy_bidirectional_lazy_idle_timeout_keeps_active_stream_alive() {
+        let (mut client_io, mut server_io) = duplex(4096);
+        let (mut proxy_client, mut proxy_server) = duplex(4096);
+
+        let idle_timeout_duration = Duration::from_secs(10);
+        let copy_task = tokio::spawn(async move {
+            CopyBidirectional {
+                a: &mut server_io,
+                b: &mut proxy_client,
+                a_to_b: TransferState::Running(
+                    CopyBuffer::new_with_capacity(1024).unwrap(),
+                ),
+                b_to_a: TransferState::Running(
+                    CopyBuffer::new_with_capacity(1024).unwrap(),
+                ),
+                a_to_b_count: 0,
+                b_to_a_count: 0,
+                a_to_b_delay: None,
+                b_to_a_delay: None,
+                a_to_b_timeout_duration: Duration::from_secs(5),
+                b_to_a_timeout_duration: Duration::from_secs(5),
+                idle_timeout: Box::pin(tokio::time::sleep(idle_timeout_duration)),
+                idle_timeout_duration,
+                last_activity: None,
+            }
+            .await
+        });
+
+        // Send a ping every 6s for 30s (3x the 10s idle timeout): lazy re-arm
+        // must keep the stream alive across multiple timeout boundaries.
+        let mut total_sent = 0usize;
+        for round in 0..5u8 {
+            tokio::time::advance(Duration::from_secs(6)).await;
+            let payload = [round; 8];
+            client_io.write_all(&payload).await.unwrap();
+            let mut got = [0u8; 8];
+            proxy_server.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, payload);
+            total_sent += payload.len();
+        }
+        assert!(
+            !copy_task.is_finished(),
+            "active stream must not be closed by idle timeout"
+        );
+
+        // Now remain silent for the full 10s idle timeout: stream must close.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        assert_eq!(a_to_b, total_sent as u64);
+        assert_eq!(b_to_a, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_copy_bidirectional_idle_timeout_closes_silent_stream() {
+        let (_client_io, mut server_io) = duplex(1024);
+        let (mut proxy_client, _proxy_server) = duplex(1024);
+
+        let idle_timeout_duration = Duration::from_secs(10);
+        let copy_task = tokio::spawn(async move {
+            CopyBidirectional {
+                a: &mut server_io,
+                b: &mut proxy_client,
+                a_to_b: TransferState::Running(
+                    CopyBuffer::new_with_capacity(1024).unwrap(),
+                ),
+                b_to_a: TransferState::Running(
+                    CopyBuffer::new_with_capacity(1024).unwrap(),
+                ),
+                a_to_b_count: 0,
+                b_to_a_count: 0,
+                a_to_b_delay: None,
+                b_to_a_delay: None,
+                a_to_b_timeout_duration: Duration::from_secs(5),
+                b_to_a_timeout_duration: Duration::from_secs(5),
+                idle_timeout: Box::pin(tokio::time::sleep(idle_timeout_duration)),
+                idle_timeout_duration,
+                last_activity: None,
+            }
+            .await
+        });
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !copy_task.is_finished(),
+            "stream must not close before idle timeout elapses"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        assert_eq!((a_to_b, b_to_a), (0, 0));
     }
 }

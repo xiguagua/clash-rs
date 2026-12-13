@@ -94,11 +94,16 @@ pub struct TrackerInfo {
 }
 
 impl TrackerInfo {
+    #[inline]
+    fn shard_index(&self) -> usize {
+        (self.uuid.as_bytes()[0] as usize) & (TRAFFIC_SHARDS - 1)
+    }
+
     pub fn account_download(&self, mgr: &Manager, n: usize) {
         if n == 0 {
             return;
         }
-        mgr.push_downloaded(n);
+        mgr.push_downloaded_sharded(self.shard_index(), n);
         self.download_total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         if self.session_holder.inbound_user.is_some() {
@@ -111,7 +116,7 @@ impl TrackerInfo {
         if n == 0 {
             return;
         }
-        mgr.push_uploaded(n);
+        mgr.push_uploaded_sharded(self.shard_index(), n);
         self.upload_total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         if self.session_holder.inbound_user.is_some() {
@@ -193,14 +198,38 @@ impl ClosedFlowInfo {
     }
 }
 
+/// 128-byte cache-line padding to eliminate false sharing on both 64B (x86_64)
+/// and 128B (Apple Silicon / ARM64) cache lines.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+const TRAFFIC_SHARDS: usize = 16;
+
+#[derive(Default)]
+struct TrafficShard {
+    upload_temp: AtomicU64,
+    download_temp: AtomicU64,
+}
+
 pub struct Manager {
     connections: Arc<StdMutex<ConnectionMap>>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
     /// to avoid retaining `Session` and `ProxyChain` after close.
     closed_flows: Arc<StdMutex<VecDeque<ClosedFlowInfo>>>,
-    upload_temp: AtomicU64,
-    download_temp: AtomicU64,
+    /// Sharded per-second byte accumulators, each padded to its own 128B cache
+    /// line so concurrent worker threads do not contend on a single global
+    /// counter. Drained every 1s by `kick_off` into `*_blip` and `*_total`.
+    traffic_shards: [CachePadded<TrafficShard>; TRAFFIC_SHARDS],
     upload_blip: AtomicU64,
     download_blip: AtomicU64,
     upload_total: AtomicU64,
@@ -230,7 +259,8 @@ pub struct Manager {
     running: Arc<AtomicBool>,
     /// True when the background stats loop is parked waiting for traffic,
     /// memory-limit activation, or shutdown instead of waking every 1s.
-    idle: AtomicBool,
+    /// Padded onto its own cache line so hot-path traffic writes never evict it.
+    idle: CachePadded<AtomicBool>,
     /// Wakes `kick_off` from its idle sleep when traffic or config arrives.
     activity_notify: Notify,
     /// Cancels `kick_off` immediately on `stop()` even mid-sleep.
@@ -316,8 +346,9 @@ impl Manager {
         let v = Arc::new(Self {
             connections: Arc::new(StdMutex::new(HashMap::new())),
             closed_flows: Arc::new(StdMutex::new(VecDeque::new())),
-            upload_temp: AtomicU64::new(0),
-            download_temp: AtomicU64::new(0),
+            traffic_shards: std::array::from_fn(|_| {
+                CachePadded(TrafficShard::default())
+            }),
             upload_blip: AtomicU64::new(0),
             download_blip: AtomicU64::new(0),
             upload_total: AtomicU64::new(0),
@@ -331,7 +362,7 @@ impl Manager {
             mem_hard_ratio_x100: AtomicU64::new(hard_ratio_x100),
             mem_usage_cached: AtomicU64::new(0),
             running: Arc::new(AtomicBool::new(true)),
-            idle: AtomicBool::new(false),
+            idle: CachePadded(AtomicBool::new(false)),
             activity_notify: Notify::new(),
             stop_token: CancellationToken::new(),
         });
@@ -536,22 +567,71 @@ impl Manager {
         }
     }
 
-    pub fn push_uploaded(&self, n: usize) {
+    #[inline]
+    pub fn push_uploaded_sharded(&self, shard_idx: usize, n: usize) {
         if n == 0 {
             return;
         }
-        self.upload_temp.fetch_add(n as u64, Ordering::SeqCst);
-        self.upload_total.fetch_add(n as u64, Ordering::Relaxed);
-        self.wake_if_idle();
+        let shard = &self.traffic_shards[shard_idx & (TRAFFIC_SHARDS - 1)];
+        let prev = shard.upload_temp.fetch_add(n as u64, Ordering::Relaxed);
+        // Only the 0 -> non-zero transition on a shard needs to pair with
+        // `kick_off`'s `idle.store(true, SeqCst)` + pending check. Subsequent
+        // hot-path increments in the same 1s window stay purely Relaxed with
+        // zero fence and zero touch of `self.idle`.
+        if prev == 0 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.wake_if_idle();
+        }
+    }
+
+    #[inline]
+    pub fn push_downloaded_sharded(&self, shard_idx: usize, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let shard = &self.traffic_shards[shard_idx & (TRAFFIC_SHARDS - 1)];
+        let prev = shard.download_temp.fetch_add(n as u64, Ordering::Relaxed);
+        if prev == 0 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.wake_if_idle();
+        }
+    }
+
+    pub fn push_uploaded(&self, n: usize) {
+        self.push_uploaded_sharded(0, n);
     }
 
     pub fn push_downloaded(&self, n: usize) {
-        if n == 0 {
-            return;
+        self.push_downloaded_sharded(0, n);
+    }
+
+    fn drain_traffic_shards(&self) -> (u64, u64) {
+        let mut up = 0u64;
+        let mut down = 0u64;
+        for shard in &self.traffic_shards {
+            up = up.saturating_add(shard.upload_temp.swap(0, Ordering::Relaxed));
+            down =
+                down.saturating_add(shard.download_temp.swap(0, Ordering::Relaxed));
         }
-        self.download_temp.fetch_add(n as u64, Ordering::SeqCst);
-        self.download_total.fetch_add(n as u64, Ordering::Relaxed);
-        self.wake_if_idle();
+        (up, down)
+    }
+
+    fn pending_traffic(&self) -> (u64, u64) {
+        let mut up = 0u64;
+        let mut down = 0u64;
+        for shard in &self.traffic_shards {
+            up = up.saturating_add(shard.upload_temp.load(Ordering::Relaxed));
+            down = down.saturating_add(shard.download_temp.load(Ordering::Relaxed));
+        }
+        (up, down)
+    }
+
+    fn has_pending_traffic_seqcst(&self) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.traffic_shards.iter().any(|shard| {
+            shard.upload_temp.load(Ordering::Relaxed) != 0
+                || shard.download_temp.load(Ordering::Relaxed) != 0
+        })
     }
 
     pub fn now(&self) -> (u64, u64) {
@@ -583,13 +663,16 @@ impl Manager {
             });
         }
 
+        let (pending_up, pending_down) = self.pending_traffic();
         Snapshot {
             download_total: self
                 .download_total
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(pending_down),
             upload_total: self
                 .upload_total
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(pending_up),
             connections,
             // memory: self.memory_usage(),
         }
@@ -597,10 +680,12 @@ impl Manager {
 
     #[allow(dead_code)]
     pub fn reset_statistic(&self) {
-        self.upload_temp.store(0, Ordering::Relaxed);
+        for shard in &self.traffic_shards {
+            shard.upload_temp.store(0, Ordering::Relaxed);
+            shard.download_temp.store(0, Ordering::Relaxed);
+        }
         self.upload_blip.store(0, Ordering::Relaxed);
         self.upload_total.store(0, Ordering::Relaxed);
-        self.download_temp.store(0, Ordering::Relaxed);
         self.download_blip.store(0, Ordering::Relaxed);
         self.download_total.store(0, Ordering::Relaxed);
     }
@@ -650,8 +735,13 @@ impl Manager {
         let mut next_mem_check = tokio::time::Instant::now() + MEM_CHECK_INTERVAL;
 
         while self.running.load(Ordering::SeqCst) {
-            let up = self.upload_temp.swap(0, Ordering::SeqCst);
-            let down = self.download_temp.swap(0, Ordering::SeqCst);
+            let (up, down) = self.drain_traffic_shards();
+            if up > 0 {
+                self.upload_total.fetch_add(up, Ordering::Relaxed);
+            }
+            if down > 0 {
+                self.download_total.fetch_add(down, Ordering::Relaxed);
+            }
             self.upload_blip.store(up, Ordering::Relaxed);
             self.download_blip.store(down, Ordering::Relaxed);
 
@@ -669,8 +759,7 @@ impl Manager {
                 }
                 let now_has_mem_limit =
                     self.mem_limit_bytes.load(Ordering::SeqCst) > 0;
-                if self.upload_temp.load(Ordering::SeqCst) != 0
-                    || self.download_temp.load(Ordering::SeqCst) != 0
+                if self.has_pending_traffic_seqcst()
                     || (!has_mem_limit && now_has_mem_limit)
                 {
                     self.idle.store(false, Ordering::SeqCst);
@@ -678,9 +767,7 @@ impl Manager {
                         next_mem_check =
                             tokio::time::Instant::now() + MEM_CHECK_INTERVAL;
                     }
-                    if self.upload_temp.load(Ordering::SeqCst) != 0
-                        || self.download_temp.load(Ordering::SeqCst) != 0
-                    {
+                    if self.has_pending_traffic_seqcst() {
                         tokio::select! {
                             _ = self.stop_token.cancelled() => break,
                             _ = tokio::time::sleep(BLIP_INTERVAL) => {}
@@ -699,9 +786,7 @@ impl Manager {
                         }
                         _ = self.activity_notify.notified() => {
                             self.idle.store(false, Ordering::SeqCst);
-                            if self.upload_temp.load(Ordering::SeqCst) != 0
-                                || self.download_temp.load(Ordering::SeqCst) != 0
-                            {
+                            if self.has_pending_traffic_seqcst() {
                                 tokio::select! {
                                     _ = self.stop_token.cancelled() => break,
                                     _ = tokio::time::sleep(BLIP_INTERVAL) => {}
@@ -716,9 +801,7 @@ impl Manager {
                             self.check_memory_pressure().await;
                             next_mem_check =
                                 tokio::time::Instant::now() + MEM_CHECK_INTERVAL;
-                            if self.upload_temp.load(Ordering::SeqCst) != 0
-                                || self.download_temp.load(Ordering::SeqCst) != 0
-                            {
+                            if self.has_pending_traffic_seqcst() {
                                 tokio::select! {
                                     _ = self.stop_token.cancelled() => break,
                                     _ = tokio::time::sleep(BLIP_INTERVAL) => {}
@@ -738,9 +821,7 @@ impl Manager {
                                 next_mem_check = tokio::time::Instant::now()
                                     + MEM_CHECK_INTERVAL;
                             }
-                            if self.upload_temp.load(Ordering::SeqCst) != 0
-                                || self.download_temp.load(Ordering::SeqCst) != 0
-                            {
+                            if self.has_pending_traffic_seqcst() {
                                 tokio::select! {
                                     _ = self.stop_token.cancelled() => break,
                                     _ = tokio::time::sleep(BLIP_INTERVAL) => {}
@@ -1164,6 +1245,55 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_millis(200)).await;
         tokio::task::yield_now().await;
         assert_eq!(mgr.now(), (512, 1024));
+
+        mgr.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sharded_counters_aggregate_in_snapshot_and_blip() {
+        let mgr = Manager::new();
+        // Let kick_off park idle first.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Spread traffic across all 16 shards.
+        let mut expected_up = 0u64;
+        let mut expected_down = 0u64;
+        for shard in 0..TRAFFIC_SHARDS {
+            let up = (shard + 1) * 100;
+            let down = (shard + 1) * 250;
+            mgr.push_uploaded_sharded(shard, up);
+            mgr.push_downloaded_sharded(shard, down);
+            // Second write on the same shard exercises the pure-Relaxed
+            // fast path (prev != 0).
+            mgr.push_uploaded_sharded(shard, up);
+            mgr.push_downloaded_sharded(shard, down);
+            expected_up += (up * 2) as u64;
+            expected_down += (down * 2) as u64;
+        }
+
+        // Snapshot must reflect all sharded bytes immediately before kick_off
+        // drains them.
+        let snap_before = mgr.snapshot().await;
+        assert_eq!(snap_before.upload_total, expected_up);
+        assert_eq!(snap_before.download_total, expected_down);
+
+        // Advance 1s so kick_off drains all shards into blip + total.
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(mgr.now(), (expected_up, expected_down));
+
+        // Snapshot after drain must report the exact same cumulative totals
+        // (no double-counting and no lost bytes).
+        let snap_after = mgr.snapshot().await;
+        assert_eq!(snap_after.upload_total, expected_up);
+        assert_eq!(snap_after.download_total, expected_down);
+
+        // Cache-line alignment sanity check.
+        assert_eq!(std::mem::align_of::<CachePadded<TrafficShard>>(), 128);
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicBool>>(), 128);
 
         mgr.stop().await;
     }
