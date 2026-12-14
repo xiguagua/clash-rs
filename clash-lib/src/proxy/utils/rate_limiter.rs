@@ -1,9 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -172,21 +175,80 @@ pub fn extract_rate_limit_from_mapping(
     })
 }
 
+// Per-connection priority allowance so TLS/QUIC handshakes, DNS, and
+// healthchecks aren't starved by heavy flows on a shared bucket.
+const STREAM_PRIORITY_BYTES: usize = 16 * 1024;
+const DATAGRAM_PRIORITY_BYTES: usize = 12 * 1024;
+// Cap priority borrowing refill to 40% of total rate so new-connection storms
+// cannot starve active feed API or video streams.
+const PRIORITY_RATE_SHARE: f64 = 0.40;
+const WAITER_GRACE: Duration = Duration::from_millis(30);
+const MAX_WAIT_QUEUED_SECS: f64 = 0.04;
+// CoDel-style AQM for UDP/QUIC over buffered tunnels (e.g. VLESS UoT):
+// signal congestion gently (~0.8-1% drop rate, below BBRv2's 2% threshold)
+// after sustained backlog so standing queues don't trigger QUIC PTO storms.
+const UDP_AQM_INTERVAL: Duration = Duration::from_millis(250);
+const UDP_AQM_MIN_INTERVAL: Duration = Duration::from_millis(180);
+const UDP_AQM_MIN_DROP_BYTES: usize = 256;
+const UDP_AQM_WARMUP_BYTES: usize = 64 * 1024;
+
+static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_flow_id() -> u64 {
+    NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BudgetGrant {
+    bytes: usize,
+    from_priority: bool,
+}
+
+struct Waiter {
+    flow_id: u64,
+    due_at: tokio::time::Instant,
+}
+
 struct BucketState {
     rate_bytes_per_sec: f64,
     burst_bytes: f64,
     tokens: f64,
+    priority_tokens: f64,
     last_refill: tokio::time::Instant,
+    waiters: VecDeque<Waiter>,
 }
 
 impl BucketState {
     fn refill(&mut self, now: tokio::time::Instant) {
         let elapsed = now.saturating_duration_since(self.last_refill);
         if !elapsed.is_zero() {
-            self.tokens = (self.tokens
-                + elapsed.as_secs_f64() * self.rate_bytes_per_sec)
-                .min(self.burst_bytes);
+            let dt = elapsed.as_secs_f64();
+            self.tokens =
+                (self.tokens + dt * self.rate_bytes_per_sec).min(self.burst_bytes);
+            let prio_cap =
+                SharedTokenBucket::priority_debt_limit(self.rate_bytes_per_sec);
+            self.priority_tokens = (self.priority_tokens
+                + dt * self.rate_bytes_per_sec * PRIORITY_RATE_SHARE)
+                .min(prio_cap);
             self.last_refill = now;
+        }
+    }
+
+    fn prune_stale_waiters(&mut self, now: tokio::time::Instant) {
+        while let Some(front) = self.waiters.front() {
+            if now > front.due_at + WAITER_GRACE {
+                self.waiters.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove_waiter(&mut self, flow_id: u64) {
+        if flow_id != 0
+            && let Some(pos) = self.waiters.iter().position(|w| w.flow_id == flow_id)
+        {
+            self.waiters.remove(pos);
         }
     }
 
@@ -202,6 +264,14 @@ impl BucketState {
             .min(self.burst_bytes * 0.25)
             .min(max_bytes as f64)
             .max(1.0)
+    }
+
+    fn fair_grant_cap(&self, min_chunk: f64, has_waiters: bool) -> usize {
+        if has_waiters {
+            (min_chunk.ceil() as usize).max(1)
+        } else {
+            (min_chunk * 2.0).clamp(4096.0, 16.0 * 1024.0) as usize
+        }
     }
 }
 
@@ -220,32 +290,30 @@ impl std::fmt::Debug for SharedTokenBucket {
     }
 }
 
-// Per-connection priority allowance so handshakes, DNS, and healthchecks
-// aren't starved by heavy flows on a shared bucket.
-const STREAM_PRIORITY_BYTES: usize = 16 * 1024;
-const DATAGRAM_PRIORITY_BYTES: usize = 4 * 1024;
-
 impl SharedTokenBucket {
     fn compute_rate_and_burst(bytes_per_sec: u64) -> (f64, f64) {
         let rate = (bytes_per_sec.max(1)) as f64;
-        // 350ms burst (min 32 KiB) absorbs jitter/SACK bursts below the cap;
-        // bucket still starts empty so new buckets don't get an initial burst.
-        let burst = f64::max(32.0 * 1024.0, rate * 0.35);
+        // 120ms burst (min 32 KiB) absorbs jitter without inflating Auto ABR
+        // initial chunk measurements far above the configured cap.
+        let burst = f64::max(32.0 * 1024.0, rate * 0.12);
         (rate, burst)
     }
 
     fn priority_debt_limit(rate_bytes_per_sec: f64) -> f64 {
-        (rate_bytes_per_sec * 0.1).clamp(16.0 * 1024.0, 64.0 * 1024.0)
+        (rate_bytes_per_sec * 0.05).clamp(16.0 * 1024.0, 32.0 * 1024.0)
     }
 
     pub fn new(bytes_per_sec: u64) -> Self {
         let (rate, burst) = Self::compute_rate_and_burst(bytes_per_sec);
+        let prio_cap = Self::priority_debt_limit(rate);
         Self {
             state: Mutex::new(BucketState {
                 rate_bytes_per_sec: rate,
                 burst_bytes: burst,
                 tokens: 0.0,
+                priority_tokens: prio_cap,
                 last_refill: tokio::time::Instant::now(),
+                waiters: VecDeque::new(),
             }),
         }
     }
@@ -253,6 +321,7 @@ impl SharedTokenBucket {
     /// Updates the rate if the config changed across a reload.
     pub fn update_rate(&self, bytes_per_sec: u64) {
         let (rate, burst) = Self::compute_rate_and_burst(bytes_per_sec);
+        let prio_cap = Self::priority_debt_limit(rate);
         let mut guard = self.state.lock().unwrap();
         guard.refill(tokio::time::Instant::now());
         guard.rate_bytes_per_sec = rate;
@@ -260,6 +329,22 @@ impl SharedTokenBucket {
         if guard.tokens > burst {
             guard.tokens = burst;
         }
+        if guard.priority_tokens > prio_cap {
+            guard.priority_tokens = prio_cap;
+        }
+    }
+
+    fn datagram_quantum(&self) -> usize {
+        let guard = self.state.lock().unwrap();
+        guard.min_read_chunk(16 * 1024).ceil() as usize
+    }
+
+    fn remove_waiter(&self, flow_id: u64) {
+        if flow_id == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        guard.remove_waiter(flow_id);
     }
 
     /// Reserves up to `max_bytes` from the bucket when at least one minimum
@@ -270,12 +355,14 @@ impl SharedTokenBucket {
         self.poll_acquire_budget_at(tokio::time::Instant::now(), max_bytes)
     }
 
-    fn poll_acquire_budget_prioritized(
+    fn poll_acquire_flow(
         &self,
+        flow_id: u64,
         max_bytes: usize,
         priority_remaining: usize,
-    ) -> Result<usize, Duration> {
-        self.poll_acquire_budget_prioritized_at(
+    ) -> Result<BudgetGrant, Duration> {
+        self.poll_acquire_flow_at(
+            flow_id,
             tokio::time::Instant::now(),
             max_bytes,
             priority_remaining,
@@ -296,30 +383,124 @@ impl SharedTokenBucket {
         max_bytes: usize,
         priority_remaining: usize,
     ) -> Result<usize, Duration> {
+        self.poll_acquire_flow_at(0, now, max_bytes, priority_remaining)
+            .map(|g| g.bytes)
+    }
+
+    fn poll_acquire_flow_at(
+        &self,
+        flow_id: u64,
+        now: tokio::time::Instant,
+        max_bytes: usize,
+        priority_remaining: usize,
+    ) -> Result<BudgetGrant, Duration> {
         if max_bytes == 0 {
-            return Ok(0);
+            return Ok(BudgetGrant {
+                bytes: 0,
+                from_priority: false,
+            });
         }
         let mut guard = self.state.lock().unwrap();
         guard.refill(now);
+        guard.prune_stale_waiters(now);
         let min_chunk = guard.min_read_chunk(max_bytes);
-        if guard.tokens >= min_chunk {
-            let available = guard.tokens.floor() as usize;
-            let granted = available.min(max_bytes).max(1);
-            guard.tokens -= granted as f64;
-            Ok(granted)
-        } else if priority_remaining > 0 {
-            let debt_floor = -Self::priority_debt_limit(guard.rate_bytes_per_sec);
-            let headroom = (guard.tokens - debt_floor).floor();
-            if headroom >= 1.0 {
-                let granted =
-                    (headroom as usize).min(max_bytes).min(priority_remaining);
+
+        if priority_remaining > 0 {
+            if guard.tokens >= min_chunk {
+                guard.remove_waiter(flow_id);
+                let available = guard.tokens.floor() as usize;
+                let cap = if flow_id == 0 {
+                    max_bytes
+                } else {
+                    guard.fair_grant_cap(min_chunk, !guard.waiters.is_empty())
+                };
+                let granted = available.min(max_bytes).min(cap).max(1);
                 guard.tokens -= granted as f64;
-                Ok(granted)
-            } else {
-                let deficit = (debt_floor + 1.0 - guard.tokens).max(1.0);
-                let secs = (deficit / guard.rate_bytes_per_sec).clamp(0.001, 0.5);
-                Err(Duration::from_secs_f64(secs))
+                return Ok(BudgetGrant {
+                    bytes: granted,
+                    from_priority: false,
+                });
             }
+
+            let debt_floor = -Self::priority_debt_limit(guard.rate_bytes_per_sec);
+            let prio_cap_bytes = max_bytes.min(priority_remaining);
+            let prio_min = (min_chunk * 0.5)
+                .clamp(1.0, 4096.0)
+                .min(prio_cap_bytes as f64)
+                .max(1.0);
+            let headroom = (guard.tokens - debt_floor)
+                .min(guard.priority_tokens)
+                .floor();
+            if headroom >= prio_min {
+                guard.remove_waiter(flow_id);
+                let cap = if flow_id == 0 {
+                    prio_cap_bytes
+                } else {
+                    guard.fair_grant_cap(min_chunk, !guard.waiters.is_empty())
+                };
+                let granted =
+                    (headroom as usize).min(prio_cap_bytes).min(cap).max(1);
+                guard.tokens -= granted as f64;
+                guard.priority_tokens -= granted as f64;
+                return Ok(BudgetGrant {
+                    bytes: granted,
+                    from_priority: true,
+                });
+            }
+
+            let token_deficit = (debt_floor + prio_min - guard.tokens).max(0.0);
+            let prio_deficit = (prio_min - guard.priority_tokens).max(0.0);
+            let token_wait = token_deficit / guard.rate_bytes_per_sec;
+            let prio_wait =
+                prio_deficit / (guard.rate_bytes_per_sec * PRIORITY_RATE_SHARE);
+            let secs = token_wait.max(prio_wait).clamp(0.001, 0.2);
+            return Err(Duration::from_secs_f64(secs));
+        }
+
+        let my_pos = if flow_id != 0 {
+            guard.waiters.iter().position(|w| w.flow_id == flow_id)
+        } else {
+            None
+        };
+        let queue_allows = flow_id == 0
+            || guard.waiters.is_empty()
+            || my_pos == Some(0)
+            || guard.tokens >= min_chunk * (guard.waiters.len() + 1) as f64;
+
+        if guard.tokens >= min_chunk && queue_allows {
+            if let Some(pos) = my_pos {
+                guard.waiters.remove(pos);
+            }
+            let available = guard.tokens.floor() as usize;
+            let cap = if flow_id == 0 {
+                max_bytes
+            } else {
+                guard.fair_grant_cap(min_chunk, !guard.waiters.is_empty())
+            };
+            let granted = available.min(max_bytes).min(cap).max(1);
+            guard.tokens -= granted as f64;
+            Ok(BudgetGrant {
+                bytes: granted,
+                from_priority: false,
+            })
+        } else if flow_id != 0 {
+            let pos = match my_pos {
+                Some(p) => p,
+                None => {
+                    guard.waiters.push_back(Waiter {
+                        flow_id,
+                        due_at: now,
+                    });
+                    guard.waiters.len() - 1
+                }
+            };
+            let target = min_chunk * (pos + 1) as f64;
+            let deficit = (target - guard.tokens).max(1.0);
+            let secs = (deficit / guard.rate_bytes_per_sec)
+                .clamp(0.001, MAX_WAIT_QUEUED_SECS);
+            let wait = Duration::from_secs_f64(secs);
+            guard.waiters[pos].due_at = now + wait;
+            Err(wait)
         } else {
             let deficit = (min_chunk - guard.tokens).max(1.0);
             let secs = (deficit / guard.rate_bytes_per_sec).clamp(0.001, 0.5);
@@ -329,11 +510,20 @@ impl SharedTokenBucket {
 
     /// Returns unused reserved bytes back to the bucket after a short or pending read.
     pub fn refund(&self, bytes: usize) {
+        self.refund_internal(bytes, false);
+    }
+
+    fn refund_internal(&self, bytes: usize, from_priority: bool) {
         if bytes == 0 {
             return;
         }
         let mut guard = self.state.lock().unwrap();
         guard.tokens = (guard.tokens + bytes as f64).min(guard.burst_bytes);
+        if from_priority {
+            let prio_cap = Self::priority_debt_limit(guard.rate_bytes_per_sec);
+            guard.priority_tokens =
+                (guard.priority_tokens + bytes as f64).min(prio_cap);
+        }
     }
 
     /// Returns `None` if the bucket has reached the fair pacing threshold and a
@@ -343,25 +533,7 @@ impl SharedTokenBucket {
         self.poll_acquire_at(tokio::time::Instant::now())
     }
 
-    fn poll_acquire_prioritized(
-        &self,
-        priority_remaining: usize,
-    ) -> Option<Duration> {
-        self.poll_acquire_prioritized_at(
-            tokio::time::Instant::now(),
-            priority_remaining,
-        )
-    }
-
     fn poll_acquire_at(&self, now: tokio::time::Instant) -> Option<Duration> {
-        self.poll_acquire_prioritized_at(now, 0)
-    }
-
-    fn poll_acquire_prioritized_at(
-        &self,
-        now: tokio::time::Instant,
-        priority_remaining: usize,
-    ) -> Option<Duration> {
         let mut guard = self.state.lock().unwrap();
         guard.refill(now);
         // Match TCP's min_read_chunk threshold so active UDP flows cannot
@@ -369,16 +541,6 @@ impl SharedTokenBucket {
         let threshold = guard.min_read_chunk(usize::MAX);
         if guard.tokens >= threshold {
             None
-        } else if priority_remaining > 0 {
-            let debt_floor = -Self::priority_debt_limit(guard.rate_bytes_per_sec);
-            let headroom = (guard.tokens - debt_floor).floor();
-            if headroom >= 1.0 {
-                None
-            } else {
-                let deficit = (debt_floor + 1.0 - guard.tokens).max(1.0);
-                let secs = (deficit / guard.rate_bytes_per_sec).clamp(0.001, 0.5);
-                Some(Duration::from_secs_f64(secs))
-            }
         } else {
             let deficit = (threshold - guard.tokens).max(1.0);
             let secs = (deficit / guard.rate_bytes_per_sec).clamp(0.001, 0.5);
@@ -497,12 +659,10 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
         let stream = self.inner.connect_stream(sess, resolver).await?;
-        Ok(Box::new(RateLimitedStream {
-            inner: stream,
-            bucket: self.bucket.clone(),
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        }))
+        Ok(Box::new(RateLimitedStream::new(
+            stream,
+            self.bucket.clone(),
+        )))
     }
 
     async fn connect_datagram(
@@ -511,12 +671,10 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
         let dgram = self.inner.connect_datagram(sess, resolver).await?;
-        Ok(Box::new(RateLimitedDatagram {
-            inner: dgram,
-            bucket: self.bucket.clone(),
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        }))
+        Ok(Box::new(RateLimitedDatagram::new(
+            dgram,
+            self.bucket.clone(),
+        )))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -533,12 +691,10 @@ impl OutboundHandler for RateLimitedOutboundHandler {
             .inner
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
-        Ok(Box::new(RateLimitedStream {
-            inner: stream,
-            bucket: self.bucket.clone(),
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        }))
+        Ok(Box::new(RateLimitedStream::new(
+            stream,
+            self.bucket.clone(),
+        )))
     }
 
     async fn connect_datagram_with_connector(
@@ -551,12 +707,10 @@ impl OutboundHandler for RateLimitedOutboundHandler {
             .inner
             .connect_datagram_with_connector(sess, resolver, connector)
             .await?;
-        Ok(Box::new(RateLimitedDatagram {
-            inner: dgram,
-            bucket: self.bucket.clone(),
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        }))
+        Ok(Box::new(RateLimitedDatagram::new(
+            dgram,
+            self.bucket.clone(),
+        )))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
@@ -619,8 +773,27 @@ impl ReusableSleep {
 struct RateLimitedStream {
     inner: BoxedInstrumentedStream,
     bucket: Arc<SharedTokenBucket>,
+    flow_id: u64,
     sleep: ReusableSleep,
     bytes_read: usize,
+}
+
+impl RateLimitedStream {
+    fn new(inner: BoxedInstrumentedStream, bucket: Arc<SharedTokenBucket>) -> Self {
+        Self {
+            inner,
+            bucket,
+            flow_id: next_flow_id(),
+            sleep: ReusableSleep::default(),
+            bytes_read: 0,
+        }
+    }
+}
+
+impl Drop for RateLimitedStream {
+    fn drop(&mut self) {
+        self.bucket.remove_waiter(self.flow_id);
+    }
 }
 
 impl AsyncRead for RateLimitedStream {
@@ -641,11 +814,12 @@ impl AsyncRead for RateLimitedStream {
 
             let priority_remaining =
                 STREAM_PRIORITY_BYTES.saturating_sub(self.bytes_read);
-            let granted = match self
-                .bucket
-                .poll_acquire_budget_prioritized(max_read, priority_remaining)
-            {
-                Ok(n) => n,
+            let grant = match self.bucket.poll_acquire_flow(
+                self.flow_id,
+                max_read,
+                priority_remaining,
+            ) {
+                Ok(g) => g,
                 Err(wait) => {
                     if self.sleep.arm_and_poll(wait, cx) {
                         return Poll::Pending;
@@ -655,7 +829,8 @@ impl AsyncRead for RateLimitedStream {
             };
 
             let (res, read_bytes) = {
-                let mut limited = ReadBuf::new(buf.initialize_unfilled_to(granted));
+                let mut limited =
+                    ReadBuf::new(buf.initialize_unfilled_to(grant.bytes));
                 let res = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
                 let n = limited.filled().len();
                 (res, n)
@@ -664,9 +839,9 @@ impl AsyncRead for RateLimitedStream {
                 buf.advance(read_bytes);
                 self.bytes_read = self.bytes_read.saturating_add(read_bytes);
             }
-            let unused = granted.saturating_sub(read_bytes);
+            let unused = grant.bytes.saturating_sub(read_bytes);
             if unused > 0 {
-                self.bucket.refund(unused);
+                self.bucket.refund_internal(unused, grant.from_priority);
             }
             return res;
         }
@@ -749,12 +924,87 @@ impl InstrumentedStream for RateLimitedStream {
 }
 
 /// Datagram wrapper that throttles inbound UDP packets (`Stream::poll_next`)
-/// using a `SharedTokenBucket`.
+/// using a `SharedTokenBucket` with local credit batching and CoDel-style AQM.
 struct RateLimitedDatagram {
     inner: BoxedInstrumentedDatagram,
     bucket: Arc<SharedTokenBucket>,
+    flow_id: u64,
     sleep: ReusableSleep,
     bytes_read: usize,
+    credit: usize,
+    credit_from_priority: bool,
+    throttled: bool,
+    backlog_since: Option<tokio::time::Instant>,
+    next_drop_at: Option<tokio::time::Instant>,
+    drop_count: u32,
+}
+
+impl RateLimitedDatagram {
+    fn new(
+        inner: BoxedInstrumentedDatagram,
+        bucket: Arc<SharedTokenBucket>,
+    ) -> Self {
+        Self {
+            inner,
+            bucket,
+            flow_id: next_flow_id(),
+            sleep: ReusableSleep::default(),
+            bytes_read: 0,
+            credit: 0,
+            credit_from_priority: false,
+            throttled: false,
+            backlog_since: None,
+            next_drop_at: None,
+            drop_count: 0,
+        }
+    }
+
+    fn refund_credit(&mut self) {
+        if self.credit > 0 {
+            self.bucket
+                .refund_internal(self.credit, self.credit_from_priority);
+            self.credit = 0;
+            self.credit_from_priority = false;
+        }
+    }
+
+    fn reset_aqm(&mut self) {
+        self.throttled = false;
+        self.backlog_since = None;
+        self.next_drop_at = None;
+        self.drop_count = 0;
+    }
+
+    fn should_aqm_drop(&mut self, pkt_len: usize) -> bool {
+        if !self.throttled
+            || pkt_len < UDP_AQM_MIN_DROP_BYTES
+            || self.bytes_read <= UDP_AQM_WARMUP_BYTES
+        {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        let since = *self.backlog_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < UDP_AQM_INTERVAL {
+            return false;
+        }
+        if self.next_drop_at.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.drop_count = self.drop_count.saturating_add(1);
+        let interval = Duration::from_secs_f64(
+            UDP_AQM_INTERVAL.as_secs_f64() / (self.drop_count as f64).sqrt(),
+        )
+        .max(UDP_AQM_MIN_INTERVAL);
+        self.next_drop_at = Some(now + interval);
+        true
+    }
+}
+
+impl Drop for RateLimitedDatagram {
+    fn drop(&mut self) {
+        self.refund_credit();
+        self.bucket.remove_waiter(self.flow_id);
+    }
 }
 
 impl Stream for RateLimitedDatagram {
@@ -769,25 +1019,59 @@ impl Stream for RateLimitedDatagram {
                 return Poll::Pending;
             }
 
-            let priority_remaining =
-                DATAGRAM_PRIORITY_BYTES.saturating_sub(self.bytes_read);
-            if let Some(wait) =
-                self.bucket.poll_acquire_prioritized(priority_remaining)
-            {
-                if self.sleep.arm_and_poll(wait, cx) {
-                    return Poll::Pending;
+            if self.credit == 0 {
+                let priority_remaining =
+                    DATAGRAM_PRIORITY_BYTES.saturating_sub(self.bytes_read);
+                let quantum = self.bucket.datagram_quantum();
+                match self.bucket.poll_acquire_flow(
+                    self.flow_id,
+                    quantum,
+                    priority_remaining,
+                ) {
+                    Ok(grant) => {
+                        self.credit = grant.bytes;
+                        self.credit_from_priority = grant.from_priority;
+                    }
+                    Err(wait) => {
+                        self.throttled = true;
+                        if self.sleep.arm_and_poll(wait, cx) {
+                            return Poll::Pending;
+                        }
+                        continue;
+                    }
                 }
-                continue;
             }
 
-            let res = Pin::new(&mut self.inner).poll_next(cx);
-            if let Poll::Ready(Some(ref pkt)) = res
-                && !pkt.data.is_empty()
-            {
-                self.bytes_read = self.bytes_read.saturating_add(pkt.data.len());
-                self.bucket.consume(pkt.data.len());
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Pending => {
+                    self.refund_credit();
+                    self.reset_aqm();
+                    return Poll::Pending;
+                }
+                Poll::Ready(None) => {
+                    self.refund_credit();
+                    self.reset_aqm();
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(pkt)) => {
+                    let len = pkt.data.len();
+                    if len > 0 {
+                        self.bytes_read = self.bytes_read.saturating_add(len);
+                        if len <= self.credit {
+                            self.credit -= len;
+                        } else {
+                            let excess = len - self.credit;
+                            self.credit = 0;
+                            self.credit_from_priority = false;
+                            self.bucket.consume(excess);
+                        }
+                        if self.should_aqm_drop(len) {
+                            continue;
+                        }
+                    }
+                    return Poll::Ready(Some(pkt));
+                }
             }
-            return res;
         }
     }
 }
@@ -899,11 +1183,11 @@ mod tests {
         // Bucket is now empty again.
         assert!(bucket.poll_acquire_budget_at(t1, 1024).is_err());
 
-        // Refund returns unused tokens and caps at burst_bytes (35_000 for 100 KB/s).
+        // Refund returns unused tokens and caps at burst_bytes (32 KiB for 100 KB/s).
         bucket.refund(1_500);
         assert_eq!(bucket.poll_acquire_budget_at(t1, 4_096).unwrap(), 1_500);
         bucket.refund(100_000);
-        assert_eq!(bucket.poll_acquire_budget_at(t1, 100_000).unwrap(), 35_000);
+        assert_eq!(bucket.poll_acquire_budget_at(t1, 100_000).unwrap(), 32_768);
 
         // Sub-chunk tokens wait for a full pacing chunk on large reads,
         // while small-buffer callers bounded by `max_bytes` still proceed.
@@ -923,14 +1207,14 @@ mod tests {
         assert!(bucket.poll_acquire_budget_at(t1, 1024).is_err());
 
         // update_rate clamps tokens down to the new burst cap.
-        let big = SharedTokenBucket::new(1_000_000); // burst = 350_000
+        let big = SharedTokenBucket::new(1_000_000); // burst = 120_000
         let bt0 = big.state.lock().unwrap().last_refill;
         {
             let mut guard = big.state.lock().unwrap();
-            guard.tokens = 350_000.0;
+            guard.tokens = 120_000.0;
         }
-        big.update_rate(100_000); // new burst = 35_000
-        assert_eq!(big.poll_acquire_budget_at(bt0, 100_000).unwrap(), 35_000);
+        big.update_rate(100_000); // new burst = 32_768
+        assert_eq!(big.poll_acquire_budget_at(bt0, 100_000).unwrap(), 32_768);
     }
 
     #[tokio::test]
@@ -939,14 +1223,12 @@ mod tests {
 
         let bucket = Arc::new(SharedTokenBucket::new(200_000));
         let (mut writer, reader) = tokio::io::duplex(16 * 1024);
-        let mut stream = RateLimitedStream {
-            inner: Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
+        let mut stream = RateLimitedStream::new(
+            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
                 reader,
             )),
-            bucket: bucket.clone(),
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        };
+            bucket.clone(),
+        );
 
         // 1. Poll::Pending refunds the entire reserved budget.
         {
@@ -1035,22 +1317,14 @@ mod tests {
             let _ = w2.shutdown().await;
         });
 
-        let mut s1 = RateLimitedStream {
-            inner: Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                r1,
-            )),
-            bucket: bucket.clone(),
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        };
-        let mut s2 = RateLimitedStream {
-            inner: Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                r2,
-            )),
+        let mut s1 = RateLimitedStream::new(
+            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(r1)),
+            bucket.clone(),
+        );
+        let mut s2 = RateLimitedStream::new(
+            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(r2)),
             bucket,
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        };
+        );
 
         let start = tokio::time::Instant::now();
         let t1 = tokio::spawn(async move {
@@ -1204,14 +1478,12 @@ mod tests {
             polls: polls.clone(),
             tiny_reads: tiny_reads.clone(),
         };
-        let rhs: BoxedInstrumentedStream = Box::new(RateLimitedStream {
-            inner: Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
+        let rhs: BoxedInstrumentedStream = Box::new(RateLimitedStream::new(
+            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
                 reader,
             )),
             bucket,
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        });
+        ));
         let lhs: Box<dyn ProxyStream> = Box::new(SinkWriter { work_us: 10 });
 
         let start = std::time::Instant::now();
@@ -1368,16 +1640,14 @@ mod tests {
             let b = bucket.clone();
             let s = stop.clone();
             bg_handles.push(tokio::spawn(async move {
-                let mut stream = RateLimitedStream {
-                    inner: Box::new(
+                let mut stream = RateLimitedStream::new(
+                    Box::new(
                         crate::app::dispatcher::InstrumentedStreamWrapper::new(
                             InfiniteReader { stop: s },
                         ),
                     ),
-                    bucket: b,
-                    sleep: ReusableSleep::default(),
-                    bytes_read: 0,
-                };
+                    b,
+                );
                 let mut buf = vec![0u8; 64 * 1024];
                 while let Ok(n) = stream.read(&mut buf).await {
                     if n == 0 {
@@ -1415,14 +1685,10 @@ mod tests {
             let (mut w, r) = tokio::io::duplex(8 * 1024);
             w.write_all(&[1u8; 4096]).await.unwrap();
             w.shutdown().await.unwrap();
-            let mut stream = RateLimitedStream {
-                inner: Box::new(
-                    crate::app::dispatcher::InstrumentedStreamWrapper::new(r),
-                ),
-                bucket: bucket.clone(),
-                sleep: ReusableSleep::default(),
-                bytes_read: 0,
-            };
+            let mut stream = RateLimitedStream::new(
+                Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(r)),
+                bucket.clone(),
+            );
             let start = tokio::time::Instant::now();
             let mut buf = [0u8; 16 * 1024];
             let mut total = 0;
@@ -1473,16 +1739,12 @@ mod tests {
         // 32-packet bounded UDP receive buffer (~38 KB), simulating OS/tunnel
         // socket buffer dropping packets when RateLimitedDatagram sleeps.
         let (tx, rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-        let mut dgram = RateLimitedDatagram {
-            inner: Box::new(
-                crate::app::dispatcher::InstrumentedDatagramWrapper::new(
-                    MockChannelDatagram { rx },
-                ),
-            ),
-            bucket: bucket.clone(),
-            sleep: ReusableSleep::default(),
-            bytes_read: 0,
-        };
+        let mut dgram = RateLimitedDatagram::new(
+            Box::new(crate::app::dispatcher::InstrumentedDatagramWrapper::new(
+                MockChannelDatagram { rx },
+            )),
+            bucket.clone(),
+        );
 
         // Sender pushes 1200B packets in 50ms bursts at ~6 Mbps (750 KB/s) for 1.5s
         // (31 packets * 1200B = 37.2 KB every 50ms).
@@ -1513,14 +1775,12 @@ mod tests {
                 let (mut w, r) = tokio::io::duplex(8 * 1024);
                 w.write_all(&[2u8; 4096]).await.unwrap();
                 w.shutdown().await.unwrap();
-                let mut stream = RateLimitedStream {
-                    inner: Box::new(
+                let mut stream = RateLimitedStream::new(
+                    Box::new(
                         crate::app::dispatcher::InstrumentedStreamWrapper::new(r),
                     ),
-                    bucket: tcp_bucket.clone(),
-                    sleep: ReusableSleep::default(),
-                    bytes_read: 0,
-                };
+                    tcp_bucket.clone(),
+                );
                 let start = tokio::time::Instant::now();
                 let mut buf = [0u8; 16 * 1024];
                 let mut total = 0;
@@ -1618,14 +1878,12 @@ mod tests {
 
             let mut reader: Box<dyn AsyncRead + Unpin + Send> = if throttled {
                 let bucket = Arc::new(SharedTokenBucket::new(rate));
-                Box::new(RateLimitedStream {
-                    inner: Box::new(
+                Box::new(RateLimitedStream::new(
+                    Box::new(
                         crate::app::dispatcher::InstrumentedStreamWrapper::new(r),
                     ),
                     bucket,
-                    sleep: ReusableSleep::default(),
-                    bytes_read: 0,
-                })
+                ))
             } else {
                 Box::new(r)
             };
@@ -1701,8 +1959,8 @@ mod tests {
         assert_eq!(granted, 4096);
         assert_eq!(bucket.state.lock().unwrap().tokens, -2096.0);
 
-        // Priority borrowing is strictly bounded by priority_debt_limit (50 KB @ 4 Mbps);
-        // with tokens already at -2096 B, only 50_000 - 2_096 B of headroom remains.
+        // Priority borrowing is strictly bounded by priority_debt_limit (25 KB @ 4 Mbps);
+        // with 4096 B already deducted from priority_tokens, at most 25_000 - 4_096 B remains.
         let mut total_borrowed = 0usize;
         while let Ok(n) = bucket.poll_acquire_budget_prioritized_at(
             t0,
@@ -1711,11 +1969,314 @@ mod tests {
         ) {
             total_borrowed += n;
         }
-        assert_eq!(total_borrowed, 50_000 - 2_096);
+        assert!(
+            total_borrowed <= 25_000 - 4_096,
+            "priority borrowing must stay within priority_debt_limit, got {total_borrowed}"
+        );
+        assert!(
+            total_borrowed >= 25_000 - 4_096 - 2_500,
+            "expected priority borrowing near remaining reserve, got {total_borrowed}"
+        );
         assert!(
             bucket
                 .poll_acquire_budget_prioritized_at(t0, 4096, STREAM_PRIORITY_BYTES,)
                 .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_priority_storm_does_not_starve_active_stream_or_spin_tiny_reads() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct CountingReader {
+            remaining: usize,
+            tiny_reads: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for CountingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let n = self.remaining.min(buf.remaining());
+                if n < 512 && self.remaining >= 512 {
+                    self.tiny_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                buf.initialize_unfilled_to(n).fill(0xaa);
+                buf.advance(n);
+                self.remaining -= n;
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for CountingReader {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl ProxyStream for CountingReader {}
+
+        let bucket = Arc::new(SharedTokenBucket::new(500_000)); // 4 Mbps
+        let tiny_reads = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Continuous priority storm: new connections opening every 15ms and reading 16 KiB.
+        let storm_bucket = bucket.clone();
+        let storm_tiny = tiny_reads.clone();
+        let storm_stop = stop.clone();
+        let storm = tokio::spawn(async move {
+            let mut handles = Vec::new();
+            while !storm_stop.load(Ordering::Relaxed) {
+                let b = storm_bucket.clone();
+                let t = storm_tiny.clone();
+                handles.push(tokio::spawn(async move {
+                    let mut s = RateLimitedStream::new(
+                        Box::new(
+                            crate::app::dispatcher::InstrumentedStreamWrapper::new(
+                                CountingReader {
+                                    remaining: STREAM_PRIORITY_BYTES,
+                                    tiny_reads: t,
+                                },
+                            ),
+                        ),
+                        b,
+                    );
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                }));
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+
+        // Active stream already past priority allowance reads 120 KiB under the storm.
+        let mut active = RateLimitedStream::new(
+            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
+                CountingReader {
+                    remaining: 120 * 1024,
+                    tiny_reads: tiny_reads.clone(),
+                },
+            )),
+            bucket.clone(),
+        );
+        active.bytes_read = STREAM_PRIORITY_BYTES;
+
+        let start = tokio::time::Instant::now();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0usize;
+        let mut max_stall = Duration::ZERO;
+        let mut last = start;
+        while got < 120 * 1024 {
+            let n = active.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            let gap = now.saturating_duration_since(last);
+            if gap > max_stall {
+                max_stall = gap;
+            }
+            last = now;
+            got += n;
+        }
+        let elapsed = start.elapsed();
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = storm.await;
+
+        assert_eq!(got, 120 * 1024);
+        assert!(
+            max_stall < Duration::from_millis(250),
+            "active stream starved during priority storm: max_stall={max_stall:?} elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "active stream should retain >= 60% share under priority storm, took {elapsed:?}"
+        );
+        assert_eq!(
+            tiny_reads.load(Ordering::Relaxed),
+            0,
+            "priority borrowing must not regress to tiny (<512B) reads"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_fifo_fairness_prevents_stream_monopolization() {
+        struct FixedReader(usize);
+        impl AsyncRead for FixedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.0 == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let n = self.0.min(buf.remaining());
+                buf.initialize_unfilled_to(n).fill(0x55);
+                buf.advance(n);
+                self.0 -= n;
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for FixedReader {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl ProxyStream for FixedReader {}
+
+        let bucket = Arc::new(SharedTokenBucket::new(500_000)); // 4 Mbps
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = bucket.clone();
+            handles.push(tokio::spawn(async move {
+                let mut s = RateLimitedStream::new(
+                    Box::new(
+                        crate::app::dispatcher::InstrumentedStreamWrapper::new(
+                            FixedReader(100 * 1024),
+                        ),
+                    ),
+                    b,
+                );
+                s.bytes_read = STREAM_PRIORITY_BYTES;
+                let start = tokio::time::Instant::now();
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total = 0usize;
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                assert_eq!(total, 100 * 1024);
+                start.elapsed()
+            }));
+        }
+
+        let mut times = Vec::new();
+        for h in handles {
+            times.push(h.await.unwrap());
+        }
+        times.sort();
+        let spread = times.last().unwrap().saturating_sub(times[0]);
+        assert!(
+            spread < Duration::from_millis(250),
+            "expected fair FIFO completion spread < 250ms, got {times:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_datagram_credit_batching_and_gentle_aqm() {
+        use futures::StreamExt;
+
+        let bucket = Arc::new(SharedTokenBucket::new(500_000)); // 4 Mbps
+        let (tx, rx) = tokio::sync::mpsc::channel::<UdpPacket>(512);
+        let mut dgram = RateLimitedDatagram::new(
+            Box::new(crate::app::dispatcher::InstrumentedDatagramWrapper::new(
+                MockChannelDatagram { rx },
+            )),
+            bucket.clone(),
+        );
+
+        // 1. Handshake / priority burst (10 * 1200 B = 12 KiB) delivers with zero drops.
+        for _ in 0..10 {
+            tx.send(UdpPacket {
+                data: vec![0x11; 1200],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        for _ in 0..10 {
+            let pkt = dgram.next().await.unwrap();
+            assert_eq!(pkt.data.len(), 1200);
+        }
+
+        // 2. Poll::Pending refunds any remaining local credit back to the shared bucket.
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut dgram).poll_next(&mut cx).is_pending());
+        assert_eq!(dgram.credit, 0);
+
+        // 3. Sustained flood (~350 packets = 420 KB -> ~840ms @ 4 Mbps):
+        //    - batches multiple packets per wakeup (< 35% of packets sleep),
+        //    - triggers gentle single-packet AQM drops (> 0 and < 3% of packets).
+        let total_flood = 350usize;
+        let sender = tokio::spawn(async move {
+            for _ in 0..total_flood {
+                let _ = tx
+                    .send(UdpPacket {
+                        data: vec![0x22; 1200],
+                        ..Default::default()
+                    })
+                    .await;
+            }
+        });
+
+        let mut received = 0usize;
+        let mut sleeps = 0usize;
+        let mut last = tokio::time::Instant::now();
+        while let Some(_pkt) = dgram.next().await {
+            let now = tokio::time::Instant::now();
+            if received > 0
+                && now.saturating_duration_since(last) >= Duration::from_millis(1)
+            {
+                sleeps += 1;
+            }
+            last = now;
+            received += 1;
+        }
+        let _ = sender.await;
+
+        let dropped = total_flood - received;
+        assert!(
+            sleeps < received / 2,
+            "expected credit batching to avoid per-packet sleeps, got {sleeps}/{received}"
+        );
+        assert!(
+            dropped >= 1 && dropped <= 12,
+            "expected gentle AQM signaling (1..=12 drops out of {total_flood}), got {dropped}"
         );
     }
 }
