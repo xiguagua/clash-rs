@@ -54,7 +54,7 @@ use anyhow::Result;
 use erased_serde::Serialize;
 use hyper::Uri;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 static RESERVED_PROVIDER_NAME: &str = "default";
@@ -166,6 +166,14 @@ impl OutboundManager {
         )
         .await?;
         m.rate_limiter.wrap_in_place(&mut handlers, PROXY_GLOBAL);
+        for name in m.rate_limiter.config_names() {
+            if !handlers.contains_key(name) {
+                warn!(
+                    proxy = %name,
+                    "proxy-rate-limits entry does not match any wrapped proxy or group"
+                );
+            }
+        }
 
         debug!("initializing connectors");
         m.init_handler_connectors(&handlers).await?;

@@ -143,6 +143,11 @@ pub trait InstrumentedStream: ProxyStream + Sync {
     /// Return the tracker info if tracking has been installed.
     fn tracker_info(&self) -> Option<Arc<TrackerInfo>>;
 
+    /// Number of rate-limiter layers in this wrapper chain sharing `bucket_id`.
+    fn rate_limit_bucket_count(&self, _bucket_id: usize) -> usize {
+        0
+    }
+
     /// Return tracker handles for the splice/zero-copy path.
     /// Returns `None` when tracking is not installed (inner hops).
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
@@ -381,6 +386,11 @@ pub trait InstrumentedDatagram:
 
     /// Return the tracker info if tracking has been installed.
     fn tracker_info(&self) -> Option<Arc<TrackerInfo>>;
+
+    /// Number of rate-limiter layers in this wrapper chain sharing `bucket_id`.
+    fn rate_limit_bucket_count(&self, _bucket_id: usize) -> usize {
+        0
+    }
 }
 
 pub type BoxedInstrumentedDatagram = Box<dyn InstrumentedDatagram + Send + Sync>;

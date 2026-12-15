@@ -36,13 +36,10 @@ use crate::{
     session::Session,
 };
 
-/// Default per-flow exempt download threshold (256 KiB) before rate limiting
-/// engages, keeping handshakes, APIs, and small assets unthrottled.
+/// Recommended per-flow exempt download threshold (256 KiB) for config
+/// generators; keeps handshakes, APIs, and small assets unthrottled.
+#[cfg(test)]
 pub const DEFAULT_THRESHOLD_BYTES: u64 = 256 * 1024;
-
-fn default_threshold() -> u64 {
-    DEFAULT_THRESHOLD_BYTES
-}
 
 /// Rate limit configuration for a proxy node or proxy group.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -56,9 +53,9 @@ pub struct ProxyRateLimitConfig {
     /// when omitted, each outbound gets its own independent bucket.
     #[serde(default)]
     pub rate_limit_group: Option<String>,
-    /// Per-flow download bytes exempt before rate limiting engages (0 throttles
-    /// from byte 0; defaults to 256 KiB). Accepts numbers or strings like `"256KB"`, `"1MiB"`.
-    #[serde(default = "default_threshold", deserialize_with = "deserialize_byte_size")]
+    /// Per-flow download bytes exempt before rate limiting engages (0, the
+    /// default, throttles from byte 0). Accepts numbers or strings like `"256KB"`, `"1MiB"`.
+    #[serde(default, deserialize_with = "deserialize_byte_size")]
     pub threshold: u64,
     /// Reject UDP/443 (QUIC) datagrams on this outbound so clients fall back to TCP/HTTP2.
     #[serde(default)]
@@ -292,6 +289,10 @@ impl SharedTokenBucket {
         (rate, burst)
     }
 
+    fn id(&self) -> usize {
+        self as *const Self as usize
+    }
+
     pub fn new(bytes_per_sec: u64) -> Self {
         let (rate, burst) = Self::compute_rate_and_burst(bytes_per_sec);
         Self {
@@ -448,6 +449,10 @@ impl RateLimiterRegistry {
         }
     }
 
+    pub fn config_names(&self) -> impl Iterator<Item = &str> {
+        self.configs.keys().map(String::as_str)
+    }
+
     pub fn wrap(&self, handler: AnyOutboundHandler) -> AnyOutboundHandler {
         let cfg = self.configs.get(handler.name());
         wrap_rate_limited(handler, cfg, self)
@@ -521,6 +526,33 @@ pub struct RateLimitedOutboundHandler {
 }
 
 impl RateLimitedOutboundHandler {
+    fn wrap_stream(&self, stream: BoxedInstrumentedStream) -> BoxedInstrumentedStream {
+        // Avoid charging the same shared bucket twice when nested handlers reuse
+        // a rate-limit-group.
+        if stream.rate_limit_bucket_count(self.bucket.id()) > 0 {
+            return stream;
+        }
+        Box::new(RateLimitedStream::with_threshold(
+            stream,
+            self.bucket.clone(),
+            self.threshold,
+        ))
+    }
+
+    fn wrap_datagram(
+        &self,
+        dgram: BoxedInstrumentedDatagram,
+    ) -> BoxedInstrumentedDatagram {
+        if dgram.rate_limit_bucket_count(self.bucket.id()) > 0 {
+            return dgram;
+        }
+        Box::new(RateLimitedDatagram::with_threshold(
+            dgram,
+            self.bucket.clone(),
+            self.threshold,
+        ))
+    }
+
     fn check_quic_policy(&self, sess: &Session) -> io::Result<()> {
         if self.reject_quic && sess.destination.port() == 443 {
             return Err(io::Error::new(
@@ -567,11 +599,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
         let stream = self.inner.connect_stream(sess, resolver).await?;
-        Ok(Box::new(RateLimitedStream::with_threshold(
-            stream,
-            self.bucket.clone(),
-            self.threshold,
-        )))
+        Ok(self.wrap_stream(stream))
     }
 
     async fn connect_datagram(
@@ -581,11 +609,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
     ) -> io::Result<BoxedInstrumentedDatagram> {
         self.check_quic_policy(sess)?;
         let dgram = self.inner.connect_datagram(sess, resolver).await?;
-        Ok(Box::new(RateLimitedDatagram::with_threshold(
-            dgram,
-            self.bucket.clone(),
-            self.threshold,
-        )))
+        Ok(self.wrap_datagram(dgram))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -602,11 +626,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
             .inner
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
-        Ok(Box::new(RateLimitedStream::with_threshold(
-            stream,
-            self.bucket.clone(),
-            self.threshold,
-        )))
+        Ok(self.wrap_stream(stream))
     }
 
     async fn connect_datagram_with_connector(
@@ -620,11 +640,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
             .inner
             .connect_datagram_with_connector(sess, resolver, connector)
             .await?;
-        Ok(Box::new(RateLimitedDatagram::with_threshold(
-            dgram,
-            self.bucket.clone(),
-            self.threshold,
-        )))
+        Ok(self.wrap_datagram(dgram))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
@@ -851,6 +867,11 @@ impl InstrumentedStream for RateLimitedStream {
         self.inner.tracker_info()
     }
 
+    fn rate_limit_bucket_count(&self, bucket_id: usize) -> usize {
+        usize::from(self.bucket.id() == bucket_id)
+            + self.inner.rate_limit_bucket_count(bucket_id)
+    }
+
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn trackers(
         &self,
@@ -1073,6 +1094,11 @@ impl InstrumentedDatagram for RateLimitedDatagram {
     fn tracker_info(&self) -> Option<Arc<TrackerInfo>> {
         self.inner.tracker_info()
     }
+
+    fn rate_limit_bucket_count(&self, bucket_id: usize) -> usize {
+        usize::from(self.bucket.id() == bucket_id)
+            + self.inner.rate_limit_bucket_count(bucket_id)
+    }
 }
 
 #[cfg(test)]
@@ -1121,7 +1147,7 @@ mod tests {
         let cfg: ProxyRateLimitConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(cfg.down_limit, 500_000);
         assert_eq!(cfg.rate_limit_group.as_deref(), Some("sub-123"));
-        assert_eq!(cfg.threshold, DEFAULT_THRESHOLD_BYTES);
+        assert_eq!(cfg.threshold, 0);
         assert!(!cfg.reject_quic);
 
         let full_yaml = r#"
@@ -1651,6 +1677,64 @@ mod tests {
             ..Default::default()
         };
         assert!(handler.connect_datagram(&dns_sess, resolver).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_nested_wrappers_with_same_bucket_do_not_stack() {
+        use crate::{
+            app::dns::MockClashResolver,
+            proxy::mocks::MockDummyOutboundHandler,
+        };
+
+        let mut mock = MockDummyOutboundHandler::new();
+        mock.expect_name().return_const("node-a".to_owned());
+        mock.expect_connect_stream().returning(|_, _| {
+            let (_, reader) = tokio::io::duplex(1024);
+            Ok(Box::new(
+                crate::app::dispatcher::InstrumentedStreamWrapper::new(reader),
+            ))
+        });
+        mock.expect_connect_datagram().returning(|_, _| {
+            let (_tx, rx) = tokio::sync::mpsc::channel(4);
+            Ok(Box::new(
+                crate::app::dispatcher::InstrumentedDatagramWrapper::new(
+                    MockChannelDatagram { rx },
+                ),
+            ))
+        });
+
+        let registry = RateLimiterRegistry::default();
+        let cfg = ProxyRateLimitConfig {
+            down_limit: 500_000,
+            rate_limit_group: Some("shared".to_owned()),
+            threshold: 0,
+            reject_quic: false,
+        };
+        let inner = wrap_rate_limited(Arc::new(mock), Some(&cfg), &registry);
+        let outer = wrap_rate_limited(inner, Some(&cfg), &registry);
+        let bucket_id = registry.get_or_create("shared", 500_000).id();
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let sess = Session::default();
+
+        let stream = outer
+            .connect_stream(&sess, resolver.clone())
+            .await
+            .expect("connect stream");
+        assert_eq!(
+            stream.rate_limit_bucket_count(bucket_id),
+            1,
+            "nested wrappers sharing one bucket must keep a single limiter layer"
+        );
+
+        let dgram = outer
+            .connect_datagram(&sess, resolver)
+            .await
+            .expect("connect datagram");
+        assert_eq!(
+            dgram.rate_limit_bucket_count(bucket_id),
+            1,
+            "nested datagram wrappers sharing one bucket must keep a single limiter layer"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
