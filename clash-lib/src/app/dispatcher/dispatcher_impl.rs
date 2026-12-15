@@ -190,8 +190,9 @@ struct CachedUdpRoute {
 }
 
 async fn resolve_active_outbound_name(handler: &AnyOutboundHandler) -> Arc<str> {
+    let route_name = handler.name();
     let Some(group) = handler.try_as_group_handler() else {
-        return Arc::from(handler.name());
+        return Arc::from(route_name);
     };
     let mut current = group.get_active_proxy().await;
     // Unwind nested proxy groups (e.g. GLOBAL -> AUTO -> leaf node) with a
@@ -199,16 +200,19 @@ async fn resolve_active_outbound_name(handler: &AnyOutboundHandler) -> Arc<str> 
     for _ in 0..8 {
         let Some(ref h) = current else { break };
         let Some(inner_group) = h.try_as_group_handler() else {
-            return Arc::from(h.name());
+            // Scope by both route group and active leaf so distinct rule groups
+            // (e.g. a rate-limited select vs unlimited) never share a NAT socket.
+            return Arc::from(format!("{route_name}\0{}", h.name()));
         };
         match inner_group.get_active_proxy().await {
             Some(next) => current = Some(next),
-            None => return Arc::from(h.name()),
+            None => return Arc::from(format!("{route_name}\0{}", h.name())),
         }
     }
-    current
-        .map(|h| Arc::from(h.name()))
-        .unwrap_or_else(|| Arc::from(handler.name()))
+    match current {
+        Some(h) => Arc::from(format!("{route_name}\0{}", h.name())),
+        None => Arc::from(route_name),
+    }
 }
 
 pub struct Dispatcher {
@@ -637,7 +641,12 @@ impl Dispatcher {
                         {
                             Ok(v) => v,
                             Err(err) => {
-                                error!("failed to connect outbound: {}", err);
+                                if err.kind() == std::io::ErrorKind::PermissionDenied
+                                {
+                                    debug!("rejected outbound datagram: {}", err);
+                                } else {
+                                    error!("failed to connect outbound: {}", err);
+                                }
                                 continue;
                             }
                         };

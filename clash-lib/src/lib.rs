@@ -488,9 +488,7 @@ async fn create_components(
 
     debug!("initializing bootstrap outbounds");
 
-    let rate_limiter_registry =
-        Arc::new(crate::proxy::utils::RateLimiterRegistry::new());
-    let plain_outbounds = OutboundManager::load_plain_outbounds_with_rate_limits(
+    let plain_outbounds = OutboundManager::load_plain_outbounds(
         config
             .proxies
             .into_values()
@@ -499,8 +497,6 @@ async fn create_components(
                 _ => None,
             })
             .collect(),
-        &config.proxy_rate_limits,
-        &rate_limiter_registry,
     );
 
     // Create a shared outbound registry seeded with plain outbounds.
@@ -592,7 +588,6 @@ async fn create_components(
             config.general.routing_mask,
             outbound_registry.clone(),
             config.proxy_rate_limits,
-            rate_limiter_registry,
         )
         .await?,
     );

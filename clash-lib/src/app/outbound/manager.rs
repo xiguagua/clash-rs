@@ -45,7 +45,7 @@ use crate::{
         socks, trojan, urltest,
         utils::{
             DirectConnector, OutboundHandlerRegistry, ProxyConnector,
-            ProxyRateLimitConfig, RateLimiterRegistry, wrap_rate_limited,
+            ProxyRateLimitConfig, RateLimiterRegistry,
         },
         vless, vmess,
     },
@@ -68,6 +68,7 @@ pub struct OutboundManager {
     proxy_providers: HashMap<String, ArcProxyProvider>,
     proxy_manager: ProxyManager,
     selector_control: HashMap<String, ThreadSafeSelectorControl>,
+    rate_limiter: RateLimiterRegistry,
 }
 
 static DEFAULT_LATENCY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
@@ -114,7 +115,6 @@ impl OutboundManager {
             fw_mark,
             registry,
             HashMap::new(),
-            Arc::new(RateLimiterRegistry::new()),
         )
         .await
     }
@@ -130,7 +130,6 @@ impl OutboundManager {
         fw_mark: Option<u32>,
         registry: OutboundHandlerRegistry,
         proxy_rate_limits: HashMap<String, ProxyRateLimitConfig>,
-        rate_limiter_registry: Arc<RateLimiterRegistry>,
     ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
         // Once fully assembled it is written into the shared registry so that
@@ -139,23 +138,23 @@ impl OutboundManager {
         let provider_registry = HashMap::new();
         let selector_control = HashMap::new();
         let proxy_manager = ProxyManager::new(dns_resolver.clone(), fw_mark);
+        let rate_limiter = RateLimiterRegistry::with_configs(proxy_rate_limits);
+        let outbounds = outbounds
+            .into_iter()
+            .map(|h| rate_limiter.wrap(h))
+            .collect();
 
         let mut m = Self {
             registry,
             proxy_manager,
             selector_control,
             proxy_providers: provider_registry,
+            rate_limiter,
         };
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(
-            cwd,
-            proxy_providers,
-            dns_resolver,
-            proxy_rate_limits,
-            rate_limiter_registry,
-        )
-        .await?;
+        m.load_proxy_providers(cwd, proxy_providers, dns_resolver)
+            .await?;
 
         debug!("initializing handlers");
         m.load_handlers(
@@ -166,6 +165,7 @@ impl OutboundManager {
             cache_store,
         )
         .await?;
+        m.rate_limiter.wrap_in_place(&mut handlers, PROXY_GLOBAL);
 
         debug!("initializing connectors");
         m.init_handler_connectors(&handlers).await?;
@@ -383,20 +383,6 @@ impl OutboundManager {
         }
 
         Ok(())
-    }
-
-    pub fn load_plain_outbounds_with_rate_limits(
-        outbounds: Vec<OutboundProxyProtocol>,
-        rate_limits: &HashMap<String, ProxyRateLimitConfig>,
-        limiter_registry: &RateLimiterRegistry,
-    ) -> Vec<AnyOutboundHandler> {
-        Self::load_plain_outbounds(outbounds)
-            .into_iter()
-            .map(|h| {
-                let rl = rate_limits.get(h.name());
-                wrap_rate_limited(h, rl, limiter_registry)
-            })
-            .collect()
     }
 
     pub fn load_plain_outbounds(
@@ -996,6 +982,8 @@ impl OutboundManager {
                     );
                 }
             }
+            self.rate_limiter
+                .wrap_in_place(handlers, outbound_group.name());
         }
 
         Ok(())
@@ -1006,27 +994,22 @@ impl OutboundManager {
         cwd: String,
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
-        proxy_rate_limits: HashMap<String, ProxyRateLimitConfig>,
-        rate_limiter_registry: Arc<RateLimiterRegistry>,
     ) -> Result<(), Error> {
         let proxy_manager = &self.proxy_manager;
         let provider_registry = &mut self.proxy_providers;
         let registry = self.registry.clone();
-        let proxy_rate_limits = Arc::new(proxy_rate_limits);
         let make_proxy_set_provider =
             move |name: &str,
                   vehicle: ThreadSafeProviderVehicle,
                   interval_secs: u64,
                   hc: HealthCheck|
                   -> Result<ArcProxyProvider, Error> {
-                ProxySetProvider::new_with_rate_limits(
+                ProxySetProvider::new(
                     name.to_owned(),
                     Duration::from_secs(interval_secs),
                     vehicle,
                     hc,
                     Some(registry.clone()),
-                    proxy_rate_limits.clone(),
-                    rate_limiter_registry.clone(),
                 )
                 .map(|p| Arc::new(p) as ArcProxyProvider)
                 .map_err(|x| {
@@ -1245,5 +1228,89 @@ mod tests {
 
         let not_found = mgr.get_outbound("non-existent-node").await;
         assert!(not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_select_group_rate_limit_wraps_handler_and_preserves_control() {
+        use crate::{
+            proxy::utils::rate_limiter::DEFAULT_THRESHOLD_BYTES,
+            session::{Session, SocksAddr},
+        };
+
+        let resolver = Arc::new(MockClashResolver::new());
+        let cache_store = ThreadSafeCacheFile::new("", false);
+        let registry = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+
+        let mut node_a = MockDummyOutboundHandler::new();
+        node_a.expect_name().return_const("node-a".to_owned());
+        let mut node_b = MockDummyOutboundHandler::new();
+        node_b.expect_name().return_const("node-b".to_owned());
+
+        let outbounds: Vec<AnyOutboundHandler> =
+            vec![Arc::new(node_a), Arc::new(node_b)];
+        let groups = vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
+            name: "select.Youtube".to_owned(),
+            proxies: Some(vec!["node-a".to_owned(), "node-b".to_owned()]),
+            use_provider: None,
+            udp: Some(true),
+            url: None,
+            icon: None,
+        })];
+
+        let mut rate_limits = HashMap::new();
+        rate_limits.insert(
+            "select.Youtube".to_owned(),
+            ProxyRateLimitConfig {
+                down_limit: 437_500,
+                rate_limit_group: None,
+                threshold: DEFAULT_THRESHOLD_BYTES,
+                reject_quic: true,
+            },
+        );
+
+        let mgr = OutboundManager::new_with_rate_limits(
+            outbounds,
+            groups,
+            HashMap::new(),
+            vec![
+                "node-a".to_owned(),
+                "node-b".to_owned(),
+                "select.Youtube".to_owned(),
+            ],
+            resolver.clone(),
+            cache_store,
+            ".".to_owned(),
+            None,
+            registry,
+            rate_limits,
+        )
+        .await
+        .expect("build outbound manager");
+
+        // Selector control and group API metadata still work on the wrapped group.
+        let ctrl = mgr
+            .get_selector_control("select.Youtube")
+            .expect("selector control");
+        assert_eq!(ctrl.current().await, "node-a");
+        ctrl.select("node-b").await.expect("select node-b");
+        assert_eq!(ctrl.current().await, "node-b");
+
+        let handler = mgr
+            .get_outbound("select.Youtube")
+            .await
+            .expect("select.Youtube handler");
+        assert!(handler.try_as_group_handler().is_some());
+
+        // Wrapped group enforces reject_quic on UDP/443 before dialing the inner proxy.
+        let quic_sess = Session {
+            destination: SocksAddr::Domain("rr1.googlevideo.com".into(), 443),
+            ..Default::default()
+        };
+        let err = handler
+            .connect_datagram(&quic_sess, resolver)
+            .await
+            .err()
+            .expect("UDP/443 must be rejected on rate-limited select group");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

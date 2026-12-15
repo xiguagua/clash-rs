@@ -28,8 +28,7 @@ use crate::{
         hysteria2, reject, socks, trojan,
         utils::{
             DirectConnector, OutboundHandlerRegistry, ProxyConnector,
-            ProxyRateLimitConfig, RateLimiterRegistry, RemoteConnector,
-            extract_rate_limit_from_mapping, wrap_rate_limited,
+            RemoteConnector,
         },
         vless, vmess,
     },
@@ -75,26 +74,6 @@ impl ProxySetProvider {
         vehicle: ThreadSafeProviderVehicle,
         hc: HealthCheck,
         registry: Option<OutboundHandlerRegistry>,
-    ) -> anyhow::Result<Self> {
-        Self::new_with_rate_limits(
-            name,
-            interval,
-            vehicle,
-            hc,
-            registry,
-            Arc::new(HashMap::new()),
-            Arc::new(RateLimiterRegistry::new()),
-        )
-    }
-
-    pub fn new_with_rate_limits(
-        name: String,
-        interval: Duration,
-        vehicle: ThreadSafeProviderVehicle,
-        hc: HealthCheck,
-        registry: Option<OutboundHandlerRegistry>,
-        rate_limits: Arc<HashMap<String, ProxyRateLimitConfig>>,
-        limiter_registry: Arc<RateLimiterRegistry>,
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
@@ -187,9 +166,8 @@ impl ProxySetProvider {
                         let proxies = proxies
                             .into_iter()
                             .filter_map(|x| {
-                                let inline_rl = extract_rate_limit_from_mapping(&x);
                                 match OutboundProxyProtocol::try_from(x) {
-                                    Ok(p) => Some((inline_rl, p)),
+                                    Ok(p) => Some(p),
                                     Err(e) => {
                                         warn!(
                                             provider = n.as_str(),
@@ -199,9 +177,7 @@ impl ProxySetProvider {
                                     }
                                 }
                             })
-                            .map(|(inline_rl, x)| {
-                                let res: Result<AnyOutboundHandler, crate::Error> =
-                                    match x {
+                            .map(|x| match x {
                                 OutboundProxyProtocol::Direct(d) => {
                                     Ok(Arc::new(direct::Handler::new(&d.name)) as _)
                                 }
@@ -270,13 +246,6 @@ impl ProxySetProvider {
                                     let h: tailscale::Handler = tscfg.try_into()?;
                                     Ok(Arc::new(h) as _)
                                 }
-                                };
-                                res.map(|h| {
-                                    let rl = inline_rl
-                                        .as_ref()
-                                        .or_else(|| rate_limits.get(h.name()));
-                                    wrap_rate_limited(h, rl, &limiter_registry)
-                                })
                             })
                             .collect::<Result<Vec<_>, crate::Error>>();
                         match proxies {

@@ -36,7 +36,15 @@ use crate::{
     session::Session,
 };
 
-/// Rate limit configuration for a single proxy node.
+/// Default per-flow exempt download threshold (256 KiB) before rate limiting
+/// engages, keeping handshakes, APIs, and small assets unthrottled.
+pub const DEFAULT_THRESHOLD_BYTES: u64 = 256 * 1024;
+
+fn default_threshold() -> u64 {
+    DEFAULT_THRESHOLD_BYTES
+}
+
+/// Rate limit configuration for a proxy node or proxy group.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct ProxyRateLimitConfig {
@@ -44,18 +52,27 @@ pub struct ProxyRateLimitConfig {
     /// Accepts numbers (bytes/s) or strings like `"4Mbps"`, `"3.5 Mbps"`, `"500KB/s"`.
     #[serde(deserialize_with = "deserialize_bandwidth")]
     pub down_limit: u64,
-    /// Shared bucket key (e.g. subscription ID). Proxies with the same group
-    /// share a single token bucket so concurrent connections cannot exceed the cap.
+    /// Shared bucket key. Outbounds with the same key share a single token bucket;
+    /// when omitted, each outbound gets its own independent bucket.
     #[serde(default)]
     pub rate_limit_group: Option<String>,
+    /// Per-flow download bytes exempt before rate limiting engages (0 throttles
+    /// from byte 0; defaults to 256 KiB). Accepts numbers or strings like `"256KB"`, `"1MiB"`.
+    #[serde(default = "default_threshold", deserialize_with = "deserialize_byte_size")]
+    pub threshold: u64,
+    /// Reject UDP/443 (QUIC) datagrams on this outbound so clients fall back to TCP/HTTP2.
+    #[serde(default)]
+    pub reject_quic: bool,
 }
 
-/// Parses a bandwidth string (e.g. `"4Mbps"`, `"3.5 Mbps"`, `"500KB/s"`, `"100000"`)
-/// into bytes per second.
-pub fn parse_bandwidth(input: &str) -> Result<u64, String> {
+fn parse_scaled_u64(
+    input: &str,
+    label: &str,
+    scale_unit: impl Fn(&str) -> Option<f64>,
+) -> Result<u64, String> {
     let s = input.trim();
     if s.is_empty() {
-        return Err("empty bandwidth string".to_owned());
+        return Err(format!("empty {label} string"));
     }
 
     let num_end = s
@@ -65,123 +82,112 @@ pub fn parse_bandwidth(input: &str) -> Result<u64, String> {
     let value: f64 = num_str
         .trim()
         .parse()
-        .map_err(|_| format!("invalid bandwidth number in `{input}`"))?;
+        .map_err(|_| format!("invalid {label} number in `{input}`"))?;
     if !value.is_finite() || value < 0.0 {
-        return Err(format!("invalid bandwidth value in `{input}`"));
+        return Err(format!("invalid {label} value in `{input}`"));
     }
 
-    let unit_trimmed = unit_raw.trim();
-    let bytes_per_sec = match unit_trimmed {
-        // Case-sensitive byte/s forms (distinguished from bit/s `bps`/`Kbps`/`Mbps`/`Gbps`).
-        "Bps" => value,
-        "KBps" => value * 1_000.0,
-        "KiBps" => value * 1_024.0,
-        "MBps" => value * 1_000_000.0,
-        "MiBps" => value * 1_048_576.0,
-        "GBps" => value * 1_000_000_000.0,
-        "GiBps" => value * 1_073_741_824.0,
-        _ => match unit_trimmed.to_ascii_lowercase().as_str() {
-            "" | "b/s" => value,
-            "bps" | "bit/s" | "bits/s" => value / 8.0,
-            "kbps" | "kbit/s" => value * 1_000.0 / 8.0,
-            "mbps" | "mbit/s" => value * 1_000_000.0 / 8.0,
-            "gbps" | "gbit/s" => value * 1_000_000_000.0 / 8.0,
-            "kb" | "kb/s" => value * 1_000.0,
-            "kib" | "kib/s" | "k" => value * 1_024.0,
-            "mb" | "mb/s" => value * 1_000_000.0,
-            "mib" | "mib/s" | "m" => value * 1_048_576.0,
-            "gb" | "gb/s" => value * 1_000_000_000.0,
-            "gib" | "gib/s" | "g" => value * 1_073_741_824.0,
-            _ => {
-                return Err(format!(
-                    "unsupported bandwidth unit `{unit_trimmed}` in `{input}`"
-                ));
-            }
-        },
-    };
-
-    let rounded = bytes_per_sec.round();
+    let unit = unit_raw.trim();
+    let mult = scale_unit(unit)
+        .ok_or_else(|| format!("unsupported {label} unit `{unit}` in `{input}`"))?;
+    let rounded = (value * mult).round();
     if !rounded.is_finite() || rounded > u64::MAX as f64 {
-        return Err(format!("bandwidth value overflow in `{input}`"));
+        return Err(format!("{label} value overflow in `{input}`"));
     }
 
     Ok(rounded as u64)
+}
+
+fn deserialize_u64_with<'de, D>(
+    deserializer: D,
+    label: &str,
+    parse_str: impl Fn(&str) -> Result<u64, String>,
+) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ScalarValue {
+        Int(u64),
+        Float(f64),
+        Str(String),
+    }
+
+    match ScalarValue::deserialize(deserializer)? {
+        ScalarValue::Int(v) => Ok(v),
+        ScalarValue::Float(v) => {
+            let rounded = v.round();
+            if rounded.is_finite() && rounded >= 0.0 && rounded <= u64::MAX as f64 {
+                Ok(rounded as u64)
+            } else {
+                Err(serde::de::Error::custom(format!("invalid {label} float")))
+            }
+        }
+        ScalarValue::Str(s) => parse_str(&s).map_err(serde::de::Error::custom),
+    }
+}
+
+/// Parses a bandwidth string (e.g. `"4Mbps"`, `"3.5 Mbps"`, `"500KB/s"`, `"100000"`)
+/// into bytes per second.
+pub fn parse_bandwidth(input: &str) -> Result<u64, String> {
+    parse_scaled_u64(input, "bandwidth", |unit| match unit {
+        // Case-sensitive byte/s forms (distinguished from bit/s `bps`/`Kbps`/`Mbps`/`Gbps`).
+        "Bps" => Some(1.0),
+        "KBps" => Some(1_000.0),
+        "KiBps" => Some(1_024.0),
+        "MBps" => Some(1_000_000.0),
+        "MiBps" => Some(1_048_576.0),
+        "GBps" => Some(1_000_000_000.0),
+        "GiBps" => Some(1_073_741_824.0),
+        _ => match unit.to_ascii_lowercase().as_str() {
+            "" | "b/s" => Some(1.0),
+            "bps" | "bit/s" | "bits/s" => Some(1.0 / 8.0),
+            "kbps" | "kbit/s" => Some(1_000.0 / 8.0),
+            "mbps" | "mbit/s" => Some(1_000_000.0 / 8.0),
+            "gbps" | "gbit/s" => Some(1_000_000_000.0 / 8.0),
+            "kb" | "kb/s" => Some(1_000.0),
+            "kib" | "kib/s" | "k" => Some(1_024.0),
+            "mb" | "mb/s" => Some(1_000_000.0),
+            "mib" | "mib/s" | "m" => Some(1_048_576.0),
+            "gb" | "gb/s" => Some(1_000_000_000.0),
+            "gib" | "gib/s" | "g" => Some(1_073_741_824.0),
+            _ => None,
+        },
+    })
 }
 
 fn deserialize_bandwidth<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum BandwidthValue {
-        Int(u64),
-        Float(f64),
-        Str(String),
-    }
-
-    match BandwidthValue::deserialize(deserializer)? {
-        BandwidthValue::Int(v) => Ok(v),
-        BandwidthValue::Float(v) => {
-            let rounded = v.round();
-            if rounded.is_finite() && rounded >= 0.0 && rounded <= u64::MAX as f64 {
-                Ok(rounded as u64)
-            } else {
-                Err(serde::de::Error::custom("invalid bandwidth float"))
-            }
-        }
-        BandwidthValue::Str(s) => {
-            parse_bandwidth(&s).map_err(serde::de::Error::custom)
-        }
-    }
+    deserialize_u64_with(deserializer, "bandwidth", parse_bandwidth)
 }
 
-/// Extracts optional `down-limit` and `rate-limit-group` from a raw YAML proxy
-/// mapping without modifying `OutboundProxyProtocol`.
-pub fn extract_rate_limit_from_mapping(
-    mapping: &HashMap<String, serde_yaml::Value>,
-) -> Option<ProxyRateLimitConfig> {
-    let down_val = mapping.get("down-limit")?;
-    let down_limit = match down_val {
-        serde_yaml::Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                u
-            } else if let Some(f) = n.as_f64()
-                && f.is_finite()
-                && f >= 0.0
-                && f.round() <= u64::MAX as f64
-            {
-                f.round() as u64
-            } else {
-                return None;
-            }
+/// Parses a byte size string (e.g. `"256KB"`, `"256KiB"`, `"1MB"`, `"262144"`)
+/// into bytes.
+pub fn parse_byte_size(input: &str) -> Result<u64, String> {
+    parse_scaled_u64(input, "byte size", |unit| {
+        match unit.to_ascii_lowercase().as_str() {
+            "" | "b" => Some(1.0),
+            "kb" => Some(1_000.0),
+            "kib" | "k" => Some(1_024.0),
+            "mb" => Some(1_000_000.0),
+            "mib" | "m" => Some(1_048_576.0),
+            "gb" => Some(1_000_000_000.0),
+            "gib" | "g" => Some(1_073_741_824.0),
+            _ => None,
         }
-        serde_yaml::Value::String(s) => parse_bandwidth(s).ok()?,
-        _ => return None,
-    };
-
-    if down_limit == 0 {
-        return None;
-    }
-
-    let rate_limit_group = mapping
-        .get("rate-limit-group")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-
-    Some(ProxyRateLimitConfig {
-        down_limit,
-        rate_limit_group,
     })
 }
 
-// Per-connection priority allowance so TLS/QUIC handshakes, DNS, and
-// healthchecks aren't starved by heavy flows on a shared bucket.
-const STREAM_PRIORITY_BYTES: usize = 16 * 1024;
-const DATAGRAM_PRIORITY_BYTES: usize = 12 * 1024;
-// Cap priority borrowing refill to 40% of total rate so new-connection storms
-// cannot starve active feed API or video streams.
-const PRIORITY_RATE_SHARE: f64 = 0.40;
+fn deserialize_byte_size<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_u64_with(deserializer, "byte size", parse_byte_size)
+}
+
 const WAITER_GRACE: Duration = Duration::from_millis(30);
 const MAX_WAIT_QUEUED_SECS: f64 = 0.04;
 // CoDel-style AQM for UDP/QUIC over buffered tunnels (e.g. VLESS UoT):
@@ -190,18 +196,12 @@ const MAX_WAIT_QUEUED_SECS: f64 = 0.04;
 const UDP_AQM_INTERVAL: Duration = Duration::from_millis(250);
 const UDP_AQM_MIN_INTERVAL: Duration = Duration::from_millis(180);
 const UDP_AQM_MIN_DROP_BYTES: usize = 256;
-const UDP_AQM_WARMUP_BYTES: usize = 64 * 1024;
+const UDP_AQM_WARMUP_BYTES: u64 = 64 * 1024;
 
 static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_flow_id() -> u64 {
     NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BudgetGrant {
-    bytes: usize,
-    from_priority: bool,
 }
 
 struct Waiter {
@@ -213,7 +213,6 @@ struct BucketState {
     rate_bytes_per_sec: f64,
     burst_bytes: f64,
     tokens: f64,
-    priority_tokens: f64,
     last_refill: tokio::time::Instant,
     waiters: VecDeque<Waiter>,
 }
@@ -225,11 +224,6 @@ impl BucketState {
             let dt = elapsed.as_secs_f64();
             self.tokens =
                 (self.tokens + dt * self.rate_bytes_per_sec).min(self.burst_bytes);
-            let prio_cap =
-                SharedTokenBucket::priority_debt_limit(self.rate_bytes_per_sec);
-            self.priority_tokens = (self.priority_tokens
-                + dt * self.rate_bytes_per_sec * PRIORITY_RATE_SHARE)
-                .min(prio_cap);
             self.last_refill = now;
         }
     }
@@ -256,8 +250,7 @@ impl BucketState {
     ///
     /// Scales with a ~10ms pacing window (capped at 16 KiB and 25% of burst,
     /// and bounded by the caller's `max_bytes`) so throttled streams do not
-    /// busy-spin on tiny 1..20 byte reads while low-rate streams still wake
-    /// within ~10ms for TLS handshakes and interactive traffic.
+    /// busy-spin on tiny 1..20 byte reads.
     fn min_read_chunk(&self, max_bytes: usize) -> f64 {
         (self.rate_bytes_per_sec * 0.01)
             .clamp(1.0, 16.0 * 1024.0)
@@ -299,19 +292,13 @@ impl SharedTokenBucket {
         (rate, burst)
     }
 
-    fn priority_debt_limit(rate_bytes_per_sec: f64) -> f64 {
-        (rate_bytes_per_sec * 0.05).clamp(16.0 * 1024.0, 32.0 * 1024.0)
-    }
-
     pub fn new(bytes_per_sec: u64) -> Self {
         let (rate, burst) = Self::compute_rate_and_burst(bytes_per_sec);
-        let prio_cap = Self::priority_debt_limit(rate);
         Self {
             state: Mutex::new(BucketState {
                 rate_bytes_per_sec: rate,
                 burst_bytes: burst,
                 tokens: 0.0,
-                priority_tokens: prio_cap,
                 last_refill: tokio::time::Instant::now(),
                 waiters: VecDeque::new(),
             }),
@@ -321,16 +308,12 @@ impl SharedTokenBucket {
     /// Updates the rate if the config changed across a reload.
     pub fn update_rate(&self, bytes_per_sec: u64) {
         let (rate, burst) = Self::compute_rate_and_burst(bytes_per_sec);
-        let prio_cap = Self::priority_debt_limit(rate);
         let mut guard = self.state.lock().unwrap();
         guard.refill(tokio::time::Instant::now());
         guard.rate_bytes_per_sec = rate;
         guard.burst_bytes = burst;
         if guard.tokens > burst {
             guard.tokens = burst;
-        }
-        if guard.priority_tokens > prio_cap {
-            guard.priority_tokens = prio_cap;
         }
     }
 
@@ -347,44 +330,21 @@ impl SharedTokenBucket {
         guard.remove_waiter(flow_id);
     }
 
-    /// Reserves up to `max_bytes` from the bucket when at least one minimum
-    /// pacing chunk is available, or returns `Err(wait)` with the duration to
-    /// sleep before re-checking. Unused bytes from a shorter read must be
-    /// returned via [`refund`](Self::refund).
-    pub fn poll_acquire_budget(&self, max_bytes: usize) -> Result<usize, Duration> {
-        self.poll_acquire_budget_at(tokio::time::Instant::now(), max_bytes)
-    }
-
     fn poll_acquire_flow(
         &self,
         flow_id: u64,
         max_bytes: usize,
-        priority_remaining: usize,
-    ) -> Result<BudgetGrant, Duration> {
-        self.poll_acquire_flow_at(
-            flow_id,
-            tokio::time::Instant::now(),
-            max_bytes,
-            priority_remaining,
-        )
+    ) -> Result<usize, Duration> {
+        self.poll_acquire_flow_at(flow_id, tokio::time::Instant::now(), max_bytes)
     }
 
+    #[cfg(test)]
     fn poll_acquire_budget_at(
         &self,
         now: tokio::time::Instant,
         max_bytes: usize,
     ) -> Result<usize, Duration> {
-        self.poll_acquire_budget_prioritized_at(now, max_bytes, 0)
-    }
-
-    fn poll_acquire_budget_prioritized_at(
-        &self,
-        now: tokio::time::Instant,
-        max_bytes: usize,
-        priority_remaining: usize,
-    ) -> Result<usize, Duration> {
-        self.poll_acquire_flow_at(0, now, max_bytes, priority_remaining)
-            .map(|g| g.bytes)
+        self.poll_acquire_flow_at(0, now, max_bytes)
     }
 
     fn poll_acquire_flow_at(
@@ -392,70 +352,14 @@ impl SharedTokenBucket {
         flow_id: u64,
         now: tokio::time::Instant,
         max_bytes: usize,
-        priority_remaining: usize,
-    ) -> Result<BudgetGrant, Duration> {
+    ) -> Result<usize, Duration> {
         if max_bytes == 0 {
-            return Ok(BudgetGrant {
-                bytes: 0,
-                from_priority: false,
-            });
+            return Ok(0);
         }
         let mut guard = self.state.lock().unwrap();
         guard.refill(now);
         guard.prune_stale_waiters(now);
         let min_chunk = guard.min_read_chunk(max_bytes);
-
-        if priority_remaining > 0 {
-            if guard.tokens >= min_chunk {
-                guard.remove_waiter(flow_id);
-                let available = guard.tokens.floor() as usize;
-                let cap = if flow_id == 0 {
-                    max_bytes
-                } else {
-                    guard.fair_grant_cap(min_chunk, !guard.waiters.is_empty())
-                };
-                let granted = available.min(max_bytes).min(cap).max(1);
-                guard.tokens -= granted as f64;
-                return Ok(BudgetGrant {
-                    bytes: granted,
-                    from_priority: false,
-                });
-            }
-
-            let debt_floor = -Self::priority_debt_limit(guard.rate_bytes_per_sec);
-            let prio_cap_bytes = max_bytes.min(priority_remaining);
-            let prio_min = (min_chunk * 0.5)
-                .clamp(1.0, 4096.0)
-                .min(prio_cap_bytes as f64)
-                .max(1.0);
-            let headroom = (guard.tokens - debt_floor)
-                .min(guard.priority_tokens)
-                .floor();
-            if headroom >= prio_min {
-                guard.remove_waiter(flow_id);
-                let cap = if flow_id == 0 {
-                    prio_cap_bytes
-                } else {
-                    guard.fair_grant_cap(min_chunk, !guard.waiters.is_empty())
-                };
-                let granted =
-                    (headroom as usize).min(prio_cap_bytes).min(cap).max(1);
-                guard.tokens -= granted as f64;
-                guard.priority_tokens -= granted as f64;
-                return Ok(BudgetGrant {
-                    bytes: granted,
-                    from_priority: true,
-                });
-            }
-
-            let token_deficit = (debt_floor + prio_min - guard.tokens).max(0.0);
-            let prio_deficit = (prio_min - guard.priority_tokens).max(0.0);
-            let token_wait = token_deficit / guard.rate_bytes_per_sec;
-            let prio_wait =
-                prio_deficit / (guard.rate_bytes_per_sec * PRIORITY_RATE_SHARE);
-            let secs = token_wait.max(prio_wait).clamp(0.001, 0.2);
-            return Err(Duration::from_secs_f64(secs));
-        }
 
         let my_pos = if flow_id != 0 {
             guard.waiters.iter().position(|w| w.flow_id == flow_id)
@@ -479,10 +383,7 @@ impl SharedTokenBucket {
             };
             let granted = available.min(max_bytes).min(cap).max(1);
             guard.tokens -= granted as f64;
-            Ok(BudgetGrant {
-                bytes: granted,
-                from_priority: false,
-            })
+            Ok(granted)
         } else if flow_id != 0 {
             let pos = match my_pos {
                 Some(p) => p,
@@ -510,45 +411,14 @@ impl SharedTokenBucket {
 
     /// Returns unused reserved bytes back to the bucket after a short or pending read.
     pub fn refund(&self, bytes: usize) {
-        self.refund_internal(bytes, false);
-    }
-
-    fn refund_internal(&self, bytes: usize, from_priority: bool) {
         if bytes == 0 {
             return;
         }
         let mut guard = self.state.lock().unwrap();
         guard.tokens = (guard.tokens + bytes as f64).min(guard.burst_bytes);
-        if from_priority {
-            let prio_cap = Self::priority_debt_limit(guard.rate_bytes_per_sec);
-            guard.priority_tokens =
-                (guard.priority_tokens + bytes as f64).min(prio_cap);
-        }
     }
 
-    /// Returns `None` if the bucket has reached the fair pacing threshold and a
-    /// datagram read may proceed, or `Some(wait)` with the duration to sleep
-    /// before re-checking.
-    pub fn poll_acquire(&self) -> Option<Duration> {
-        self.poll_acquire_at(tokio::time::Instant::now())
-    }
-
-    fn poll_acquire_at(&self, now: tokio::time::Instant) -> Option<Duration> {
-        let mut guard = self.state.lock().unwrap();
-        guard.refill(now);
-        // Match TCP's min_read_chunk threshold so active UDP flows cannot
-        // repeatedly consume at >= 1 B and starve TCP streams.
-        let threshold = guard.min_read_chunk(usize::MAX);
-        if guard.tokens >= threshold {
-            None
-        } else {
-            let deficit = (threshold - guard.tokens).max(1.0);
-            let secs = (deficit / guard.rate_bytes_per_sec).clamp(0.001, 0.5);
-            Some(Duration::from_secs_f64(secs))
-        }
-    }
-
-    /// Deducts the actual number of bytes read from the bucket (used by datagrams).
+    /// Deducts excess bytes from the bucket when a datagram exceeds local credit.
     pub fn consume(&self, bytes: usize) {
         let now = tokio::time::Instant::now();
         let mut guard = self.state.lock().unwrap();
@@ -566,12 +436,34 @@ impl SharedTokenBucket {
 /// Registry of shared token buckets keyed by `rate-limit-group`.
 #[derive(Debug, Default)]
 pub struct RateLimiterRegistry {
+    configs: HashMap<String, ProxyRateLimitConfig>,
     buckets: Mutex<HashMap<String, Weak<SharedTokenBucket>>>,
 }
 
 impl RateLimiterRegistry {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn with_configs(configs: HashMap<String, ProxyRateLimitConfig>) -> Self {
+        Self {
+            configs,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn wrap(&self, handler: AnyOutboundHandler) -> AnyOutboundHandler {
+        let cfg = self.configs.get(handler.name());
+        wrap_rate_limited(handler, cfg, self)
+    }
+
+    pub fn wrap_in_place(
+        &self,
+        handlers: &mut HashMap<String, AnyOutboundHandler>,
+        name: &str,
+    ) {
+        let Some(cfg) = self.configs.get(name) else {
+            return;
+        };
+        if let Some(h) = handlers.remove(name) {
+            handlers.insert(name.to_owned(), wrap_rate_limited(h, Some(cfg), self));
+        }
     }
 
     pub fn get_or_create(
@@ -613,6 +505,8 @@ pub fn wrap_rate_limited(
     Arc::new(RateLimitedOutboundHandler {
         inner: handler,
         bucket,
+        threshold: cfg.threshold,
+        reject_quic: cfg.reject_quic,
     })
 }
 
@@ -622,6 +516,20 @@ pub fn wrap_rate_limited(
 pub struct RateLimitedOutboundHandler {
     inner: AnyOutboundHandler,
     bucket: Arc<SharedTokenBucket>,
+    threshold: u64,
+    reject_quic: bool,
+}
+
+impl RateLimitedOutboundHandler {
+    fn check_quic_policy(&self, sess: &Session) -> io::Result<()> {
+        if self.reject_quic && sess.destination.port() == 443 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "QUIC rejected by rate limiter",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -659,9 +567,10 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
         let stream = self.inner.connect_stream(sess, resolver).await?;
-        Ok(Box::new(RateLimitedStream::new(
+        Ok(Box::new(RateLimitedStream::with_threshold(
             stream,
             self.bucket.clone(),
+            self.threshold,
         )))
     }
 
@@ -670,10 +579,12 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        self.check_quic_policy(sess)?;
         let dgram = self.inner.connect_datagram(sess, resolver).await?;
-        Ok(Box::new(RateLimitedDatagram::new(
+        Ok(Box::new(RateLimitedDatagram::with_threshold(
             dgram,
             self.bucket.clone(),
+            self.threshold,
         )))
     }
 
@@ -691,9 +602,10 @@ impl OutboundHandler for RateLimitedOutboundHandler {
             .inner
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
-        Ok(Box::new(RateLimitedStream::new(
+        Ok(Box::new(RateLimitedStream::with_threshold(
             stream,
             self.bucket.clone(),
+            self.threshold,
         )))
     }
 
@@ -703,13 +615,15 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        self.check_quic_policy(sess)?;
         let dgram = self
             .inner
             .connect_datagram_with_connector(sess, resolver, connector)
             .await?;
-        Ok(Box::new(RateLimitedDatagram::new(
+        Ok(Box::new(RateLimitedDatagram::with_threshold(
             dgram,
             self.bucket.clone(),
+            self.threshold,
         )))
     }
 
@@ -769,22 +683,34 @@ impl ReusableSleep {
 }
 
 /// Stream wrapper that throttles `AsyncRead::poll_read` using a `SharedTokenBucket`
-/// while forwarding `AsyncWrite`, `ProxyStream`, and `InstrumentedStream`.
+/// once per-flow bytes exceed `threshold`, while forwarding `AsyncWrite`,
+/// `ProxyStream`, and `InstrumentedStream`.
 struct RateLimitedStream {
     inner: BoxedInstrumentedStream,
     bucket: Arc<SharedTokenBucket>,
     flow_id: u64,
     sleep: ReusableSleep,
-    bytes_read: usize,
+    threshold: u64,
+    bytes_read: u64,
 }
 
 impl RateLimitedStream {
+    #[cfg(test)]
     fn new(inner: BoxedInstrumentedStream, bucket: Arc<SharedTokenBucket>) -> Self {
+        Self::with_threshold(inner, bucket, 0)
+    }
+
+    fn with_threshold(
+        inner: BoxedInstrumentedStream,
+        bucket: Arc<SharedTokenBucket>,
+        threshold: u64,
+    ) -> Self {
         Self {
             inner,
             bucket,
             flow_id: next_flow_id(),
             sleep: ReusableSleep::default(),
+            threshold,
             bytes_read: 0,
         }
     }
@@ -807,19 +733,33 @@ impl AsyncRead for RateLimitedStream {
             return Poll::Ready(Ok(()));
         }
 
+        // Exempt small/initial flow bytes completely so interactive requests
+        // never contend on or deduct from the shared bucket.
+        if self.bytes_read < self.threshold {
+            let exempt_cap =
+                (self.threshold - self.bytes_read).min(max_read as u64) as usize;
+            let (res, read_bytes) = {
+                let mut limited =
+                    ReadBuf::new(buf.initialize_unfilled_to(exempt_cap));
+                let res = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
+                let n = limited.filled().len();
+                (res, n)
+            };
+            if read_bytes > 0 {
+                buf.advance(read_bytes);
+                self.bytes_read = self.bytes_read.saturating_add(read_bytes as u64);
+            }
+            return res;
+        }
+
         loop {
             if self.sleep.poll_pending(cx) {
                 return Poll::Pending;
             }
 
-            let priority_remaining =
-                STREAM_PRIORITY_BYTES.saturating_sub(self.bytes_read);
-            let grant = match self.bucket.poll_acquire_flow(
-                self.flow_id,
-                max_read,
-                priority_remaining,
-            ) {
-                Ok(g) => g,
+            let granted = match self.bucket.poll_acquire_flow(self.flow_id, max_read)
+            {
+                Ok(n) => n,
                 Err(wait) => {
                     if self.sleep.arm_and_poll(wait, cx) {
                         return Poll::Pending;
@@ -829,19 +769,18 @@ impl AsyncRead for RateLimitedStream {
             };
 
             let (res, read_bytes) = {
-                let mut limited =
-                    ReadBuf::new(buf.initialize_unfilled_to(grant.bytes));
+                let mut limited = ReadBuf::new(buf.initialize_unfilled_to(granted));
                 let res = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
                 let n = limited.filled().len();
                 (res, n)
             };
             if read_bytes > 0 {
                 buf.advance(read_bytes);
-                self.bytes_read = self.bytes_read.saturating_add(read_bytes);
+                self.bytes_read = self.bytes_read.saturating_add(read_bytes as u64);
             }
-            let unused = grant.bytes.saturating_sub(read_bytes);
+            let unused = granted.saturating_sub(read_bytes);
             if unused > 0 {
-                self.bucket.refund_internal(unused, grant.from_priority);
+                self.bucket.refund(unused);
             }
             return res;
         }
@@ -924,15 +863,16 @@ impl InstrumentedStream for RateLimitedStream {
 }
 
 /// Datagram wrapper that throttles inbound UDP packets (`Stream::poll_next`)
-/// using a `SharedTokenBucket` with local credit batching and CoDel-style AQM.
+/// using a `SharedTokenBucket` with local credit batching and CoDel-style AQM
+/// once per-flow bytes exceed `threshold`.
 struct RateLimitedDatagram {
     inner: BoxedInstrumentedDatagram,
     bucket: Arc<SharedTokenBucket>,
     flow_id: u64,
     sleep: ReusableSleep,
-    bytes_read: usize,
+    threshold: u64,
+    bytes_read: u64,
     credit: usize,
-    credit_from_priority: bool,
     throttled: bool,
     backlog_since: Option<tokio::time::Instant>,
     next_drop_at: Option<tokio::time::Instant>,
@@ -940,18 +880,19 @@ struct RateLimitedDatagram {
 }
 
 impl RateLimitedDatagram {
-    fn new(
+    fn with_threshold(
         inner: BoxedInstrumentedDatagram,
         bucket: Arc<SharedTokenBucket>,
+        threshold: u64,
     ) -> Self {
         Self {
             inner,
             bucket,
             flow_id: next_flow_id(),
             sleep: ReusableSleep::default(),
+            threshold,
             bytes_read: 0,
             credit: 0,
-            credit_from_priority: false,
             throttled: false,
             backlog_since: None,
             next_drop_at: None,
@@ -961,10 +902,8 @@ impl RateLimitedDatagram {
 
     fn refund_credit(&mut self) {
         if self.credit > 0 {
-            self.bucket
-                .refund_internal(self.credit, self.credit_from_priority);
+            self.bucket.refund(self.credit);
             self.credit = 0;
-            self.credit_from_priority = false;
         }
     }
 
@@ -978,7 +917,7 @@ impl RateLimitedDatagram {
     fn should_aqm_drop(&mut self, pkt_len: usize) -> bool {
         if !self.throttled
             || pkt_len < UDP_AQM_MIN_DROP_BYTES
-            || self.bytes_read <= UDP_AQM_WARMUP_BYTES
+            || self.bytes_read.saturating_sub(self.threshold) <= UDP_AQM_WARMUP_BYTES
         {
             return false;
         }
@@ -1014,23 +953,27 @@ impl Stream for RateLimitedDatagram {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
+        if self.bytes_read < self.threshold {
+            return match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(pkt)) => {
+                    self.bytes_read =
+                        self.bytes_read.saturating_add(pkt.data.len() as u64);
+                    Poll::Ready(Some(pkt))
+                }
+                other => other,
+            };
+        }
+
         loop {
             if self.sleep.poll_pending(cx) {
                 return Poll::Pending;
             }
 
             if self.credit == 0 {
-                let priority_remaining =
-                    DATAGRAM_PRIORITY_BYTES.saturating_sub(self.bytes_read);
                 let quantum = self.bucket.datagram_quantum();
-                match self.bucket.poll_acquire_flow(
-                    self.flow_id,
-                    quantum,
-                    priority_remaining,
-                ) {
-                    Ok(grant) => {
-                        self.credit = grant.bytes;
-                        self.credit_from_priority = grant.from_priority;
+                match self.bucket.poll_acquire_flow(self.flow_id, quantum) {
+                    Ok(granted) => {
+                        self.credit = granted;
                     }
                     Err(wait) => {
                         self.throttled = true;
@@ -1056,13 +999,13 @@ impl Stream for RateLimitedDatagram {
                 Poll::Ready(Some(pkt)) => {
                     let len = pkt.data.len();
                     if len > 0 {
-                        self.bytes_read = self.bytes_read.saturating_add(len);
+                        self.bytes_read =
+                            self.bytes_read.saturating_add(len as u64);
                         if len <= self.credit {
                             self.credit -= len;
                         } else {
                             let excess = len - self.credit;
                             self.credit = 0;
-                            self.credit_from_priority = false;
                             self.bucket.consume(excess);
                         }
                         if self.should_aqm_drop(len) {
@@ -1155,6 +1098,21 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_byte_size_units() {
+        assert_eq!(parse_byte_size("0").unwrap(), 0);
+        assert_eq!(parse_byte_size("262144").unwrap(), 262_144);
+        assert_eq!(parse_byte_size("512B").unwrap(), 512);
+        assert_eq!(parse_byte_size("256KB").unwrap(), 256_000);
+        assert_eq!(parse_byte_size("256KiB").unwrap(), 262_144);
+        assert_eq!(parse_byte_size("256K").unwrap(), 262_144);
+        assert_eq!(parse_byte_size("1MB").unwrap(), 1_000_000);
+        assert_eq!(parse_byte_size("1MiB").unwrap(), 1_048_576);
+        assert_eq!(parse_byte_size("0.5 MiB").unwrap(), 524_288);
+        assert!(parse_byte_size("invalid").is_err());
+        assert!(parse_byte_size("10Mbps").is_err());
+    }
+
+    #[test]
     fn test_deserialize_proxy_rate_limit_config() {
         let yaml = r#"
             down-limit: "4Mbps"
@@ -1163,6 +1121,27 @@ mod tests {
         let cfg: ProxyRateLimitConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(cfg.down_limit, 500_000);
         assert_eq!(cfg.rate_limit_group.as_deref(), Some("sub-123"));
+        assert_eq!(cfg.threshold, DEFAULT_THRESHOLD_BYTES);
+        assert!(!cfg.reject_quic);
+
+        let full_yaml = r#"
+            down-limit: "3.5Mbps"
+            threshold: "512KB"
+            reject-quic: true
+        "#;
+        let full: ProxyRateLimitConfig = serde_yaml::from_str(full_yaml).unwrap();
+        assert_eq!(full.down_limit, 437_500);
+        assert_eq!(full.rate_limit_group, None);
+        assert_eq!(full.threshold, 512_000);
+        assert!(full.reject_quic);
+
+        let zero_threshold_yaml = r#"
+            down-limit: "2Mbps"
+            threshold: 0
+        "#;
+        let zero: ProxyRateLimitConfig =
+            serde_yaml::from_str(zero_threshold_yaml).unwrap();
+        assert_eq!(zero.threshold, 0);
     }
 
     #[test]
@@ -1170,9 +1149,8 @@ mod tests {
         let bucket = SharedTokenBucket::new(100_000);
         let t0 = bucket.state.lock().unwrap().last_refill;
 
-        // Starts empty: neither stream nor datagram acquire succeeds at t0.
+        // Starts empty: acquire does not succeed at t0.
         assert!(bucket.poll_acquire_budget_at(t0, 4096).is_err());
-        assert!(bucket.poll_acquire_at(t0).is_some());
         assert_eq!(bucket.poll_acquire_budget_at(t0, 0).unwrap(), 0);
 
         // After 50ms at 100 KB/s => 5_000 tokens available.
@@ -1198,12 +1176,11 @@ mod tests {
         assert!(bucket.poll_acquire_budget_at(t1, 4_096).is_err());
         assert_eq!(bucket.poll_acquire_budget_at(t1, 256).unwrap(), 256);
 
-        // Sub-1.0 token is not enough for poll_acquire (unified >= 1.0 threshold).
+        // Sub-1.0 token is never enough to proceed.
         {
             let mut guard = bucket.state.lock().unwrap();
             guard.tokens = 0.5;
         }
-        assert!(bucket.poll_acquire_at(t1).is_some());
         assert!(bucket.poll_acquire_budget_at(t1, 1024).is_err());
 
         // update_rate clamps tokens down to the new burst cap.
@@ -1569,559 +1546,111 @@ mod tests {
         }
     }
 
-    fn summarize_durations(
-        mut samples: Vec<Duration>,
-    ) -> (Duration, Duration, Duration, Duration) {
-        samples.sort();
-        let min = samples[0];
-        let p50 = samples[samples.len() / 2];
-        let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
-        let max = *samples.last().unwrap();
-        (min, p50, p95, max)
-    }
-
-    /// Scenario A: Heavy background TCP streams saturate a 4 Mbps shared bucket
-    /// while small foreground TCP requests (4 KiB API / handshake reads)
-    /// compete for the same bucket.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "weak-network simulation benchmark"]
-    async fn sim_a_small_requests_under_background_download() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    #[tokio::test]
+    async fn test_stream_threshold_exempts_small_flows_and_throttles_afterward() {
         use tokio::io::AsyncWriteExt;
 
-        struct InfiniteReader {
-            stop: Arc<AtomicBool>,
-        }
-        impl AsyncRead for InfiniteReader {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                if self.stop.load(Ordering::Relaxed) {
-                    return Poll::Ready(Ok(()));
-                }
-                let n = buf.remaining();
-                buf.initialize_unfilled_to(n).fill(0x55);
-                buf.advance(n);
-                Poll::Ready(Ok(()))
-            }
-        }
-        impl AsyncWrite for InfiniteReader {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                Poll::Ready(Ok(buf.len()))
-            }
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-        impl ProxyStream for InfiniteReader {}
-
-        let rate = 500_000; // 4 Mbps
-        let bucket = Arc::new(SharedTokenBucket::new(rate));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // Spawn 2 heavy background streams saturating the shared bucket.
-        let mut bg_handles = Vec::new();
-        for _ in 0..2 {
-            let b = bucket.clone();
-            let s = stop.clone();
-            bg_handles.push(tokio::spawn(async move {
-                let mut stream = RateLimitedStream::new(
-                    Box::new(
-                        crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                            InfiniteReader { stop: s },
-                        ),
-                    ),
-                    b,
-                );
-                let mut buf = vec![0u8; 64 * 1024];
-                while let Ok(n) = stream.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                }
-            }));
-        }
-
-        // Warm up so background streams saturate the bucket.
-        tokio::time::sleep(Duration::from_millis(120)).await;
-
-        // Baseline: 15 small 4 KiB reads without rate limiting.
-        let mut baseline_latencies = Vec::new();
-        for _ in 0..15 {
-            let (mut w, mut r) = tokio::io::duplex(8 * 1024);
-            w.write_all(&[1u8; 4096]).await.unwrap();
-            w.shutdown().await.unwrap();
-            let start = tokio::time::Instant::now();
-            let mut buf = [0u8; 16 * 1024];
-            let mut total = 0;
-            while total < 4096 {
-                let n = r.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                total += n;
-            }
-            baseline_latencies.push(start.elapsed());
-        }
-
-        // Throttled: 15 staggered small 4 KiB reads sharing the saturated bucket.
-        let mut throttled_latencies = Vec::new();
-        for _ in 0..15 {
-            let (mut w, r) = tokio::io::duplex(8 * 1024);
-            w.write_all(&[1u8; 4096]).await.unwrap();
-            w.shutdown().await.unwrap();
-            let mut stream = RateLimitedStream::new(
-                Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(r)),
-                bucket.clone(),
-            );
-            let start = tokio::time::Instant::now();
-            let mut buf = [0u8; 16 * 1024];
-            let mut total = 0;
-            while total < 4096 {
-                let n = stream.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                total += n;
-            }
-            throttled_latencies.push(start.elapsed());
-            tokio::time::sleep(Duration::from_millis(35)).await;
-        }
-
-        stop.store(true, Ordering::Relaxed);
-        for h in bg_handles {
-            let _ = h.await;
-        }
-
-        let (b_min, b_p50, b_p95, b_max) = summarize_durations(baseline_latencies);
-        let (t_min, t_p50, t_p95, t_max) = summarize_durations(throttled_latencies);
-        println!(
-            "\n=== Scenario A: 4 KiB Small Requests Under 2x Heavy Background Streams (4 Mbps Cap) ==="
-        );
-        println!(
-            "Baseline  (no limit): min={b_min:?} p50={b_p50:?} p95={b_p95:?} max={b_max:?}"
-        );
-        println!(
-            "Throttled (shared)  : min={t_min:?} p50={t_p50:?} p95={t_p95:?} max={t_max:?}"
-        );
-    }
-
-    /// Scenario B: UDP/QUIC video bursts over a bounded receive buffer (drops
-    /// packets when consumer sleeps) + concurrent small TCP requests sharing
-    /// the same bucket.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "weak-network simulation benchmark"]
-    async fn sim_b_udp_quic_burst_loss_and_tcp_impact() {
-        use futures::StreamExt;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::AsyncWriteExt;
-
-        let rate = 500_000; // 4 Mbps (500 KB/s)
-        let bucket = Arc::new(SharedTokenBucket::new(rate));
-        let sent_pkts = Arc::new(AtomicUsize::new(0));
-        let dropped_pkts = Arc::new(AtomicUsize::new(0));
-
-        // 32-packet bounded UDP receive buffer (~38 KB), simulating OS/tunnel
-        // socket buffer dropping packets when RateLimitedDatagram sleeps.
-        let (tx, rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-        let mut dgram = RateLimitedDatagram::new(
-            Box::new(crate::app::dispatcher::InstrumentedDatagramWrapper::new(
-                MockChannelDatagram { rx },
-            )),
-            bucket.clone(),
-        );
-
-        // Sender pushes 1200B packets in 50ms bursts at ~6 Mbps (750 KB/s) for 1.5s
-        // (31 packets * 1200B = 37.2 KB every 50ms).
-        let sent_clone = sent_pkts.clone();
-        let drop_clone = dropped_pkts.clone();
-        let sender = tokio::spawn(async move {
-            for _ in 0..30 {
-                for _ in 0..31 {
-                    sent_clone.fetch_add(1, Ordering::Relaxed);
-                    let pkt = UdpPacket {
-                        data: vec![0x42; 1200],
-                        ..Default::default()
-                    };
-                    if tx.try_send(pkt).is_err() {
-                        drop_clone.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        });
-
-        // Concurrent small TCP requests (4 KiB) sharing the same bucket.
-        let tcp_bucket = bucket.clone();
-        let tcp_probe = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut latencies = Vec::new();
-            for _ in 0..12 {
-                let (mut w, r) = tokio::io::duplex(8 * 1024);
-                w.write_all(&[2u8; 4096]).await.unwrap();
-                w.shutdown().await.unwrap();
-                let mut stream = RateLimitedStream::new(
-                    Box::new(
-                        crate::app::dispatcher::InstrumentedStreamWrapper::new(r),
-                    ),
-                    tcp_bucket.clone(),
-                );
-                let start = tokio::time::Instant::now();
-                let mut buf = [0u8; 16 * 1024];
-                let mut total = 0;
-                while total < 4096 {
-                    let n = stream.read(&mut buf).await.unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
-                }
-                latencies.push(start.elapsed());
-                tokio::time::sleep(Duration::from_millis(80)).await;
-            }
-            latencies
-        });
-
-        let start = tokio::time::Instant::now();
-        let mut recv_pkts = 0usize;
-        let mut recv_bytes = 0usize;
-        let mut max_gap = Duration::ZERO;
-        let mut last_recv = start;
-        let mut min_tokens = f64::MAX;
-
-        while let Some(pkt) = dgram.next().await {
-            let now = tokio::time::Instant::now();
-            let gap = now.saturating_duration_since(last_recv);
-            if recv_pkts > 0 && gap > max_gap {
-                max_gap = gap;
-            }
-            last_recv = now;
-            recv_pkts += 1;
-            recv_bytes += pkt.data.len();
-            let cur_tokens = bucket.state.lock().unwrap().tokens;
-            if cur_tokens < min_tokens {
-                min_tokens = cur_tokens;
-            }
-        }
-        let elapsed = start.elapsed();
-        let _ = sender.await;
-        let tcp_latencies = tcp_probe.await.unwrap();
-
-        let sent = sent_pkts.load(Ordering::Relaxed);
-        let dropped = dropped_pkts.load(Ordering::Relaxed);
-        let loss_pct = (dropped as f64 / sent as f64) * 100.0;
-        let eff_mbps =
-            (recv_bytes as f64 * 8.0) / elapsed.as_secs_f64() / 1_000_000.0;
-        let (t_min, t_p50, t_p95, t_max) = summarize_durations(tcp_latencies);
-
-        println!(
-            "\n=== Scenario B: UDP/QUIC 6 Mbps Bursts (32-pkt buffer) + Shared TCP (4 Mbps Cap) ==="
-        );
-        println!(
-            "UDP sent={sent} pkts, recv={recv_pkts} pkts, dropped={dropped} pkts ({loss_pct:.1}% local buffer loss)"
-        );
-        println!(
-            "UDP effective throughput={eff_mbps:.2} Mbps, max inter-packet gap={max_gap:?}, min bucket tokens={min_tokens:.0} B"
-        );
-        println!(
-            "Concurrent 4 KiB TCP latency: min={t_min:?} p50={t_p50:?} p95={t_p95:?} max={t_max:?}"
-        );
-    }
-
-    /// Scenario C: Bursty TCP arrivals whose average speed is 3.0 Mbps
-    /// (75% of the 4 Mbps cap — below the limit!), arriving in 250ms
-    /// stop-and-go bursts (93.75 KiB each, simulating jitter / SACK bursts).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "weak-network simulation benchmark"]
-    async fn sim_c_night_jitter_bursty_tcp_below_limit() {
-        use tokio::io::AsyncWriteExt;
-
-        let rate = 500_000; // 4 Mbps (500 KB/s), burst = 50 KB (0.1s)
-        let burst_interval = Duration::from_millis(250);
-        let burst_size = 93_750usize; // 375 KB/s = 3.0 Mbps average (75% of cap)
-        let num_bursts = 8usize;
-
-        async fn run_case(
-            throttled: bool,
-            rate: u64,
-            burst_interval: Duration,
-            burst_size: usize,
-            num_bursts: usize,
-        ) -> (Duration, f64, Vec<Duration>) {
-            let (mut w, r) = tokio::io::duplex(256 * 1024);
-            let (ts_tx, mut ts_rx) = tokio::sync::mpsc::unbounded_channel();
-
-            let writer = tokio::spawn(async move {
-                let payload = vec![0x77u8; burst_size];
-                for _ in 0..num_bursts {
-                    tokio::time::sleep(burst_interval).await;
-                    let _ = ts_tx.send(tokio::time::Instant::now());
-                    w.write_all(&payload).await.unwrap();
-                }
-                w.shutdown().await.unwrap();
-            });
-
-            let mut reader: Box<dyn AsyncRead + Unpin + Send> = if throttled {
-                let bucket = Arc::new(SharedTokenBucket::new(rate));
-                Box::new(RateLimitedStream::new(
-                    Box::new(
-                        crate::app::dispatcher::InstrumentedStreamWrapper::new(r),
-                    ),
-                    bucket,
-                ))
-            } else {
-                Box::new(r)
-            };
-
-            let start = tokio::time::Instant::now();
-            let mut burst_delays = Vec::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            for _ in 0..num_bursts {
-                let mut got = 0usize;
-                let mut arrived_at = None;
-                while got < burst_size {
-                    let want = (burst_size - got).min(buf.len());
-                    let n = reader.read(&mut buf[..want]).await.unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    if arrived_at.is_none() {
-                        arrived_at = ts_rx.recv().await;
-                    }
-                    got += n;
-                }
-                if let Some(t0) = arrived_at {
-                    burst_delays.push(t0.elapsed());
-                }
-            }
-            let total_elapsed = start.elapsed();
-            let _ = writer.await;
-            let total_bytes = burst_size * num_bursts;
-            let eff_mbps = (total_bytes as f64 * 8.0)
-                / total_elapsed.as_secs_f64()
-                / 1_000_000.0;
-            (total_elapsed, eff_mbps, burst_delays)
-        }
-
-        let (base_total, base_mbps, base_delays) =
-            run_case(false, rate, burst_interval, burst_size, num_bursts).await;
-        let (lim_total, lim_mbps, lim_delays) =
-            run_case(true, rate, burst_interval, burst_size, num_bursts).await;
-
-        let (b_min, b_p50, b_p95, b_max) = summarize_durations(base_delays);
-        let (l_min, l_p50, l_p95, l_max) = summarize_durations(lim_delays);
-
-        println!(
-            "\n=== Scenario C: Night Jitter 3.0 Mbps Avg (75% of 4 Mbps Cap, 250ms Bursts of 93.75 KB) ==="
-        );
-        println!(
-            "Baseline  (no limit): total={base_total:?} eff={base_mbps:.2} Mbps | per-burst delivery delay: min={b_min:?} p50={b_p50:?} p95={b_p95:?} max={b_max:?}"
-        );
-        println!(
-            "Throttled (burst cap): total={lim_total:?} eff={lim_mbps:.2} Mbps | per-burst delivery delay: min={l_min:?} p50={l_p50:?} p95={l_p95:?} max={l_max:?}"
-        );
-    }
-
-    #[test]
-    fn test_udp_threshold_matches_tcp_and_priority_borrowing_is_bounded() {
-        let bucket = SharedTokenBucket::new(500_000); // 4 Mbps, min_chunk = 5000 B
-        let t0 = bucket.state.lock().unwrap().last_refill;
-
-        // With 2000 B (< min_chunk 5000 B), neither heavy TCP nor UDP proceeds,
-        // preventing UDP from snapping up tokens at >= 1 B and starving TCP.
-        {
-            let mut guard = bucket.state.lock().unwrap();
-            guard.tokens = 2000.0;
-        }
-        assert!(bucket.poll_acquire_budget_at(t0, 16 * 1024).is_err());
-        assert!(bucket.poll_acquire_at(t0).is_some());
-
-        // Interactive small stream with priority allowance proceeds immediately
-        // and still deducts from the shared bucket.
-        let granted = bucket
-            .poll_acquire_budget_prioritized_at(t0, 4096, STREAM_PRIORITY_BYTES)
-            .unwrap();
-        assert_eq!(granted, 4096);
-        assert_eq!(bucket.state.lock().unwrap().tokens, -2096.0);
-
-        // Priority borrowing is strictly bounded by priority_debt_limit (25 KB @ 4 Mbps);
-        // with 4096 B already deducted from priority_tokens, at most 25_000 - 4_096 B remains.
-        let mut total_borrowed = 0usize;
-        while let Ok(n) = bucket.poll_acquire_budget_prioritized_at(
-            t0,
-            16 * 1024,
-            STREAM_PRIORITY_BYTES,
-        ) {
-            total_borrowed += n;
-        }
-        assert!(
-            total_borrowed <= 25_000 - 4_096,
-            "priority borrowing must stay within priority_debt_limit, got {total_borrowed}"
-        );
-        assert!(
-            total_borrowed >= 25_000 - 4_096 - 2_500,
-            "expected priority borrowing near remaining reserve, got {total_borrowed}"
-        );
-        assert!(
-            bucket
-                .poll_acquire_budget_prioritized_at(t0, 4096, STREAM_PRIORITY_BYTES,)
-                .is_err()
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_priority_storm_does_not_starve_active_stream_or_spin_tiny_reads() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-        struct CountingReader {
-            remaining: usize,
-            tiny_reads: Arc<AtomicUsize>,
-        }
-        impl AsyncRead for CountingReader {
-            fn poll_read(
-                mut self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                if self.remaining == 0 {
-                    return Poll::Ready(Ok(()));
-                }
-                let n = self.remaining.min(buf.remaining());
-                if n < 512 && self.remaining >= 512 {
-                    self.tiny_reads.fetch_add(1, Ordering::Relaxed);
-                }
-                buf.initialize_unfilled_to(n).fill(0xaa);
-                buf.advance(n);
-                self.remaining -= n;
-                Poll::Ready(Ok(()))
-            }
-        }
-        impl AsyncWrite for CountingReader {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                Poll::Ready(Ok(buf.len()))
-            }
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-        impl ProxyStream for CountingReader {}
-
-        let bucket = Arc::new(SharedTokenBucket::new(500_000)); // 4 Mbps
-        let tiny_reads = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // Continuous priority storm: new connections opening every 15ms and reading 16 KiB.
-        let storm_bucket = bucket.clone();
-        let storm_tiny = tiny_reads.clone();
-        let storm_stop = stop.clone();
-        let storm = tokio::spawn(async move {
-            let mut handles = Vec::new();
-            while !storm_stop.load(Ordering::Relaxed) {
-                let b = storm_bucket.clone();
-                let t = storm_tiny.clone();
-                handles.push(tokio::spawn(async move {
-                    let mut s = RateLimitedStream::new(
-                        Box::new(
-                            crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                                CountingReader {
-                                    remaining: STREAM_PRIORITY_BYTES,
-                                    tiny_reads: t,
-                                },
-                            ),
-                        ),
-                        b,
-                    );
-                    let mut buf = vec![0u8; 64 * 1024];
-                    while let Ok(n) = s.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                    }
-                }));
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-            for h in handles {
-                let _ = h.await;
-            }
-        });
-
-        // Active stream already past priority allowance reads 120 KiB under the storm.
-        let mut active = RateLimitedStream::new(
+        // Very slow bucket (10 KB/s) starting completely empty.
+        let bucket = Arc::new(SharedTokenBucket::new(10_000));
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let threshold = 16 * 1024u64;
+        let mut stream = RateLimitedStream::with_threshold(
             Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                CountingReader {
-                    remaining: 120 * 1024,
-                    tiny_reads: tiny_reads.clone(),
-                },
+                reader,
             )),
             bucket.clone(),
+            threshold,
         );
-        active.bytes_read = STREAM_PRIORITY_BYTES;
 
-        let start = tokio::time::Instant::now();
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut got = 0usize;
-        let mut max_stall = Duration::ZERO;
-        let mut last = start;
-        while got < 120 * 1024 {
-            let n = active.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            let now = tokio::time::Instant::now();
-            let gap = now.saturating_duration_since(last);
-            if gap > max_stall {
-                max_stall = gap;
-            }
-            last = now;
-            got += n;
-        }
-        let elapsed = start.elapsed();
+        // Write 24 KiB: first 16 KiB must pass immediately without touching the bucket,
+        // remaining 8 KiB must be throttled at 10 KB/s (~800ms).
+        writer.write_all(&vec![b'z'; 24 * 1024]).await.unwrap();
+        writer.shutdown().await.unwrap();
 
-        stop.store(true, Ordering::Relaxed);
-        let _ = storm.await;
-
-        assert_eq!(got, 120 * 1024);
+        let tokens_before = bucket.state.lock().unwrap().tokens;
+        let mut exempt_buf = vec![0u8; 32 * 1024];
+        let start_exempt = tokio::time::Instant::now();
+        let n1 = stream.read(&mut exempt_buf).await.unwrap();
+        let exempt_elapsed = start_exempt.elapsed();
+        assert_eq!(n1, 16 * 1024);
         assert!(
-            max_stall < Duration::from_millis(250),
-            "active stream starved during priority storm: max_stall={max_stall:?} elapsed={elapsed:?}"
+            exempt_elapsed < Duration::from_millis(50),
+            "exempt reads should not block on empty bucket, took {exempt_elapsed:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(900),
-            "active stream should retain >= 60% share under priority storm, took {elapsed:?}"
+            bucket.state.lock().unwrap().tokens >= tokens_before,
+            "exempt reads must not deduct tokens from the shared bucket"
         );
-        assert_eq!(
-            tiny_reads.load(Ordering::Relaxed),
-            0,
-            "priority borrowing must not regress to tiny (<512B) reads"
+
+        let start_throttled = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        let throttled_elapsed = start_throttled.elapsed();
+        assert_eq!(rest.len(), 8 * 1024);
+        assert!(
+            throttled_elapsed >= Duration::from_millis(600),
+            "bytes past threshold must be throttled, took {throttled_elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_reject_quic_blocks_udp_443_only() {
+        use crate::{
+            app::dns::MockClashResolver,
+            proxy::mocks::MockDummyOutboundHandler,
+            session::SocksAddr,
+        };
+
+        let mut mock = MockDummyOutboundHandler::new();
+        mock.expect_name().return_const("select.Youtube".to_owned());
+        mock.expect_connect_stream().returning(|_, _| {
+            let (_, reader) = tokio::io::duplex(1024);
+            Ok(Box::new(
+                crate::app::dispatcher::InstrumentedStreamWrapper::new(reader),
+            ))
+        });
+        mock.expect_connect_datagram().returning(|_, _| {
+            let (_tx, rx) = tokio::sync::mpsc::channel(4);
+            Ok(Box::new(
+                crate::app::dispatcher::InstrumentedDatagramWrapper::new(
+                    MockChannelDatagram { rx },
+                ),
+            ))
+        });
+
+        let registry = RateLimiterRegistry::default();
+        let cfg = ProxyRateLimitConfig {
+            down_limit: 500_000,
+            rate_limit_group: None,
+            threshold: DEFAULT_THRESHOLD_BYTES,
+            reject_quic: true,
+        };
+        let handler = wrap_rate_limited(Arc::new(mock), Some(&cfg), &registry);
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+
+        let quic_sess = Session {
+            destination: SocksAddr::Domain("rr1---sn.googlevideo.com".into(), 443),
+            ..Default::default()
+        };
+        let err = handler
+            .connect_datagram(&quic_sess, resolver.clone())
+            .await
+            .err()
+            .expect("UDP/443 must be rejected when reject_quic is true");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // TCP/443 and non-443 UDP (e.g. DNS 53) remain allowed.
+        assert!(
+            handler
+                .connect_stream(&quic_sess, resolver.clone())
+                .await
+                .is_ok()
+        );
+        let dns_sess = Session {
+            destination: SocksAddr::Domain("dns.google".into(), 53),
+            ..Default::default()
+        };
+        assert!(handler.connect_datagram(&dns_sess, resolver).await.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2179,7 +1708,6 @@ mod tests {
                     ),
                     b,
                 );
-                s.bytes_read = STREAM_PRIORITY_BYTES;
                 let start = tokio::time::Instant::now();
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut total = 0usize;
@@ -2212,14 +1740,17 @@ mod tests {
 
         let bucket = Arc::new(SharedTokenBucket::new(500_000)); // 4 Mbps
         let (tx, rx) = tokio::sync::mpsc::channel::<UdpPacket>(512);
-        let mut dgram = RateLimitedDatagram::new(
+        let mut dgram = RateLimitedDatagram::with_threshold(
             Box::new(crate::app::dispatcher::InstrumentedDatagramWrapper::new(
                 MockChannelDatagram { rx },
             )),
             bucket.clone(),
+            12 * 1024,
         );
 
-        // 1. Handshake / priority burst (10 * 1200 B = 12 KiB) delivers with zero drops.
+        // 1. Exempt threshold burst (10 * 1200 B = 12_000 B < 12 KiB) delivers
+        //    immediately with zero sleeps, zero drops, and zero token deduction.
+        let tokens_before = bucket.state.lock().unwrap().tokens;
         for _ in 0..10 {
             tx.send(UdpPacket {
                 data: vec![0x11; 1200],
@@ -2228,10 +1759,25 @@ mod tests {
             .await
             .unwrap();
         }
+        let start_exempt = tokio::time::Instant::now();
         for _ in 0..10 {
             let pkt = dgram.next().await.unwrap();
             assert_eq!(pkt.data.len(), 1200);
         }
+        assert!(
+            start_exempt.elapsed() < Duration::from_millis(50),
+            "exempt datagrams must not sleep on empty bucket"
+        );
+        assert!(bucket.state.lock().unwrap().tokens >= tokens_before);
+
+        // Cross the 12 KiB threshold with one more packet.
+        tx.send(UdpPacket {
+            data: vec![0x11; 1200],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let _ = dgram.next().await.unwrap();
 
         // 2. Poll::Pending refunds any remaining local credit back to the shared bucket.
         let waker = futures::task::noop_waker();
@@ -2240,8 +1786,8 @@ mod tests {
         assert_eq!(dgram.credit, 0);
 
         // 3. Sustained flood (~350 packets = 420 KB -> ~840ms @ 4 Mbps):
-        //    - batches multiple packets per wakeup (< 35% of packets sleep),
-        //    - triggers gentle single-packet AQM drops (> 0 and < 3% of packets).
+        //    - batches multiple packets per wakeup (< 50% of packets sleep),
+        //    - triggers gentle single-packet AQM drops (> 0 and <= 12 packets).
         let total_flood = 350usize;
         let sender = tokio::spawn(async move {
             for _ in 0..total_flood {
