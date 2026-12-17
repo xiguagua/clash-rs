@@ -1,0 +1,30 @@
+# Tests Darling cannot run, as extended regular expressions. The Coverage
+# workflow runs them on macOS on master and for pull requests with ci:full.
+
+# No IP_DONTFRAG or IPV6_DONTFRAG, which QUIC endpoints set.
+^proxy::hysteria2::outbound::lifetime_tests::
+^proxy::hysteria2::udp_hop::tests::
+^proxy::shadowquic::connection_tests::
+^proxy::tuic::tests::test_tuic_
+^handler::tests::test_multiple_dns_server$
+
+# No IP_BOUND_IF or IPV6_BOUND_IF.
+^proxy::utils::socket_helpers::tests::test_dual_stack_with_iface_is_bound$
+^proxy::utils::socket_helpers::tests::unhinted_udp_socket_on_dual_stack_interface_reaches_ipv4$
+
+# A TCP half-close does not reach the peer.
+^proxy::plugin::tests::tcp_half_close_
+^http_proxy_forwards_protocol_upgrades$
+
+# Hang, the second one only sometimes.
+^proxy::anytls::inbound::handler::tests::test_anytls_fallback_to_mock_generate_204$
+^audit_and_leaks_follow_runtime_state$
+
+# Times out, cause unknown.
+^process_rules_for_http_connect_and_socks_udp$
+
+# Starts 10,000 threads, which takes minutes.
+^tcp_stream::tests::poll_read_never_loses_tail_bytes_racing_fin$
+
+# No file change events.
+^app::remote_content_manager::providers::fetcher::tests::file_is_watched_once_its_directory_exists$

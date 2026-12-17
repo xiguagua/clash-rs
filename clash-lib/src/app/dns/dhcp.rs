@@ -1,18 +1,18 @@
 use crate::{
+    common::socket_mark::SocketMark,
     dns::{
         Client, EnhancedResolver, ThreadSafeDNSClient, dns_client::DNSNetMode,
         helper::make_clients,
     },
-    proxy::utils::{direct_only_registry, new_udp_socket},
+    proxy::utils::{direct_only_registry, must_bind_socket_on_interface},
 };
 use async_trait::async_trait;
 use dhcproto::{Decodable, Encodable};
 use futures::FutureExt;
 use std::{
-    env,
     fmt::{Debug, Formatter},
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     ops::Add,
     sync::Arc,
     time::{Duration, Instant},
@@ -20,7 +20,9 @@ use std::{
 use tokio::{net::UdpSocket, sync::Mutex, task::yield_now};
 
 use super::config::NameServer;
-use crate::app::net::{OutboundInterface, get_interface_by_name};
+use crate::app::net::{
+    OutboundInterface, SharedOutboundInterface, get_interface_by_name,
+};
 use hickory_proto::op::Message;
 use tracing::debug;
 
@@ -30,16 +32,27 @@ const DHCP_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Inner {
     clients: Vec<ThreadSafeDNSClient>,
+    /// Bumped by `reset`: servers discovered before it are not kept.
+    generation: u64,
+    /// Bumped each time discovered servers are stored.
+    discoveries: u64,
     iface_expires_at: std::time::Instant,
     dns_expires_at: std::time::Instant,
     iface_addr: ipnet::IpNet,
 }
 
 pub struct DhcpClient {
-    iface: OutboundInterface,
-    fw_mark: Option<u32>,
+    /// Looked up again on each lease check: its addresses change.
+    iface: String,
+    /// Interface the nameserver config pins the discovered servers to.
+    outbound_interface: Option<OutboundInterface>,
+    /// Interface the discovered servers follow when none is pinned.
+    default_iface: Option<SharedOutboundInterface>,
+    fw_mark: Option<SocketMark>,
 
     inner: Mutex<Inner>,
+    /// Lets one caller probe DHCP at a time.
+    probe: Mutex<()>,
 }
 
 impl Debug for DhcpClient {
@@ -53,7 +66,7 @@ impl Debug for DhcpClient {
 #[async_trait]
 impl Client for DhcpClient {
     fn id(&self) -> String {
-        format!("dhcp#{}", self.iface.name)
+        format!("dhcp#{}", self.iface)
     }
 
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
@@ -69,37 +82,72 @@ impl Client for DhcpClient {
         )
         .await?
     }
+
+    /// Forget the discovered servers, so the next exchange asks DHCP again:
+    /// the network may have changed.
+    async fn reset(&self) {
+        let clients = {
+            let mut inner = self.inner.lock().await;
+            inner.generation += 1;
+            std::mem::take(&mut inner.clients)
+        };
+        futures::future::join_all(clients.iter().map(|c| c.reset())).await;
+    }
 }
 
 impl DhcpClient {
-    pub async fn new(iface: &str, fw_mark: Option<u32>) -> Self {
-        let iface = get_interface_by_name(iface)
-            .unwrap_or_else(|| panic!("can not find interface: {iface}"));
+    pub async fn new(
+        iface: &str,
+        outbound_interface: Option<OutboundInterface>,
+        default_iface: Option<SharedOutboundInterface>,
+        fw_mark: Option<SocketMark>,
+    ) -> Self {
         Self {
-            iface,
+            iface: iface.to_owned(),
+            outbound_interface,
+            default_iface,
             inner: Mutex::new(Inner {
                 clients: vec![],
+                generation: 0,
+                discoveries: 0,
                 iface_expires_at: Instant::now(),
                 dns_expires_at: Instant::now(),
                 iface_addr: ipnet::IpNet::default(),
             }),
+            probe: Mutex::new(()),
             fw_mark,
         }
     }
 
     async fn resolve(&self) -> io::Result<Vec<ThreadSafeDNSClient>> {
-        let expired = self.update_if_lease_expired().await?;
-        if expired {
-            let dns = probe_dns_server(&self.iface).await?;
-            let mut inner = self.inner.lock().await;
-
-            inner.clients = make_clients(
+        let (generation, discoveries) = match self.check_lease().await? {
+            Lease::Valid(clients) => return Ok(clients),
+            Lease::Expired {
+                generation,
+                discoveries,
+            } => (generation, discoveries),
+        };
+        let _probe = self.probe.lock().await;
+        let generation = {
+            let inner = self.inner.lock().await;
+            if inner.discoveries != discoveries
+                && inner.generation == generation
+                && !inner.clients.is_empty()
+            {
+                return Ok(inner.clients.clone());
+            }
+            // A reset while waiting doesn't affect the probe made from here.
+            inner.generation
+        };
+        {
+            let dns = probe_dns_server(&self.interface()?).await?;
+            let clients = make_clients(
                 dns.into_iter()
                     .map(|s| NameServer {
                         net: DNSNetMode::Udp,
                         host: url::Host::Ipv4(s),
                         port: 53,
-                        interface: None,
+                        interface: self.outbound_interface.clone(),
                         proxy: None,
                     })
                     .collect(),
@@ -108,28 +156,61 @@ impl DhcpClient {
                 None,
                 self.fw_mark,
                 None,
+                self.default_iface.clone(),
             )
             .await;
+            // Servers discovered across a reset may belong to the previous
+            // network: use them this once, but ask DHCP again next time.
+            self.store_discovered(generation, clients.clone()).await;
+            Ok(clients)
         }
-
-        Ok(self.inner.lock().await.clients.clone())
     }
 
-    /// Check if interface updated or DHCP changed
-    /// and update if necessary
-    async fn update_if_lease_expired(&self) -> io::Result<bool> {
+    /// Keeps `clients` unless a reset happened since `generation`.
+    async fn store_discovered(
+        &self,
+        generation: u64,
+        clients: Vec<ThreadSafeDNSClient>,
+    ) -> bool {
         let mut inner = self.inner.lock().await;
+        let current = inner.generation == generation;
+        if current {
+            inner.clients = clients;
+            inner.discoveries += 1;
+        }
+        current
+    }
+
+    /// The interface as it is now.
+    fn interface(&self) -> io::Result<OutboundInterface> {
+        get_interface_by_name(&self.iface).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("can not find interface: {}", self.iface),
+            )
+        })
+    }
+
+    /// Check if interface updated or DHCP changed and update if necessary.
+    /// The cached servers are taken with the decision, so a reset in between
+    /// cannot leave a valid lease without servers.
+    async fn check_lease(&self) -> io::Result<Lease> {
+        let mut inner = self.inner.lock().await;
+        let expired = Lease::Expired {
+            generation: inner.generation,
+            discoveries: inner.discoveries,
+        };
         if inner.clients.is_empty() {
-            return Ok(true);
+            return Ok(expired);
         }
 
         if Instant::now() < inner.iface_expires_at {
-            return Ok(false);
+            return Ok(Lease::Valid(inner.clients.clone()));
         }
 
         inner.iface_expires_at = Instant::now().add(IFACE_TTL);
 
-        let iface = &self.iface;
+        let iface = &self.interface()?;
 
         let addr = iface.addr_v4.ok_or(io::Error::other(format!(
             "no address on interface: {:?}",
@@ -144,7 +225,7 @@ impl DhcpClient {
                     self.iface
                 )))?
         {
-            Ok(false)
+            Ok(Lease::Valid(inner.clients.clone()))
         } else {
             inner.dns_expires_at = Instant::now().add(DHCP_TTL);
             inner.iface_addr = ipnet::IpNet::new(
@@ -158,25 +239,38 @@ impl DhcpClient {
                     iface.netmask_v4.expect("expect netmask parse error")
                 ))
             })?;
-            Ok(true)
+            Ok(expired)
         }
     }
 }
 
-async fn listen_dhcp_client(iface: &OutboundInterface) -> io::Result<UdpSocket> {
-    let listen_addr = match env::consts::OS {
-        "linux" => "255.255.255.255:68",
-        _ => "0.0.0.0:68",
-    };
+enum Lease {
+    /// The servers discovered before, still current.
+    Valid(Vec<ThreadSafeDNSClient>),
+    /// Ask DHCP again; `generation` is the reset count when this was decided.
+    Expired { generation: u64, discoveries: u64 },
+}
 
-    new_udp_socket(
-        Some(listen_addr.parse().expect("must parse")),
-        Some(iface),
-        #[cfg(target_os = "linux")]
-        None,
-        None,
-    )
-    .await
+/// A socket on the DHCP client port of `iface`, shared with the system's own
+/// DHCP client.
+async fn listen_dhcp_client(iface: &OutboundInterface) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let listen: SocketAddr = if cfg!(any(target_os = "linux", target_os = "android"))
+    {
+        (Ipv4Addr::BROADCAST, 68).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 68).into()
+    };
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    socket.set_reuse_port(true)?;
+    socket.set_broadcast(true)?;
+    must_bind_socket_on_interface(&socket, iface, Domain::IPV4)?;
+    socket.bind(&listen.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
 }
 
 async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>> {
@@ -225,10 +319,17 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
 
         let get_response = async move {
             loop {
-                let (n_read, _) = r
-                    .recv_from(&mut buf)
-                    .await
-                    .expect("failed to receive DHCP offer");
+                let n_read = match r.recv_from(&mut buf).await {
+                    Ok((n, _)) => n,
+                    Err(e) => {
+                        // e.g. WSAECONNRESET on Windows after an ICMP
+                        // unreachable. The caller's 10s timeout bounds the
+                        // retries; back off a little so we don't spin.
+                        debug!("failed to receive DHCP offer: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
 
                 // fucking deep if-else hell
                 if let Ok(reply) = dhcproto::v4::Message::from_bytes(&buf[..n_read])
@@ -286,7 +387,130 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
 
 #[cfg(test)]
 mod test {
-    use crate::{app::net::get_outbound_interface, dns::dhcp::probe_dns_server};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use hickory_proto::op::Message;
+
+    use super::DhcpClient;
+    use crate::{
+        app::net::get_outbound_interface,
+        dns::{Client, dhcp::probe_dns_server},
+    };
+
+    #[derive(Debug, Default)]
+    struct Upstream(AtomicBool);
+
+    #[async_trait]
+    impl Client for Upstream {
+        fn id(&self) -> String {
+            "upstream".into()
+        }
+
+        async fn exchange(&self, _: &Message) -> anyhow::Result<Message> {
+            unreachable!()
+        }
+
+        async fn reset(&self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_interface_is_an_error() {
+        let client =
+            DhcpClient::new("missing-clashrs-test-interface", None, None, None)
+                .await;
+        let err = client.resolve().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn reset_reaches_discovered_servers_and_forgets_them() {
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()
+            .unwrap()
+            .remove(0)
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        let upstream = Arc::new(Upstream::default());
+        client.inner.lock().await.clients = vec![upstream.clone()];
+
+        client.reset().await;
+
+        assert!(upstream.0.load(Ordering::Relaxed));
+        assert!(client.inner.lock().await.clients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_valid_lease_comes_with_its_servers() {
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()
+            .unwrap()
+            .remove(0)
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        {
+            let mut inner = client.inner.lock().await;
+            inner.clients = vec![Arc::new(Upstream::default())];
+            inner.iface_expires_at = std::time::Instant::now() + super::IFACE_TTL;
+        }
+        // Reset after the decision: the servers taken with it stay usable.
+        let lease = client.check_lease().await.unwrap();
+        client.reset().await;
+        assert!(matches!(lease, super::Lease::Valid(clients) if clients.len() == 1));
+        assert!(matches!(
+            client.check_lease().await.unwrap(),
+            super::Lease::Expired { generation: 1, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn waiting_caller_reuses_servers_discovered_meanwhile() {
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()
+            .unwrap()
+            .remove(0)
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        let upstream: crate::dns::ThreadSafeDNSClient =
+            Arc::new(Upstream::default());
+
+        let probing = client.probe.lock().await;
+        let mut resolve = Box::pin(client.resolve());
+        assert!(futures::poll!(&mut resolve).is_pending());
+        assert!(client.store_discovered(0, vec![upstream]).await);
+        drop(probing);
+        assert_eq!(resolve.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn discoveries_from_before_a_reset_are_not_kept() {
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()
+            .unwrap()
+            .remove(0)
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        let upstream: crate::dns::ThreadSafeDNSClient =
+            Arc::new(Upstream::default());
+
+        let before = client.inner.lock().await.generation;
+        client.reset().await;
+        assert!(
+            !client
+                .store_discovered(before, vec![upstream.clone()])
+                .await
+        );
+        assert!(client.inner.lock().await.clients.is_empty());
+
+        let after = client.inner.lock().await.generation;
+        assert!(client.store_discovered(after, vec![upstream]).await);
+        assert_eq!(client.inner.lock().await.clients.len(), 1);
+    }
 
     #[tokio::test]
     #[ignore = "requires DHCP server on CI"]

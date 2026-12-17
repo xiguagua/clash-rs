@@ -16,22 +16,13 @@ use futures::{Sink, Stream};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-#[cfg(all(target_os = "linux", feature = "zero_copy"))]
-use crate::app::dispatcher::TrackCopy;
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedStream, ProxyChain,
-            StatisticsManager as Manager, TrackerInfo,
-        },
-        dns::ThreadSafeDNSResolver,
-        router::RuleMatcher,
-    },
+    app::dns::ThreadSafeDNSResolver,
     proxy::{
-        AnyOutboundHandler, ConnectorType, DialWithConnector, GroupProxyAPIResponse,
-        OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyStream,
-        datagram::UdpPacket, utils::RemoteConnector,
+        AnyDatagram, AnyOutboundHandler, AnyStream, ConnectedDatagram,
+        ConnectedStream, ConnectorType, DialWithConnector, OutboundHandler,
+        OutboundType, PlainProxyAPIResponse, ProxyStream, datagram::UdpPacket,
+        group::GroupProxyAPIResponse, utils::RemoteConnector,
     },
     session::Session,
 };
@@ -526,31 +517,34 @@ pub struct RateLimitedOutboundHandler {
 }
 
 impl RateLimitedOutboundHandler {
-    fn wrap_stream(&self, stream: BoxedInstrumentedStream) -> BoxedInstrumentedStream {
+    fn wrap_stream(&self, mut conn: ConnectedStream) -> ConnectedStream {
         // Avoid charging the same shared bucket twice when nested handlers reuse
         // a rate-limit-group.
-        if stream.rate_limit_bucket_count(self.bucket.id()) > 0 {
-            return stream;
+        let bucket_id = self.bucket.id();
+        if conn.has_rate_limit_bucket(bucket_id) {
+            return conn;
         }
-        Box::new(RateLimitedStream::with_threshold(
-            stream,
+        conn.record_rate_limit_bucket(bucket_id);
+        conn.io = Box::new(RateLimitedStream::with_threshold(
+            conn.io,
             self.bucket.clone(),
             self.threshold,
-        ))
+        ));
+        conn
     }
 
-    fn wrap_datagram(
-        &self,
-        dgram: BoxedInstrumentedDatagram,
-    ) -> BoxedInstrumentedDatagram {
-        if dgram.rate_limit_bucket_count(self.bucket.id()) > 0 {
-            return dgram;
+    fn wrap_datagram(&self, mut conn: ConnectedDatagram) -> ConnectedDatagram {
+        let bucket_id = self.bucket.id();
+        if conn.has_rate_limit_bucket(bucket_id) {
+            return conn;
         }
-        Box::new(RateLimitedDatagram::with_threshold(
-            dgram,
+        conn.record_rate_limit_bucket(bucket_id);
+        conn.io = Box::new(RateLimitedDatagram::with_threshold(
+            conn.io,
             self.bucket.clone(),
             self.threshold,
-        ))
+        ));
+        conn
     }
 
     fn check_quic_policy(&self, sess: &Session) -> io::Result<()> {
@@ -593,11 +587,15 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         self.inner.support_udp().await
     }
 
+    fn single_udp_destination(&self) -> bool {
+        self.inner.single_udp_destination()
+    }
+
     async fn connect_stream(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let stream = self.inner.connect_stream(sess, resolver).await?;
         Ok(self.wrap_stream(stream))
     }
@@ -606,7 +604,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         self.check_quic_policy(sess)?;
         let dgram = self.inner.connect_datagram(sess, resolver).await?;
         Ok(self.wrap_datagram(dgram))
@@ -621,7 +619,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let stream = self
             .inner
             .connect_stream_with_connector(sess, resolver, connector)
@@ -634,7 +632,7 @@ impl OutboundHandler for RateLimitedOutboundHandler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         self.check_quic_policy(sess)?;
         let dgram = self
             .inner
@@ -699,10 +697,10 @@ impl ReusableSleep {
 }
 
 /// Stream wrapper that throttles `AsyncRead::poll_read` using a `SharedTokenBucket`
-/// once per-flow bytes exceed `threshold`, while forwarding `AsyncWrite`,
-/// `ProxyStream`, and `InstrumentedStream`.
+/// once per-flow bytes exceed `threshold`, while forwarding `AsyncWrite` and
+/// `ProxyStream` (intentionally omitting `underlying_socket()`).
 struct RateLimitedStream {
-    inner: BoxedInstrumentedStream,
+    inner: AnyStream,
     bucket: Arc<SharedTokenBucket>,
     flow_id: u64,
     sleep: ReusableSleep,
@@ -712,12 +710,12 @@ struct RateLimitedStream {
 
 impl RateLimitedStream {
     #[cfg(test)]
-    fn new(inner: BoxedInstrumentedStream, bucket: Arc<SharedTokenBucket>) -> Self {
+    fn new(inner: AnyStream, bucket: Arc<SharedTokenBucket>) -> Self {
         Self::with_threshold(inner, bucket, 0)
     }
 
     fn with_threshold(
-        inner: BoxedInstrumentedStream,
+        inner: AnyStream,
         bucket: Arc<SharedTokenBucket>,
         threshold: u64,
     ) -> Self {
@@ -844,50 +842,11 @@ impl ProxyStream for RateLimitedStream {
     // splice cannot bypass `AsyncRead::poll_read` rate limiting.
 }
 
-#[async_trait]
-impl InstrumentedStream for RateLimitedStream {
-    fn chain(&self) -> &ProxyChain {
-        self.inner.chain()
-    }
-
-    async fn append_to_chain(&self, name: &str) {
-        self.inner.append_to_chain(name).await;
-    }
-
-    async fn install_tracking(
-        &mut self,
-        manager: Arc<Manager>,
-        sess: Session,
-        rule: Option<&dyn RuleMatcher>,
-    ) {
-        self.inner.install_tracking(manager, sess, rule).await;
-    }
-
-    fn tracker_info(&self) -> Option<Arc<TrackerInfo>> {
-        self.inner.tracker_info()
-    }
-
-    fn rate_limit_bucket_count(&self, bucket_id: usize) -> usize {
-        usize::from(self.bucket.id() == bucket_id)
-            + self.inner.rate_limit_bucket_count(bucket_id)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn trackers(
-        &self,
-    ) -> Option<(
-        Arc<dyn TrackCopy + Send + Sync>,
-        Arc<dyn TrackCopy + Send + Sync>,
-    )> {
-        self.inner.trackers()
-    }
-}
-
 /// Datagram wrapper that throttles inbound UDP packets (`Stream::poll_next`)
 /// using a `SharedTokenBucket` with local credit batching and CoDel-style AQM
 /// once per-flow bytes exceed `threshold`.
 struct RateLimitedDatagram {
-    inner: BoxedInstrumentedDatagram,
+    inner: AnyDatagram,
     bucket: Arc<SharedTokenBucket>,
     flow_id: u64,
     sleep: ReusableSleep,
@@ -902,7 +861,7 @@ struct RateLimitedDatagram {
 
 impl RateLimitedDatagram {
     fn with_threshold(
-        inner: BoxedInstrumentedDatagram,
+        inner: AnyDatagram,
         bucket: Arc<SharedTokenBucket>,
         threshold: u64,
     ) -> Self {
@@ -1072,35 +1031,6 @@ impl Sink<UdpPacket> for RateLimitedDatagram {
     }
 }
 
-#[async_trait]
-impl InstrumentedDatagram for RateLimitedDatagram {
-    fn chain(&self) -> &ProxyChain {
-        self.inner.chain()
-    }
-
-    async fn append_to_chain(&self, name: &str) {
-        self.inner.append_to_chain(name).await;
-    }
-
-    async fn install_tracking(
-        &mut self,
-        manager: Arc<Manager>,
-        sess: Session,
-        rule: Option<&dyn RuleMatcher>,
-    ) {
-        self.inner.install_tracking(manager, sess, rule).await;
-    }
-
-    fn tracker_info(&self) -> Option<Arc<TrackerInfo>> {
-        self.inner.tracker_info()
-    }
-
-    fn rate_limit_bucket_count(&self, bucket_id: usize) -> usize {
-        usize::from(self.bucket.id() == bucket_id)
-            + self.inner.rate_limit_bucket_count(bucket_id)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,12 +1156,7 @@ mod tests {
 
         let bucket = Arc::new(SharedTokenBucket::new(200_000));
         let (mut writer, reader) = tokio::io::duplex(16 * 1024);
-        let mut stream = RateLimitedStream::new(
-            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                reader,
-            )),
-            bucket.clone(),
-        );
+        let mut stream = RateLimitedStream::new(Box::new(reader), bucket.clone());
 
         // 1. Poll::Pending refunds the entire reserved budget.
         {
@@ -1320,14 +1245,8 @@ mod tests {
             let _ = w2.shutdown().await;
         });
 
-        let mut s1 = RateLimitedStream::new(
-            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(r1)),
-            bucket.clone(),
-        );
-        let mut s2 = RateLimitedStream::new(
-            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(r2)),
-            bucket,
-        );
+        let mut s1 = RateLimitedStream::new(Box::new(r1), bucket.clone());
+        let mut s2 = RateLimitedStream::new(Box::new(r2), bucket);
 
         let start = tokio::time::Instant::now();
         let t1 = tokio::spawn(async move {
@@ -1377,7 +1296,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_rate_limited_copy_avoids_tiny_read_spin() {
-        use crate::common::io::copy_bidirectional;
+        use crate::app::dispatcher::relay::copy_buf_bidirectional_with_timeout;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         struct CountingReader {
@@ -1481,21 +1400,18 @@ mod tests {
             polls: polls.clone(),
             tiny_reads: tiny_reads.clone(),
         };
-        let rhs: BoxedInstrumentedStream = Box::new(RateLimitedStream::new(
-            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                reader,
-            )),
-            bucket,
-        ));
-        let lhs: Box<dyn ProxyStream> = Box::new(SinkWriter { work_us: 10 });
+        let mut rhs: AnyStream =
+            Box::new(RateLimitedStream::new(Box::new(reader), bucket));
+        let mut lhs: AnyStream = Box::new(SinkWriter { work_us: 10 });
 
         let start = std::time::Instant::now();
-        let (_, down) = copy_bidirectional(
-            lhs,
-            rhs,
+        let (_, down) = copy_buf_bidirectional_with_timeout(
+            &mut lhs,
+            &mut rhs,
             64 * 1024,
             Duration::from_secs(10),
             Duration::from_secs(10),
+            None,
         )
         .await
         .unwrap();
@@ -1581,9 +1497,7 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(64 * 1024);
         let threshold = 16 * 1024u64;
         let mut stream = RateLimitedStream::with_threshold(
-            Box::new(crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                reader,
-            )),
+            Box::new(reader),
             bucket.clone(),
             threshold,
         );
@@ -1631,16 +1545,13 @@ mod tests {
         mock.expect_name().return_const("select.Youtube".to_owned());
         mock.expect_connect_stream().returning(|_, _| {
             let (_, reader) = tokio::io::duplex(1024);
-            Ok(Box::new(
-                crate::app::dispatcher::InstrumentedStreamWrapper::new(reader),
-            ))
+            Ok(ConnectedStream::new(Box::new(reader), "select.Youtube"))
         });
         mock.expect_connect_datagram().returning(|_, _| {
             let (_tx, rx) = tokio::sync::mpsc::channel(4);
-            Ok(Box::new(
-                crate::app::dispatcher::InstrumentedDatagramWrapper::new(
-                    MockChannelDatagram { rx },
-                ),
+            Ok(ConnectedDatagram::new(
+                Box::new(MockChannelDatagram { rx }),
+                "select.Youtube",
             ))
         });
 
@@ -1690,16 +1601,13 @@ mod tests {
         mock.expect_name().return_const("node-a".to_owned());
         mock.expect_connect_stream().returning(|_, _| {
             let (_, reader) = tokio::io::duplex(1024);
-            Ok(Box::new(
-                crate::app::dispatcher::InstrumentedStreamWrapper::new(reader),
-            ))
+            Ok(ConnectedStream::new(Box::new(reader), "node-a"))
         });
         mock.expect_connect_datagram().returning(|_, _| {
             let (_tx, rx) = tokio::sync::mpsc::channel(4);
-            Ok(Box::new(
-                crate::app::dispatcher::InstrumentedDatagramWrapper::new(
-                    MockChannelDatagram { rx },
-                ),
+            Ok(ConnectedDatagram::new(
+                Box::new(MockChannelDatagram { rx }),
+                "node-a",
             ))
         });
 
@@ -1785,11 +1693,7 @@ mod tests {
             let b = bucket.clone();
             handles.push(tokio::spawn(async move {
                 let mut s = RateLimitedStream::new(
-                    Box::new(
-                        crate::app::dispatcher::InstrumentedStreamWrapper::new(
-                            FixedReader(100 * 1024),
-                        ),
-                    ),
+                    Box::new(FixedReader(100 * 1024)),
                     b,
                 );
                 let start = tokio::time::Instant::now();
@@ -1825,9 +1729,7 @@ mod tests {
         let bucket = Arc::new(SharedTokenBucket::new(500_000)); // 4 Mbps
         let (tx, rx) = tokio::sync::mpsc::channel::<UdpPacket>(512);
         let mut dgram = RateLimitedDatagram::with_threshold(
-            Box::new(crate::app::dispatcher::InstrumentedDatagramWrapper::new(
-                MockChannelDatagram { rx },
-            )),
+            Box::new(MockChannelDatagram { rx }),
             bucket.clone(),
             12 * 1024,
         );

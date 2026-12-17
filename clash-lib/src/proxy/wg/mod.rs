@@ -1,4 +1,5 @@
-use self::{keys::KeyBytes, wireguard::Config};
+pub use self::keys::KeyBytes;
+use self::wireguard::Config;
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
     OutboundType, PlainProxyAPIResponse, utils::RemoteConnector,
@@ -6,15 +7,15 @@ use super::{
 use crate::{
     Error,
     app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
+        net::{OutboundInterface, same_binding},
     },
-    common::errors::{map_io_error, new_io_error},
+    common::{
+        errors::{map_io_error, new_io_error},
+        io::Guarded,
+    },
     impl_default_connector,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
 };
 use async_trait::async_trait;
@@ -28,7 +29,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 mod device;
 mod events;
@@ -44,9 +45,9 @@ pub struct HandlerOptions {
     pub port: u16,
     pub ip: Ipv4Addr,
     pub ipv6: Option<Ipv6Addr>,
-    pub private_key: String,
-    pub public_key: String,
-    pub pre_shared_key: Option<String>,
+    pub private_key: KeyBytes,
+    pub public_key: KeyBytes,
+    pub pre_shared_key: Option<KeyBytes>,
     pub remote_dns_resolve: bool,
     pub dns: Option<Vec<String>>,
     pub mtu: Option<u16>,
@@ -56,18 +57,38 @@ pub struct HandlerOptions {
 }
 
 struct Inner {
+    dialer_chain: Vec<String>,
     device_manager: Arc<device::DeviceManager>,
-    #[allow(unused)]
     wg_handle: tokio::task::JoinHandle<()>,
-    #[allow(unused)]
     device_manager_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Inner {
+    /// False once the tunnel tasks ended, e.g. after the endpoint socket
+    /// closed.
+    fn is_alive(&self) -> bool {
+        !self.wg_handle.is_finished() && !self.device_manager_handle.is_finished()
+    }
+
+    fn stop(&self) {
+        self.wg_handle.abort();
+        self.device_manager_handle.abort();
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 pub struct Handler {
     opts: HandlerOptions,
-    inner: OnceCell<Inner>,
+    /// The tunnel and the interface it was built for. The server keeps one
+    /// endpoint per peer key, so two tunnels would steal each other's replies.
+    inner: Mutex<Option<(Arc<Inner>, Option<OutboundInterface>)>>,
 
-    connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
+    connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -84,141 +105,148 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            inner: OnceCell::new(),
+            inner: Mutex::new(None),
 
             connector: Default::default(),
         }
     }
 
-    /// this is a one time initialization, however in theory sess.so_mark
-    /// and sess.iface should be all the same
-    /// ideally we move the so_mark and iface to a global context
+    /// The tunnel, made again when the session needs another binding.
     async fn initialize_inner(
         &self,
         resolver: ThreadSafeDNSResolver,
         sess: &Session,
-    ) -> Result<&Inner, Error> {
-        self.inner
-            .get_or_try_init(|| async {
-                let recv_pair = tokio::sync::mpsc::channel(1024);
-                let send_pair = tokio::sync::mpsc::channel(1024);
-                let server_ip = resolver
-                    .resolve(&self.opts.server, false)
-                    .await
-                    .map_err(map_io_error)?
-                    .ok_or(new_io_error(
-                        format!("invalid remote server: {}", self.opts.server)
-                            .as_str(),
-                    ))?;
-                let allowed_ips = self
-                    .opts
-                    .allowed_ips
-                    .as_ref()
-                    .map(|ips| {
-                        ips.iter()
-                            .map(|ip| {
-                                ip.parse::<IpNet>().map_err(|e| {
-                                    new_io_error(
-                                        format!("invalid allowed ip: {e}").as_str(),
-                                    )
-                                })
-                            })
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
+    ) -> Result<Arc<Inner>, Error> {
+        let mut current = self.inner.lock().await;
+        if let Some((inner, iface)) = current.as_ref()
+            && same_binding(iface.as_ref(), sess.iface.as_ref())
+            && inner.is_alive()
+        {
+            return Ok(inner.clone());
+        }
+        // Dialers that form a loop may wait for this lock.
+        let inner = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.build_inner(resolver, sess),
+        )
+        .await
+        .map_err(|_| new_io_error("timed out setting up the wireguard tunnel"))?;
+        let inner = Arc::new(inner?);
+        if let Some((old, _)) = current.replace((inner.clone(), sess.iface.clone()))
+        {
+            // Its sockets end with it: only one tunnel can be live.
+            old.stop();
+            // Not tied to this caller, which may be cancelled.
+            let old_devices = old.device_manager.clone();
+            tokio::spawn(async move { old_devices.close().await });
+        }
+        Ok(inner)
+    }
 
-                let wg = wireguard::WireguardTunnel::new(
-                    Config {
-                        private_key: self
-                            .opts
-                            .private_key
-                            .parse::<KeyBytes>()
-                            .unwrap()
-                            .0
-                            .into(),
-                        endpoint_public_key: self
-                            .opts
-                            .public_key
-                            .parse::<KeyBytes>()
-                            .unwrap()
-                            .0
-                            .into(),
-                        pre_shared_key: self
-                            .opts
-                            .pre_shared_key
-                            .as_ref()
-                            .map(|s| s.parse::<KeyBytes>().unwrap().0.into()),
-                        remote_endpoint: (server_ip, self.opts.port).into(),
-                        source_peer_ip: self.opts.ip,
-                        source_peer_ipv6: self.opts.ipv6,
-                        keepalive_seconds: Some(10),
-                        allowed_ips,
-                        reserved_bits: match &self.opts.reserved_bits {
-                            Some(bits) if bits.len() >= 3 => {
-                                [bits[0], bits[1], bits[2]]
-                            }
-                            _ => [0, 0, 0],
-                        },
-                    },
-                    recv_pair.0,
-                    send_pair.1,
-                    resolver.clone(),
-                    self.connector.read().await.as_ref().cloned(),
-                    sess,
-                )
-                .await
-                .map_err(map_io_error)?;
-
-                let wg_handle = tokio::spawn(async move {
-                    wg.start_polling().await;
-                });
-
-                // use to notify the device manager to poll sockets
-                let packet_notifier = tokio::sync::mpsc::channel(1024);
-
-                let device = device::VirtualIpDevice::new(
-                    send_pair.0,
-                    recv_pair.1,
-                    packet_notifier.0,
-                    self.opts.mtu.unwrap_or(1420) as usize,
-                );
-
-                let device_manager = Arc::new(device::DeviceManager::new(
-                    self.opts.ip,
-                    self.opts.ipv6,
-                    resolver,
-                    if self.opts.remote_dns_resolve {
-                        self.opts
-                            .dns
-                            .as_ref()
-                            .map(|server| {
-                                server
-                                    .iter()
-                                    .map(|s| {
-                                        (s.parse::<IpAddr>().unwrap(), 53).into()
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        vec![]
-                    },
-                    packet_notifier.1,
-                ));
-
-                let device_manager_clone = device_manager.clone();
-                let device_manager_handle = tokio::spawn(async move {
-                    device_manager_clone.poll_sockets(device).await;
-                });
-
-                Ok(Inner {
-                    device_manager,
-                    wg_handle,
-                    device_manager_handle,
-                })
-            })
+    async fn build_inner(
+        &self,
+        resolver: ThreadSafeDNSResolver,
+        sess: &Session,
+    ) -> Result<Inner, Error> {
+        let recv_pair = tokio::sync::mpsc::channel(1024);
+        let send_pair = tokio::sync::mpsc::channel(1024);
+        let server_ip = proxy_server_resolver(&resolver)
+            .resolve(&self.opts.server, false)
             .await
+            .map_err(map_io_error)?
+            .ok_or(new_io_error(
+                format!("invalid remote server: {}", self.opts.server).as_str(),
+            ))?;
+        let allowed_ips = self
+            .opts
+            .allowed_ips
+            .as_ref()
+            .map(|ips| {
+                ips.iter()
+                    .map(|ip| {
+                        ip.parse::<IpNet>().map_err(|e| {
+                            new_io_error(format!("invalid allowed ip: {e}").as_str())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let connector = self.connector.get().cloned();
+        let (mut wg, rx) = wireguard::WireguardTunnel::new(
+            Config {
+                private_key: self.opts.private_key.0.into(),
+                endpoint_public_key: self.opts.public_key.0.into(),
+                pre_shared_key: self.opts.pre_shared_key.map(|key| key.0.into()),
+                remote_endpoint: (server_ip, self.opts.port).into(),
+                source_peer_ip: self.opts.ip,
+                source_peer_ipv6: self.opts.ipv6,
+                keepalive_seconds: Some(10),
+                allowed_ips,
+                reserved_bits: match &self.opts.reserved_bits {
+                    Some(bits) if bits.len() >= 3 => [bits[0], bits[1], bits[2]],
+                    _ => [0, 0, 0],
+                },
+            },
+            recv_pair.0,
+            resolver.clone(),
+            connector,
+            sess,
+        )
+        .await
+        .map_err(map_io_error)?;
+
+        let dialer_chain = std::mem::take(&mut wg.dialer_chain);
+        let wg_handle = tokio::spawn(async move {
+            wg.start_polling(rx, send_pair.1).await;
+        });
+
+        // use to notify the device manager to poll sockets
+        let packet_notifier = tokio::sync::mpsc::channel(1024);
+
+        let device = device::VirtualIpDevice::new(
+            send_pair.0,
+            recv_pair.1,
+            packet_notifier.0,
+            self.opts.mtu.unwrap_or(1420) as usize,
+        );
+
+        let device_manager = Arc::new(device::DeviceManager::new(
+            self.opts.ip,
+            self.opts.ipv6,
+            if self.opts.remote_dns_resolve {
+                self.opts
+                    .dns
+                    .as_ref()
+                    .map(|server| {
+                        // Validated when the config is loaded; skip
+                        // anything unparsable rather than panic.
+                        server
+                            .iter()
+                            .filter_map(|s| s.parse::<IpAddr>().ok())
+                            .map(|ip| (ip, 53).into())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            },
+        ));
+
+        let device_manager_clone = device_manager.clone();
+        let device_manager_handle = tokio::spawn(async move {
+            device_manager_clone
+                .poll_sockets(device, packet_notifier.1)
+                .await;
+        });
+
+        Ok(Inner {
+            dialer_chain,
+            device_manager,
+            wg_handle,
+            device_manager_handle,
+        })
     }
 }
 
@@ -245,7 +273,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let inner = self
             .initialize_inner(resolver.clone(), sess)
             .await
@@ -267,7 +295,15 @@ impl OutboundHandler for Handler {
                 .device_manager
                 .look_up_dns(
                     &sess.destination.host(),
-                    (server.parse::<IpAddr>().unwrap(), 53).into(),
+                    (
+                        server.parse::<IpAddr>().map_err(|_| {
+                            new_io_error(format!(
+                                "invalid wireguard dns server: {server}"
+                            ))
+                        })?,
+                        53,
+                    )
+                        .into(),
                 )
                 .await
                 .ok_or(new_io_error("invalid remote address"))?
@@ -282,9 +318,9 @@ impl OutboundHandler for Handler {
         let remote = (ip, sess.destination.port()).into();
 
         let socket = inner.device_manager.new_tcp_socket(remote).await;
-        let chained = InstrumentedStreamWrapper::new(socket);
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        let chain = inner.dialer_chain.clone();
+        let socket = Guarded::new(socket, inner);
+        Ok(Connected::via(Box::new(socket), self.name(), chain))
     }
 
     /// connect to remote target via UDP
@@ -292,16 +328,19 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let inner = self
-            .initialize_inner(resolver, sess)
+            .initialize_inner(resolver.clone(), sess)
             .await
             .map_err(map_io_error)?;
 
-        let socket = inner.device_manager.new_udp_socket().await;
-        let chained = InstrumentedDatagramWrapper::new(socket);
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        let chain = inner.dialer_chain.clone();
+        let socket = inner
+            .device_manager
+            .new_udp_socket(resolver)
+            .await
+            .with_guard(inner);
+        Ok(Connected::via(Box::new(socket), self.name(), chain))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -321,7 +360,7 @@ impl PlainProxyAPIResponse for Handler {
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
         m.insert(
             "public-key".to_owned(),
-            Box::new(self.opts.public_key.clone()) as _,
+            Box::new(self.opts.public_key.to_string()) as _,
         );
         m
     }
@@ -391,10 +430,16 @@ mod tests {
             port: 10002,
             ip: Ipv4Addr::new(10, 13, 13, 2),
             ipv6: None,
-            private_key: "KIlDUePHyYwzjgn18przw/ZwPioJhh2aEyhxb/dtCXI=".to_owned(),
-            public_key: "INBZyvB715sA5zatkiX8Jn3Dh5tZZboZ09x4pkr66ig=".to_owned(),
+            private_key: "KIlDUePHyYwzjgn18przw/ZwPioJhh2aEyhxb/dtCXI="
+                .parse()
+                .map_err(anyhow::Error::msg)?,
+            public_key: "INBZyvB715sA5zatkiX8Jn3Dh5tZZboZ09x4pkr66ig="
+                .parse()
+                .map_err(anyhow::Error::msg)?,
             pre_shared_key: Some(
-                "+JmZErvtDT4ZfQequxWhZSydBV+ItqUcPMHUWY1j2yc=".to_owned(),
+                "+JmZErvtDT4ZfQequxWhZSydBV+ItqUcPMHUWY1j2yc="
+                    .parse()
+                    .map_err(anyhow::Error::msg)?,
             ),
             remote_dns_resolve: false,
             dns: None,

@@ -1,7 +1,7 @@
 //! AnyTLS inbound listener — thin orchestrator.
 
+use crate::common::socket_mark::SocketMark;
 mod datagram;
-mod framing;
 mod handler;
 mod tls;
 mod user;
@@ -13,15 +13,16 @@ use crate::{
     config::internal::listener::InboundUser,
     proxy::{
         inbound::InboundHandlerTrait,
-        utils::{ToCanonical, try_create_dualstack_tcplistener},
+        utils::{AllowLan, TcpAcceptor},
     },
 };
 use async_trait::async_trait;
 use std::{net::SocketAddr, sync::Arc};
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
-use tracing::{info, warn};
+use tracing::info;
 
-use self::{handler::handle_connection, tls::build_tls_acceptor};
+use self::{handler::Inbound, tls::build_tls_acceptor};
 
 pub struct InboundOptions {
     pub addr: SocketAddr,
@@ -34,29 +35,29 @@ pub struct InboundOptions {
     /// File path or inline PEM private key (detected by `-----BEGIN`).
     /// When `None`, an ephemeral self-signed certificate is generated.
     pub private_key: Option<String>,
-    pub allow_lan: bool,
+    pub allow_lan: AllowLan,
     pub dispatcher: Arc<Dispatcher>,
-    pub fw_mark: Option<u32>,
+    pub fw_mark: Option<SocketMark>,
     /// Optional fallback address (`host:port`) for unauthenticated connections.
     pub fallback: Option<String>,
     /// Watch receiver for the live user list.
-    pub users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
+    pub users_rx: watch::Receiver<Vec<InboundUser>>,
 }
 
 pub struct AnytlsInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
-    fw_mark: Option<u32>,
+    fw_mark: Option<SocketMark>,
     tls_acceptor: TlsAcceptor,
     password: String,
     fallback: Option<String>,
-    users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
+    users_rx: watch::Receiver<Vec<InboundUser>>,
 }
 
 impl Drop for AnytlsInbound {
     fn drop(&mut self) {
-        warn!("AnyTLS inbound listener on {} stopped", self.addr);
+        info!("AnyTLS inbound listener on {} stopped", self.addr);
     }
 }
 
@@ -90,51 +91,28 @@ impl InboundHandlerTrait for AnytlsInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
-        let local_addr = listener.local_addr()?;
-        let local_ip = local_addr.ip();
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "anytls")?;
 
         let mut users_rx = self.users_rx.clone();
-        let mut user_map =
-            build_user_map(&users_rx.borrow_and_update(), &self.password);
+        let (user_map, users) = watch::channel(build_user_map(
+            &users_rx.borrow_and_update(),
+            &self.password,
+        ));
+        let inbound = Inbound {
+            acceptor: self.tls_acceptor.clone(),
+            dispatcher: self.dispatcher.clone(),
+            users,
+            fw_mark: self.fw_mark,
+            fallback: self.fallback.clone(),
+        };
 
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    let (stream, src_addr) = match result {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!("anytls inbound {}: accept error: {e}", self.addr);
-                            continue;
-                        }
-                    };
-
-                    let src_addr = src_addr.to_canonical();
-
-                    if !self.allow_lan
-                        && !local_ip.is_unspecified()
-                        && src_addr.ip() != local_ip
-                    {
-                        warn!(
-                            "anytls inbound {}: connection from {} rejected (not allowed)",
-                            self.addr, src_addr
-                        );
-                        continue;
-                    }
-
-                    let acceptor = self.tls_acceptor.clone();
-                    let dispatcher = self.dispatcher.clone();
-                    let map = Arc::clone(&user_map);
-                    let fw_mark = self.fw_mark;
-                    let fallback = self.fallback.clone();
-
-                    tokio::spawn(async move {
-                        handle_connection(
-                            stream, src_addr, acceptor, dispatcher, map, fw_mark,
-                            fallback,
-                        )
-                        .await;
-                    });
+                (stream, src_addr) = acceptor.accept() => {
+                    tokio::spawn(
+                        inbound.clone().handle_connection(stream, src_addr),
+                    );
                 }
 
                 Ok(()) = users_rx.changed() => {
@@ -144,7 +122,7 @@ impl InboundHandlerTrait for AnytlsInbound {
                         self.addr,
                         users.len()
                     );
-                    user_map = build_user_map(&users, &self.password);
+                    user_map.send_replace(build_user_map(&users, &self.password));
                 }
             }
         }

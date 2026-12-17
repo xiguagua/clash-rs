@@ -1,10 +1,11 @@
 use super::platform::must_bind_socket_on_interface;
-use crate::app::net::OutboundInterface;
+use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
 
 use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::{
@@ -23,37 +24,115 @@ const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(not(target_os = "ios"))]
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
+static TCP_KEEPALIVE_DISABLED: AtomicBool =
+    AtomicBool::new(crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE);
+
+pub(crate) fn set_tcp_keepalive_disabled(disabled: bool) {
+    TCP_KEEPALIVE_DISABLED.store(disabled, Ordering::Relaxed);
+}
+
+enum TcpSide {
+    Inbound,
+    Outbound,
+}
+
+impl TcpSide {
+    fn apply_keepalive(
+        &self,
+        socket: &socket2::Socket,
+        disabled: bool,
+    ) -> io::Result<()> {
+        if disabled {
+            // Accepted sockets may inherit SO_KEEPALIVE from their listener.
+            return socket.set_keepalive(false);
+        }
+
+        let (idle, interval, retries) = match self {
+            Self::Inbound => (TCP_KEEPALIVE_TIME, TCP_KEEPALIVE_INTERVAL, 3),
+            Self::Outbound => (
+                Duration::from_secs(30),
+                Duration::from_secs(10),
+                6,
+            ),
+        };
+        let keepalive = TcpKeepalive::new()
+            .with_time(idle)
+            .with_interval(interval);
+        #[cfg(not(target_os = "windows"))]
+        let keepalive = keepalive.with_retries(retries);
+        #[cfg(target_os = "windows")]
+        let _ = retries;
+
+        match self {
+            Self::Inbound => socket.set_tcp_keepalive(&keepalive),
+            Self::Outbound => {
+                // Keep OS defaults if tuning individual parameters fails.
+                socket.set_keepalive(true)?;
+                if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
+                    debug!("failed to configure outbound tcp keepalive: {err}");
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let sock_ref = socket2::SockRef::from(s);
-        sock_ref.set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_time(TCP_KEEPALIVE_TIME)
-                .with_interval(TCP_KEEPALIVE_INTERVAL)
-                .with_retries(3),
-        )?;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let sock_ref = socket2::SockRef::from(s);
-        sock_ref.set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_time(TCP_KEEPALIVE_TIME)
-                .with_interval(TCP_KEEPALIVE_INTERVAL),
-        )?;
-    }
+    TcpSide::Inbound.apply_keepalive(
+        &socket2::SockRef::from(s),
+        TCP_KEEPALIVE_DISABLED.load(Ordering::Relaxed),
+    )?;
     // Disable Nagle's algorithm so that small writes (e.g. HTTP response
     // headers arriving from the proxy side) are forwarded to the client
     // immediately without waiting for a full TCP segment.
     s.set_nodelay(true)
 }
 
-#[instrument(fields(endpoint = %endpoint, iface = ?iface.map(|i| &i.name)), skip(so_mark))]
+/// Only Linux routes by socket marks.
+fn mark_value(so_mark: Option<SocketMark>) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    return so_mark.map(u32::from);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = so_mark;
+        None
+    }
+}
+
+/// The interface a socket sending to `dst` must be bound to, if any.
+///
+/// A detected interface only keeps our traffic out of the TUN: it is bound
+/// only where the TUN would capture `dst`, so destinations routed elsewhere
+/// (LAN, other VPNs) keep their route. Android routes for us, and loopback
+/// is unreachable through a physical interface.
+fn binding_for(
+    iface: Option<&OutboundInterface>,
+    dst: Option<SocketAddr>,
+    protocol: socket2::Protocol,
+    so_mark: Option<SocketMark>,
+) -> Option<&OutboundInterface> {
+    let iface = iface.filter(|_| !cfg!(target_os = "android"))?;
+    match dst {
+        Some(dst) if dst.ip().is_loopback() => None,
+        Some(dst)
+            if matches!(iface, OutboundInterface::Detected(_))
+                && !crate::app::net::sys::routes_into_tun(
+                    dst,
+                    protocol,
+                    mark_value(so_mark),
+                ) =>
+        {
+            None
+        }
+        _ => Some(iface),
+    }
+}
+
+#[instrument(skip(so_mark))]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
     iface: Option<&OutboundInterface>,
-    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+    so_mark: Option<SocketMark>,
 ) -> std::io::Result<TcpStream> {
     if endpoint.ip().is_unspecified() {
         return Err(std::io::Error::new(
@@ -63,41 +142,18 @@ pub async fn new_tcp_stream(
     }
 
     // On Apple platforms, connect() can fail with EADDRNOTAVAIL (os error 49)
-    // in two scenarios:
-    //   1. TUN mode with a stale interface binding — the cached interface index
-    //      no longer exists after a network change.
-    //   2. Network transition (Wi-Fi ↔ cellular, VPN connect/disconnect) — the
-    //      OS routing table is temporarily inconsistent and can't assign a
-    //      source address, even without explicit interface binding.
-    // In both cases a short retry after the OS has settled resolves it.
-    let mut current_iface = iface;
+    // during network transitions or when bound to a stale interface index.
+    let family = socket2::Domain::for_address(endpoint);
+    let mut current_iface =
+        binding_for(iface, Some(endpoint), socket2::Protocol::TCP, so_mark);
     for attempt in 0..2 {
-        let (socket, family) = match endpoint {
-            SocketAddr::V4(_) => (
-                socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::STREAM,
-                    None,
-                )?,
-                socket2::Domain::IPV4,
-            ),
-            SocketAddr::V6(_) => (
-                socket2::Socket::new(
-                    socket2::Domain::IPV6,
-                    socket2::Type::STREAM,
-                    None,
-                )?,
-                socket2::Domain::IPV6,
-            ),
-        };
+        let socket = socket2::Socket::new(family, socket2::Type::STREAM, None)?;
+        debug!("created tcp socket");
 
-        if !cfg!(target_os = "android")
-            && let Some(iface) = current_iface
-            && !endpoint.ip().is_loopback()
-        {
+        if let Some(iface) = current_iface {
             match must_bind_socket_on_interface(&socket, iface, family) {
                 Ok(()) => {
-                    trace!("tcp socket bound to interface {}", iface.name);
+                    trace!("tcp socket bound to interface: {socket:?}");
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
                     warn!(
@@ -112,19 +168,19 @@ pub async fn new_tcp_stream(
             }
         }
 
-        #[cfg(not(target_os = "android"))]
-        #[cfg(target_os = "linux")]
-        if let Some(so_mark) = so_mark {
-            socket.set_mark(so_mark)?;
+        if let Some(mark) = so_mark {
+            mark.apply_to(&socket)?;
         }
 
-        socket.set_keepalive(true)?;
+        TcpSide::Outbound.apply_keepalive(
+            &socket,
+            TCP_KEEPALIVE_DISABLED.load(Ordering::Relaxed),
+        )?;
         socket.set_tcp_nodelay(true)?;
         socket.set_nonblocking(true)?;
 
         let connect_fut =
             TcpSocket::from_std_stream(socket.into()).connect(endpoint);
-
         match timeout(Duration::from_secs(10), connect_fut).await {
             Ok(Ok(stream)) => {
                 if attempt > 0 {
@@ -133,7 +189,6 @@ pub async fn new_tcp_stream(
                         endpoint,
                         attempt + 1,
                         current_iface
-                            .as_ref()
                             .map(|i| format!(" using interface {}", i.name))
                             .unwrap_or_default()
                     );
@@ -147,12 +202,9 @@ pub async fn new_tcp_stream(
                          network may be transitioning, retrying in 100ms",
                         endpoint,
                         current_iface
-                            .as_ref()
                             .map(|i| format!(" using interface {}", i.name))
                             .unwrap_or_default()
                     );
-                    // Give the OS a moment to settle the routing table after
-                    // a network change (Wi-Fi ↔ cellular, VPN disconnect, etc.)
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     current_iface = None;
                     continue;
@@ -161,7 +213,6 @@ pub async fn new_tcp_stream(
                     "connect to {} failed with EADDRNOTAVAIL (attempt 2/2){}, giving up",
                     endpoint,
                     current_iface
-                        .as_ref()
                         .map(|i| format!(" using interface {}", i.name))
                         .unwrap_or_default()
                 );
@@ -174,7 +225,7 @@ pub async fn new_tcp_stream(
                     elapsed,
                 ));
             }
-        };
+        }
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AddrNotAvailable,
@@ -248,33 +299,21 @@ pub fn sort_addrs_happy_eyeballs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 pub async fn new_tcp_stream_happy_eyeballs(
     endpoints: &[SocketAddr],
     iface: Option<&OutboundInterface>,
-    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+    so_mark: Option<SocketMark>,
 ) -> std::io::Result<TcpStream> {
     if endpoints.is_empty() {
         return Err(std::io::Error::other("no destination address provided"));
     }
     if endpoints.len() == 1 {
-        return new_tcp_stream(
-            endpoints[0],
-            iface,
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await;
+        return new_tcp_stream(endpoints[0], iface, so_mark).await;
     }
 
     async fn connect_candidate(
         addr: SocketAddr,
         iface: Option<OutboundInterface>,
-        #[cfg(target_os = "linux")] so_mark: Option<u32>,
+        so_mark: Option<SocketMark>,
     ) -> (std::io::Result<TcpStream>, SocketAddr) {
-        let res = new_tcp_stream(
-            addr,
-            iface.as_ref(),
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await;
+        let res = new_tcp_stream(addr, iface.as_ref(), so_mark).await;
         (res, addr)
     }
 
@@ -286,12 +325,7 @@ pub async fn new_tcp_stream_happy_eyeballs(
     // Start dialing the first candidate immediately
     let first_addr = sorted[candidate_idx];
     candidate_idx += 1;
-    in_flight.push(connect_candidate(
-        first_addr,
-        iface.cloned(),
-        #[cfg(target_os = "linux")]
-        so_mark,
-    ));
+    in_flight.push(connect_candidate(first_addr, iface.cloned(), so_mark));
 
     let mut delay_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
 
@@ -314,7 +348,6 @@ pub async fn new_tcp_stream_happy_eyeballs(
                             in_flight.push(connect_candidate(
                                 next_addr,
                                 iface.cloned(),
-                                #[cfg(target_os = "linux")]
                                 so_mark,
                             ));
                             delay_timer = if candidate_idx < sorted.len() {
@@ -344,7 +377,6 @@ pub async fn new_tcp_stream_happy_eyeballs(
                 in_flight.push(connect_candidate(
                     next_addr,
                     iface.cloned(),
-                    #[cfg(target_os = "linux")]
                     so_mark,
                 ));
                 delay_timer = if candidate_idx < sorted.len() {
@@ -360,20 +392,18 @@ pub async fn new_tcp_stream_happy_eyeballs(
         .unwrap_or_else(|| std::io::Error::other("all connection attempts failed")))
 }
 
-#[instrument(skip(so_mark))]
-pub fn new_std_udp_socket(
+/// Synchronous core of [`new_udp_socket`], for callers that cannot await
+pub fn new_udp_socket_blocking(
     src: Option<SocketAddr>,
     iface: Option<&OutboundInterface>,
-    #[cfg(target_os = "linux")] so_mark: Option<u32>,
-    // Optional family hint for the socket.
-    // If not provided, the family will be determined based on the source
-    // address or interface.
+    so_mark: Option<SocketMark>,
     family_hint: Option<std::net::SocketAddr>,
 ) -> std::io::Result<std::net::UdpSocket> {
     // Determine the socket family based on the source address or interface
     // logic:
     // - If family_hint is provided, use it.
-    // - If src is provided and is IPv6, use IPv6.
+    // - Use the explicit source family on Windows and Android, or IPv6 for an
+    //   IPv6 source.
     // - If iface is provided and is IPv6, use IPv6.
     // - Otherwise, default to IPv4.
     let (socket, family) = match (family_hint, src, iface) {
@@ -384,12 +414,22 @@ pub fn new_std_udp_socket(
                 domain,
             )
         }
-        (None, Some(src), _) if src.is_ipv6() => (
-            try_create_dualstack_socket(src, socket2::Type::DGRAM)?.0,
-            socket2::Domain::IPV6,
-        ),
+        (None, Some(src), _)
+            if src.is_ipv6() || cfg!(any(windows, target_os = "android")) =>
+        {
+            (
+                try_create_dualstack_socket(src, socket2::Type::DGRAM)?.0,
+                socket2::Domain::for_address(src),
+            )
+        }
+        // Dual-stack: the destination may still be IPv4, and Windows makes
+        // IPv6 sockets IPv6-only by default.
         (None, _, Some(iface)) if iface.addr_v6.is_some() => (
-            socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?,
+            try_create_dualstack_socket(
+                (Ipv6Addr::UNSPECIFIED, 0).into(),
+                socket2::Type::DGRAM,
+            )?
+            .0,
             socket2::Domain::IPV6,
         ),
         _ => (
@@ -399,73 +439,47 @@ pub fn new_std_udp_socket(
     };
     debug!("created udp socket");
 
-    if !cfg!(target_os = "android") {
-        // Skip interface binding for loopback destinations — binding a socket
-        // to an outbound interface prevents reaching localhost addresses.
-        let dst_is_loopback =
-            family_hint.map(|a| a.ip().is_loopback()).unwrap_or(false);
-        match (src, iface) {
-            (_, Some(iface)) if !dst_is_loopback => {
-                match must_bind_socket_on_interface(&socket, iface, family) {
-                    Ok(()) => {
-                        trace!(iface = ?iface, "udp socket bound: {socket:?}");
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
-                        // Stale interface index on Apple — fall back to OS
-                        // default route. The socket remains unbound and
-                        // connects via the system routing table.
-                        warn!(
-                            "bind to stale interface {} (index {}) for UDP failed: {e}, \
-                             falling back to default route",
-                            iface.name, iface.index
-                        );
-                    }
-                    Err(e) => {
-                        error!(
-                            "failed to bind socket to interface {}: {e}",
-                            iface.name
-                        );
-                        return Err(e);
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                if let Some(addr) = src {
-                    socket.bind(&socket2::SockAddr::from(addr))?;
-                }
+    let mut bind_iface =
+        binding_for(iface, family_hint, socket2::Protocol::UDP, so_mark);
+    if let Some(iface) = bind_iface {
+        match must_bind_socket_on_interface(&socket, iface, family) {
+            Ok(()) => {
+                trace!(iface = ?iface, "udp socket bound: {socket:?}");
             }
-            (Some(src), _) => {
-                // Either no interface, or destination is loopback (skip iface
-                // binding so localhost is reachable).
-                socket.bind(&src.into())?;
-                trace!(src = ?src, "udp socket bound: {socket:?}");
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                warn!(
+                    "bind to stale interface {} (index {}) for UDP failed: {e}, \
+                     falling back to default route",
+                    iface.name, iface.index
+                );
+                bind_iface = None;
             }
-            (None, _) => {
-                // On Windows, UDP sockets must be bound to get a valid
-                // local_addr which is required for some
-                // operations (e.g., quinn/QUIC)
-                #[cfg(target_os = "windows")]
-                {
-                    let bind_addr = match family {
-                        socket2::Domain::IPV4 => {
-                            "0.0.0.0:0".parse::<SocketAddr>().unwrap()
-                        }
-                        socket2::Domain::IPV6 => {
-                            "[::]:0".parse::<SocketAddr>().unwrap()
-                        }
-                        _ => "0.0.0.0:0".parse::<SocketAddr>().unwrap(),
-                    };
-                    socket.bind(&socket2::SockAddr::from(bind_addr))?;
-                    trace!(addr = ?bind_addr, "udp socket bound to default address on Windows: {socket:?}");
-                }
-                #[cfg(not(target_os = "windows"))]
-                trace!("udp socket not bound to any specific address: {socket:?}");
+            Err(error) => {
+                error!("failed to bind socket to interface: {error}");
+                return Err(error);
             }
         }
     }
 
-    #[cfg(target_os = "linux")]
-    if let Some(so_mark) = so_mark {
-        socket.set_mark(so_mark)?;
+    // Winsock interface options do not assign a local port. QUIC needs a
+    // usable local address even when no specific source was requested.
+    #[cfg(windows)]
+    let bind_addr = Some(src.unwrap_or_else(|| {
+        if family == socket2::Domain::IPV6 {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        }
+    }));
+    #[cfg(not(windows))]
+    let bind_addr = src.filter(|_| bind_iface.is_none());
+    if let Some(addr) = bind_addr {
+        socket.bind(&addr.into())?;
+        trace!(?addr, "udp socket bound: {socket:?}");
+    }
+
+    if let Some(mark) = so_mark {
+        mark.apply_to(&socket)?;
     }
 
     socket.set_broadcast(true)?;
@@ -478,19 +492,13 @@ pub fn new_std_udp_socket(
 pub async fn new_udp_socket(
     src: Option<SocketAddr>,
     iface: Option<&OutboundInterface>,
-    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+    so_mark: Option<SocketMark>,
     // Optional family hint for the socket.
     // If not provided, the family will be determined based on the source
     // address or interface.
     family_hint: Option<std::net::SocketAddr>,
 ) -> std::io::Result<UdpSocket> {
-    let std_socket = new_std_udp_socket(
-        src,
-        iface,
-        #[cfg(target_os = "linux")]
-        so_mark,
-        family_hint,
-    )?;
+    let std_socket = new_udp_socket_blocking(src, iface, so_mark, family_hint)?;
     UdpSocket::from_std(std_socket)
 }
 
@@ -513,11 +521,7 @@ pub fn try_create_dualstack_socket(
     addr: SocketAddr,
     tcp_or_udp: socket2::Type,
 ) -> std::io::Result<(socket2::Socket, bool)> {
-    let domain = if addr.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
-        socket2::Domain::IPV6
-    };
+    let domain = socket2::Domain::for_address(addr);
     let mut dualstack = false;
     let socket = socket2::Socket::new(domain, tcp_or_udp, None)?;
     if addr.is_ipv6() && addr.ip().is_unspecified() {
@@ -540,7 +544,7 @@ pub fn try_create_dualstack_socket(
 /// different address families (e.g. in the DIRECT handler).
 pub fn new_dual_stack_udp_socket(
     iface: Option<&OutboundInterface>,
-    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+    so_mark: Option<SocketMark>,
 ) -> std::io::Result<UdpSocket> {
     let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
     let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
@@ -581,9 +585,8 @@ pub fn new_dual_stack_udp_socket(
     // platforms — required on Windows to avoid WSAEINVAL (10022) from sendto.
     socket.bind(&bind_addr.into())?;
 
-    #[cfg(target_os = "linux")]
-    if let Some(so_mark) = so_mark {
-        socket.set_mark(so_mark)?;
+    if let Some(mark) = so_mark {
+        mark.apply_to(&socket)?;
     }
 
     socket.set_broadcast(true)?;
@@ -612,6 +615,162 @@ mod tests {
     use super::*;
     use std::{net::SocketAddrV6, time::Duration};
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_udp_interface_gets_local_port_before_io() -> io::Result<()> {
+        let iface = find_loopback_iface().expect("missing loopback interface");
+        for (hint, loopback) in [
+            ("192.0.2.1:443", SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            (
+                "[2001:db8::1]:443",
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+            ),
+        ] {
+            // A non-loopback hint selects the interface-binding path.
+            let socket = new_udp_socket(
+                None,
+                Some(&iface),
+                None,
+                Some(hint.parse().unwrap()),
+            )
+            .await?;
+            let local = socket.local_addr()?;
+            assert_eq!(local.is_ipv4(), loopback.is_ipv4());
+            assert!(local.ip().is_unspecified());
+            assert_ne!(local.port(), 0);
+
+            let peer = UdpSocket::bind(loopback).await?;
+            peer.send_to(b"ping", SocketAddr::new(loopback.ip(), local.port()))
+                .await?;
+            let mut buf = [0; 4];
+            let (n, from) =
+                timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+                    .await??;
+            assert_eq!(&buf[..n], b"ping");
+            assert_eq!(from, peer.local_addr()?);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    #[tokio::test]
+    async fn android_udp_binds_explicit_source() -> io::Result<()> {
+        let iface = find_loopback_iface().expect("missing loopback interface");
+        for src in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+        ] {
+            for iface in [None, Some(&iface)] {
+                let socket = new_udp_socket(Some(src), iface, None, None).await?;
+                let local = socket.local_addr()?;
+                assert_eq!(local.ip(), src.ip());
+                assert_ne!(local.port(), 0);
+
+                let peer = UdpSocket::bind(src).await?;
+                peer.send_to(b"ping", local).await?;
+                let mut buf = [0; 4];
+                let (n, from) =
+                    timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+                        .await??;
+                assert_eq!(&buf[..n], b"ping");
+                assert_eq!(from, peer.local_addr()?);
+                let err = new_udp_socket_blocking(Some(local), iface, None, None)
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "android", socket_mark))]
+    #[tokio::test]
+    #[ignore = "requires SO_MARK, an active Android network and an available bit 29"]
+    async fn android_mark_preserves_netd_selection() {
+        const MARK: u32 = 1 << 29;
+        // Check the pre-connect merge on a socket that already has a netId.
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .unwrap();
+        socket.set_mark(100).unwrap();
+        let reserved_bit = 1 << 28;
+        SocketMark::from(reserved_bit).apply_to(&socket).unwrap();
+        SocketMark::from(MARK).apply_to(&socket).unwrap();
+        assert_eq!(socket.mark().unwrap(), 100 | reserved_bit | MARK);
+
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(addr).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let control = new_tcp_stream(addr, None, None).await.unwrap();
+            let expected = socket2::SockRef::from(&control).mark().unwrap();
+            assert_ne!(expected & 0xffff, 0, "netd must select a network");
+            assert_eq!(expected & MARK, 0);
+
+            let marked =
+                new_tcp_stream(addr, None, Some(MARK.into())).await.unwrap();
+            assert_eq!(
+                socket2::SockRef::from(&marked).mark().unwrap(),
+                expected | MARK
+            );
+
+            let err = new_tcp_stream(addr, None, Some(256.into()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tun")]
+    fn detected_interfaces_are_bound_only_where_the_tun_would_capture() {
+        let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let tcp = socket2::Protocol::TCP;
+        let Ok(index) = crate::app::net::sys::route_interface(dst, tcp, None) else {
+            return; // no route lookup or no route here
+        };
+        let uplink = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
+            name: "uplink".into(),
+            addr_v4: Some("192.0.2.1".parse().unwrap()),
+            addr_v6: None,
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index: 9999,
+            mac_addr: None,
+        });
+        let detected = uplink.clone().detected();
+        let android = cfg!(target_os = "android");
+
+        // Chosen explicitly: always bound.
+        assert_eq!(
+            binding_for(Some(&uplink), Some(dst), tcp, None).is_some(),
+            !android
+        );
+        // Detected, and no TUN of ours on the route: the system routes it.
+        assert!(binding_for(Some(&detected), Some(dst), tcp, None).is_none());
+        // Unknown destination: bound, to be safe.
+        assert_eq!(
+            binding_for(Some(&detected), None, tcp, None).is_some(),
+            !android
+        );
+        assert!(
+            binding_for(
+                Some(&uplink),
+                Some("127.0.0.1:443".parse().unwrap()),
+                tcp,
+                None
+            )
+            .is_none()
+        );
+
+        // Pretend the route's interface is our TUN.
+        let _tun = crate::app::net::ReceivingTun::register(index);
+        assert_eq!(
+            binding_for(Some(&detected), Some(dst), tcp, None).is_some(),
+            !android
+        );
+    }
+
     /// Locate the loopback network interface on the current host.
     /// Returns `None` if the interface cannot be found or enumeration fails.
     fn find_loopback_iface() -> Option<OutboundInterface> {
@@ -623,20 +782,22 @@ mod tests {
                 _ => false,
             })
         })?;
-        Some(OutboundInterface {
-            name: lo.name,
-            addr_v4: Some(Ipv4Addr::LOCALHOST),
-            addr_v6: Some(Ipv6Addr::LOCALHOST),
-            index: lo.index,
-            netmask_v4: None,
-            broadcast_v4: None,
-            netmask_v6: None,
-            broadcast_v6: None,
-            mac_addr: None,
-        })
+        Some(OutboundInterface::Explicit(
+            crate::app::net::InterfaceInfo {
+                name: lo.name,
+                addr_v4: Some(Ipv4Addr::LOCALHOST),
+                addr_v6: Some(Ipv6Addr::LOCALHOST),
+                index: lo.index,
+                netmask_v4: None,
+                broadcast_v4: None,
+                netmask_v6: None,
+                broadcast_v6: None,
+                mac_addr: None,
+            },
+        ))
     }
 
-    // Regression test for https://github.com/Watfaq/clash-rs/issues/1399.
+    // Regression test for https://github.com/oxi-proxy/clash-rs/issues/1399.
     //
     // new_dual_stack_udp_socket must call bind() even when `iface` is provided.
     // Before the fix, the iface branch skipped bind() so the socket was
@@ -646,12 +807,8 @@ mod tests {
     /// Without an iface: socket is bound and IPv4-mapped round-trip works.
     #[tokio::test]
     async fn test_dual_stack_no_iface_is_bound_and_sends_ipv4_mapped() {
-        let sock = new_dual_stack_udp_socket(
-            None,
-            #[cfg(target_os = "linux")]
-            None,
-        )
-        .expect("failed to create dual-stack socket");
+        let sock = new_dual_stack_udp_socket(None, None)
+            .expect("failed to create dual-stack socket");
 
         let local = sock.local_addr().expect("local_addr failed");
         assert_ne!(local.port(), 0, "socket must have a non-zero local port");
@@ -701,11 +858,7 @@ mod tests {
             return;
         };
 
-        let result = new_dual_stack_udp_socket(
-            Some(&iface),
-            #[cfg(target_os = "linux")]
-            None,
-        );
+        let result = new_dual_stack_udp_socket(Some(&iface), None);
 
         // On Linux, SO_BINDTODEVICE requires CAP_NET_RAW; skip gracefully.
         #[cfg(target_os = "linux")]
@@ -721,6 +874,61 @@ mod tests {
             0,
             "socket must have a non-zero local port even when iface is set"
         );
+    }
+
+    /// Without a family hint, a socket for an interface with IPv6 still
+    /// reaches IPv4 destinations.
+    #[tokio::test]
+    async fn unhinted_udp_socket_on_dual_stack_interface_reaches_ipv4() {
+        let Some(iface) = find_loopback_iface() else {
+            eprintln!("skipping: loopback interface not found");
+            return;
+        };
+        let result = new_udp_socket(None, Some(&iface), None, None).await;
+        #[cfg(target_os = "linux")]
+        if result.is_err() {
+            eprintln!("skipping: SO_BINDTODEVICE requires elevated privileges");
+            return;
+        }
+        let socket = result.expect("failed to create the socket");
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mapped = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            peer.local_addr().unwrap().port(),
+            0,
+            0,
+        ));
+        socket
+            .send_to(b"ping", mapped)
+            .await
+            .expect("send_to failed");
+        let mut buf = [0; 4];
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("timed out")
+                .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explicit_ipv4_udp_source_on_dual_stack_interface() -> io::Result<()> {
+        let iface = find_loopback_iface().expect("missing loopback interface");
+        let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let socket = new_udp_socket(Some(src), Some(&iface), None, None).await?;
+        let local = socket.local_addr()?;
+        assert_eq!(local.ip(), src.ip());
+        assert_ne!(local.port(), 0);
+
+        let peer = UdpSocket::bind(src).await?;
+        socket.send_to(b"ping", peer.local_addr()?).await?;
+        let mut buf = [0; 4];
+        let (n, from) =
+            timeout(Duration::from_secs(2), peer.recv_from(&mut buf)).await??;
+        assert_eq!(from, local);
+        assert_eq!(&buf[..n], b"ping");
+        Ok(())
     }
 
     #[test]
@@ -756,7 +964,6 @@ mod tests {
         let stream = super::new_tcp_stream_happy_eyeballs(
             &[dummy_addr, working_addr],
             None,
-            #[cfg(target_os = "linux")]
             None,
         )
         .await;
@@ -765,5 +972,50 @@ mod tests {
             stream.is_ok(),
             "Happy Eyeballs should connect to the working address"
         );
+    }
+
+    #[tokio::test]
+    async fn tcp_keepalive_on_inbound_and_outbound_sockets() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let stream = super::new_tcp_stream(addr, None, None).await.unwrap();
+        let (peer, _) = accept.await.unwrap().unwrap();
+        apply_tcp_options(&peer).unwrap();
+
+        for (stream, side) in
+            [(&stream, TcpSide::Outbound), (&peer, TcpSide::Inbound)]
+        {
+            let socket = socket2::SockRef::from(stream);
+            assert!(stream.nodelay().unwrap());
+            assert_eq!(
+                socket.keepalive().unwrap(),
+                !crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE
+            );
+
+            // Exercise both overrides without mutating process-wide settings.
+            side.apply_keepalive(&socket, false).unwrap();
+            assert!(socket.keepalive().unwrap());
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "android",
+                target_os = "ios"
+            ))]
+            {
+                let idle = match side {
+                    TcpSide::Inbound => 10,
+                    TcpSide::Outbound => 30,
+                };
+                assert_eq!(
+                    socket.tcp_keepalive_time().unwrap(),
+                    Duration::from_secs(idle)
+                );
+            }
+            side.apply_keepalive(&socket, true).unwrap();
+            assert!(!socket.keepalive().unwrap());
+        }
     }
 }

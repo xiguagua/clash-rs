@@ -1,19 +1,14 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getProxies, getProxyProviders, selectProxy, getGroupDelay } from '../lib/api';
-import { RefreshCw, ChevronDown, ChevronUp, Check } from 'lucide-react';
+import { getProxies, getProxyProviders, selectProxy, getGroupDelay, getProxyDelay, isProxyDown } from '../lib/api';
+import { RefreshCw, ChevronDown, ChevronUp, Check, Activity } from 'lucide-react';
 import type { Proxy } from '../lib/api';
+import { useI18n } from '../i18n';
+import { getLastDelay, getLatencyColor, getProxyTypeBadgeStyle, getGroupTypeBadgeStyle, DOWN_COLOR } from '../lib/proxyStyle';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
 const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance'];
-
-function getLatencyColor(delay: number | undefined): string {
-  if (!delay || delay === 0) return '#8e8e93';
-  if (delay < 200) return '#34c759';
-  if (delay < 500) return '#ff9500';
-  return '#ff3b30';
-}
 
 function getGroupAccentColor(type: string): string {
   if (type === 'Selector') return '#0071e3';
@@ -23,28 +18,22 @@ function getGroupAccentColor(type: string): string {
   return '#8e8e93';
 }
 
-function getTypeBadgeStyle(type: string): { background: string; color: string } {
-  if (type === 'Selector') return { background: 'rgba(0,113,227,0.1)', color: '#0071e3' };
-  if (type === 'URLTest') return { background: 'rgba(52,199,89,0.1)', color: '#34c759' };
-  if (type === 'Fallback') return { background: 'rgba(255,149,0,0.1)', color: '#ff9500' };
-  if (type === 'LoadBalance') return { background: 'rgba(175,82,222,0.1)', color: '#af52de' };
-  return { background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' };
-}
-
-function getLastDelay(history: Proxy['history']): number | undefined {
-  if (!history || history.length === 0) return undefined;
-  return history[history.length - 1]?.delay;
-}
-
 interface ProxyGroupsProps {
   mode: string;
 }
 
 export function ProxyGroups({ mode }: ProxyGroupsProps) {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const [testingGroups, setTestingGroups] = useState<Set<string>>(new Set());
+  const [testingProxies, setTestingProxies] = useState<Set<string>>(new Set());
+  const [proxyDelayMap, setProxyDelayMap] = useState<Record<string, number>>({});
+  // Synchronous guard against double clicks: React state is read from the
+  // render that scheduled the handler, so two clicks in one tick would both
+  // see an empty set and fire two identical delay tests.
+  const inFlightTests = useRef<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [groupLatencyMap, setGroupLatencyMap] = useState<Record<string, number>>({});
+  const [groupLatencyMap, setGroupLatencyMap] = useState<Record<string, { member?: string; delay: number }>>({});
 
   const { data, isLoading } = useQuery({
     queryKey: ['proxies'],
@@ -133,7 +122,10 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
       // result is { [groupName]: latencyMs } — store the group's own latency
       const ms = result[group.name];
       if (ms !== undefined) {
-        setGroupLatencyMap((prev) => ({ ...prev, [group.name]: ms }));
+        // The response names only the group, not the member it measured, so
+        // bind the result to the selection this render saw and display it only
+        // while that member is still selected (see groupOverride below).
+        setGroupLatencyMap((prev) => ({ ...prev, [group.name]: { member: group.now, delay: ms } }));
       }
       await Promise.all([
         queryClient.refetchQueries({ queryKey: ['proxies'] }),
@@ -146,8 +138,47 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
     }
   }
 
+  // Each proxy's latency label is a clickable single-proxy speed-test button.
+  // GET /proxies/:name/delay resolves both registry and provider proxies
+  // (#1394) and records the result into delay history, so refetching the
+  // proxies/providers queries refreshes every chip that shows this proxy.
+  // A failed test clears the cached result to avoid showing a stale value.
+  async function testProxyDelay(proxyName: string) {
+    if (inFlightTests.current.has(proxyName)) return;
+    inFlightTests.current.add(proxyName);
+    setTestingProxies((s) => new Set(s).add(proxyName));
+    try {
+      const { delay } = await getProxyDelay(proxyName, TEST_URL, TEST_TIMEOUT);
+      setProxyDelayMap((prev) => ({ ...prev, [proxyName]: delay }));
+      // A member test is newer than any group test that measured it, so drop
+      // the older group override and let this value drive header and chip.
+      setGroupLatencyMap((prev) => {
+        const next: typeof prev = {};
+        let changed = false;
+        for (const [groupName, entry] of Object.entries(prev)) {
+          if (entry.member === proxyName) changed = true;
+          else next[groupName] = entry;
+        }
+        return changed ? next : prev;
+      });
+    } catch {
+      setProxyDelayMap((prev) => {
+        const next = { ...prev };
+        delete next[proxyName];
+        return next;
+      });
+    } finally {
+      await Promise.all([
+        queryClient.refetchQueries({ queryKey: ['proxies'] }),
+        queryClient.refetchQueries({ queryKey: ['providers'] }),
+      ]);
+      inFlightTests.current.delete(proxyName);
+      setTestingProxies((s) => { const next = new Set(s); next.delete(proxyName); return next; });
+    }
+  }
+
   if (isLoading) {
-    return <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>Loading proxies…</div>;
+    return <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>{t('proxyGroups.loadingProxies')}</div>;
   }
 
   if (mode === 'direct' || groups.length === 0) {
@@ -155,7 +186,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
       <div className="flex flex-col items-center gap-2 py-4 text-center">
         <div className="text-2xl">⚡️</div>
         <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-          {mode === 'direct' ? 'Direct mode — no proxy groups' : 'No groups for this mode'}
+          {mode === 'direct' ? t('proxyGroups.directModeEmpty') : t('proxyGroups.noGroupsForMode')}
         </div>
       </div>
     );
@@ -168,11 +199,21 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
         const isExpanded = expanded.has(group.name);
         const isSelector = group.type === 'Selector';
         const accentColor = getGroupAccentColor(group.type);
-        const typeBadge = getTypeBadgeStyle(group.type);
-        // Group's own latency: from last test result, falling back to group history
+        const typeBadge = getGroupTypeBadgeStyle(group.type);
         const groupProxy = proxies[group.name];
         const historyLatency = getLastDelay(groupProxy?.history);
-        const headerLatency = groupLatencyMap[group.name] ?? historyLatency;
+        // The group test measured the member selected at that moment; ignore
+        // the result once another member is selected so it can never be shown
+        // beside a member it was not measured on.
+        const groupEntry = groupLatencyMap[group.name];
+        const groupOverride =
+          groupEntry && group.now && groupEntry.member === group.now ? groupEntry.delay : undefined;
+        // With an active member the header mirrors that member's chip and stays
+        // unknown if the member has no measurement; the group's own result is
+        // only a fallback for groups without an active member (e.g. Relay).
+        const headerLatency = group.now
+          ? (groupOverride ?? proxyDelayMap[group.now] ?? getLastDelay(mergedProxies[group.now]?.history))
+          : (groupEntry?.delay ?? historyLatency);
         const headerLatencyColor = getLatencyColor(headerLatency);
 
         return (
@@ -206,7 +247,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                     )}
                     {headerLatency !== undefined && (
                       <span className="text-[11px] font-mono flex-shrink-0" style={{ color: headerLatencyColor }}>
-                        {headerLatency === 0 ? 'Timeout' : `${headerLatency}ms`}
+                        {headerLatency === 0 ? t('common.timeout') : `${headerLatency}ms`}
                       </span>
                     )}
                   </div>
@@ -218,7 +259,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                       style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
                     >
                       <RefreshCw size={11} className={isTesting ? 'animate-spin' : ''} />
-                      {isTesting ? 'Testing…' : 'Test'}
+                      {isTesting ? t('proxyGroups.testing') : t('proxyGroups.test')}
                     </button>
                     {isExpanded
                       ? <ChevronUp size={15} style={{ color: 'var(--color-text-secondary)' }} />
@@ -231,37 +272,64 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                   <div className="px-4 pb-4 border-t pt-3" style={{ borderColor: 'var(--color-separator)' }}>
                     {!isSelector && (
                       <p className="text-[11px] mb-2.5" style={{ color: 'var(--color-text-tertiary)' }}>
-                        Auto-selected — click to force override
+                        {t('proxyGroups.autoSelectedHint')}
                       </p>
                     )}
                     <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
                       {group.all?.map((proxyName) => {
                         const proxy = mergedProxies[proxyName];
                         const history = proxy?.history ?? [];
-                        const latency = getLastDelay(history);
                         const isSelected = group.now === proxyName;
-                        const latencyColor = getLatencyColor(latency);
+                        // A group test result applies to the selected member it measured.
+                        const memberOverride =
+                          groupEntry && isSelected && groupEntry.member === proxyName ? groupEntry.delay : undefined;
+                        const latency = memberOverride ?? proxyDelayMap[proxyName] ?? getLastDelay(history);
+                        const isTestingProxy = testingProxies.has(proxyName);
+                        const down = isProxyDown(proxy);
+                        const latencyColor = down ? DOWN_COLOR : getLatencyColor(latency);
                         const inner = (
                           <>
                             <div className="flex items-center gap-1 mb-0.5">
                               {isSelected && <Check size={11} className="text-white flex-shrink-0" />}
                               <div
                                 className="text-[12px] font-medium truncate"
-                                style={{ color: isSelected ? 'white' : 'var(--color-text-primary)' }}
+                                style={{ color: isSelected ? 'white' : down ? 'var(--color-text-tertiary)' : 'var(--color-text-primary)' }}
                               >
                                 {proxyName}
                               </div>
                             </div>
-                            <div className="flex items-center gap-1">
-                              <div
-                                className="w-1.5 h-1.5 rounded-full flex-shrink-0"
-                                style={{ background: isSelected ? 'rgba(255,255,255,0.7)' : latencyColor }}
-                              />
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {proxy?.type && (
+                                <span
+                                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full flex-shrink-0 max-w-full truncate"
+                                  style={isSelected ? { background: 'rgba(255,255,255,0.18)', color: 'white' } : getProxyTypeBadgeStyle(proxy.type)}
+                                >
+                                  {proxy.type}
+                                </span>
+                              )}
                               <span
-                                className="text-[10px] font-mono"
+                                role="button"
+                                tabIndex={0}
+                                title={t('proxyGroups.testLatencyFor', { name: proxyName })}
+                                aria-label={t('proxyGroups.testLatencyFor', { name: proxyName })}
+                                onClick={(e) => { e.stopPropagation(); void testProxyDelay(proxyName); }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void testProxyDelay(proxyName);
+                                  }
+                                }}
+                                className="proxy-latency-test inline-flex items-center gap-1 rounded text-[10px] font-mono transition-colors"
                                 style={{ color: isSelected ? 'rgba(255,255,255,0.8)' : latencyColor }}
                               >
-                                {latency === undefined ? '—' : latency === 0 ? 'Timeout' : `${latency}ms`}
+                                {isTestingProxy
+                                  ? <Activity size={10} className="animate-pulse flex-shrink-0" />
+                                  : <span
+                                      className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                                      style={{ background: isSelected ? 'rgba(255,255,255,0.7)' : latencyColor }}
+                                    />}
+                                <span>{isTestingProxy ? t('proxyGroups.testing') : down ? t('common.unavailable') : latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}</span>
                               </span>
                             </div>
                           </>
@@ -279,6 +347,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                             onClick={() => selectMutation.mutate({ group: group.name, proxy: proxyName })}
                             className="px-3 py-2 rounded-lg text-left border transition-all"
                             style={{ ...chipStyle, cursor: 'pointer' }}
+                            title={down ? t('common.unavailableHint') : undefined}
                           >
                             {inner}
                           </button>
@@ -287,6 +356,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                             key={proxyName}
                             className="px-3 py-2 rounded-lg text-left border"
                             style={chipStyle}
+                            title={down ? t('common.unavailableHint') : undefined}
                           >
                             {inner}
                           </div>

@@ -1,8 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { getVersion } from '../lib/api';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { getVersion, upgrade, updateGeoData } from '../lib/api';
 import { getApiUrl, getSecret, setApiUrl, setSecret } from '../lib/settings';
-import { Save, AlertTriangle, CheckCircle, XCircle } from 'lucide-react';
+import { Save, AlertTriangle, CheckCircle, XCircle, Globe } from 'lucide-react';
+import { LOCALES, LOCALE_LABELS, useI18n } from '../i18n';
+import { McpSettings } from '../components/McpSettings';
 
 function isDevMode(): boolean {
   const port = window.location.port;
@@ -10,6 +12,7 @@ function isDevMode(): boolean {
 }
 
 export function Settings() {
+  const { t, locale, setLocale } = useI18n();
   const [apiUrl, setApiUrlState] = useState(getApiUrl);
   const [secret, setSecretState] = useState(getSecret);
   const [saved, setSaved] = useState(false);
@@ -29,6 +32,9 @@ export function Settings() {
     refetchInterval: 5000,
   });
 
+  const upgradeMutation = useMutation({ mutationFn: upgrade });
+  const geoMutation = useMutation({ mutationFn: updateGeoData });
+
   const isConnected = !!data && !error;
   const showDevPrompt = isDevMode() && !isConnected && !localStorage.getItem('clash-api-url');
 
@@ -39,7 +45,13 @@ export function Settings() {
   }, []);
 
   function handleSave() {
+    const previousUrl = getApiUrl();
     setApiUrl(apiUrl);
+    // A result from another core must not show up for this one.
+    if (getApiUrl() !== previousUrl) {
+      upgradeMutation.reset();
+      geoMutation.reset();
+    }
     setSecret(secret);
     setSaved(true);
     saveTimersRef.current.push(window.setTimeout(() => setSaved(false), 2000));
@@ -58,7 +70,7 @@ export function Settings() {
 
   return (
     <div className="p-6 space-y-6">
-      <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Settings</h1>
+      <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('settings.title')}</h1>
 
       {/* Dev mode banner */}
       {showDevPrompt && (
@@ -71,9 +83,9 @@ export function Settings() {
         >
           <AlertTriangle size={16} style={{ color: '#ff9500', flexShrink: 0, marginTop: 2 }} />
           <div className="space-y-1">
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>Dev mode detected</div>
+            <div className="text-[13px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('settings.devModeTitle')}</div>
             <div className="text-[12px]" style={{ color: 'var(--color-text-secondary)' }}>
-              Set the API URL below to point to your running clash-rs instance, then click Save &amp; Connect.
+              {t('settings.devModeBody')}
             </div>
           </div>
         </div>
@@ -101,17 +113,81 @@ export function Settings() {
         <div>
           {isConnected ? (
             <>
-              <div className="text-[15px] font-semibold text-white">Connected to clash-rs</div>
-              <div className="text-[13px] font-mono text-white/80">v{data.version}</div>
+              <div className="text-[15px] font-semibold text-white">{t('settings.connected')}</div>
+              <div className="text-[13px] font-mono text-white/80">
+                v{data.version}
+                {data.commit && (
+                  <span title={t('settings.commit')}> · {data.commit}</span>
+                )}
+              </div>
+              {upgradeMutation.data && (
+                <div className="text-[12px] text-white/80">
+                  {t('settings.updateDone', { version: upgradeMutation.data.version })}
+                </div>
+              )}
+              {upgradeMutation.error && (
+                <div className="text-[12px] text-white/80 break-words">
+                  {upgradeMutation.error.message.includes('already using latest version')
+                    ? t('settings.updateCurrent')
+                    : upgradeMutation.error.message}
+                </div>
+              )}
             </>
           ) : (
             <>
-              <div className="text-[15px] font-semibold text-white">Cannot reach API</div>
+              <div className="text-[15px] font-semibold text-white">{t('settings.unreachable')}</div>
               <div className="text-[12px] font-mono text-white/70">{getApiUrl()}</div>
             </>
           )}
         </div>
+        {isConnected && (
+          <button
+            onClick={() => window.confirm(t('settings.updateConfirm')) && upgradeMutation.mutate()}
+            disabled={upgradeMutation.isPending}
+            className="ml-auto flex-shrink-0 px-4 py-2 rounded-lg text-[13px] font-semibold text-white disabled:opacity-60"
+            style={{ background: 'rgba(255,255,255,0.2)' }}
+          >
+            {upgradeMutation.isPending ? t('settings.updating') : t('settings.update')}
+          </button>
+        )}
       </div>
+
+      {/* Core data */}
+      {isConnected && (
+        <div>
+          <div
+            className="text-[11px] font-semibold uppercase tracking-[0.06em] mb-2 px-1"
+            style={{ color: 'var(--color-text-secondary)' }}
+          >
+            {t('settings.coreData')}
+          </div>
+          <div className="liquid-glass-card rounded-xl overflow-hidden" style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
+            <div className="flex items-center gap-3 px-4 py-3" style={{ minHeight: 52 }}>
+              <Globe size={16} style={{ color: 'var(--color-text-secondary)', flexShrink: 0 }} />
+              <div className="min-w-0">
+                <div className="text-[15px]" style={{ color: 'var(--color-text-primary)' }}>{t('settings.geoData')}</div>
+                <div className="text-[12px] break-words" style={{ color: geoMutation.error ? '#ff3b30' : 'var(--color-text-secondary)' }}>
+                  {geoMutation.error
+                    ? geoMutation.error.message
+                    : geoMutation.isSuccess
+                      ? geoMutation.data?.updated === false
+                        ? t('settings.geoDataNotConfigured')
+                        : t('settings.geoDataDone')
+                      : t('settings.geoDataHint')}
+                </div>
+              </div>
+              <button
+                onClick={() => geoMutation.mutate()}
+                disabled={geoMutation.isPending}
+                className="ml-auto flex-shrink-0 px-3 py-1.5 rounded-lg text-[13px] font-semibold disabled:opacity-60"
+                style={{ background: 'rgba(0,113,227,0.1)', color: '#0071e3' }}
+              >
+                {geoMutation.isPending ? t('settings.updating') : t('settings.update')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* API URL InsetGroup */}
       <div>
@@ -119,14 +195,14 @@ export function Settings() {
           className="text-[11px] font-semibold uppercase tracking-[0.06em] mb-2 px-1"
           style={{ color: 'var(--color-text-secondary)' }}
         >
-          API Connection
+          {t('settings.apiConnection')}
         </div>
         <div className="liquid-glass-card rounded-xl overflow-hidden" style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
           <div
             className="flex items-center gap-3 px-4"
             style={{ minHeight: 52, borderBottom: '1px solid var(--color-separator)' }}
           >
-            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>API URL</span>
+            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>{t('settings.apiUrl')}</span>
             <input
               type="text"
               value={apiUrl}
@@ -140,20 +216,19 @@ export function Settings() {
             className="flex items-center gap-3 px-4"
             style={{ minHeight: 52 }}
           >
-            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>Secret</span>
+            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>{t('settings.secret')}</span>
             <input
               type="password"
               value={secret}
               onChange={(e) => setSecretState(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSave()}
-              placeholder="API secret (leave blank if none)"
+              placeholder={t('settings.secretPlaceholder')}
               style={{ ...inputStyle, color: 'var(--color-text-secondary)' }}
             />
           </div>
         </div>
         <div className="text-[12px] mt-2 px-1" style={{ color: 'var(--color-text-secondary)' }}>
-          When served from the clash-rs binary, defaults to the current origin.
-          {' '}Secret is saved in this browser on this device.
+          {t('settings.apiHint')}
         </div>
       </div>
 
@@ -164,8 +239,38 @@ export function Settings() {
         style={{ background: '#0071e3', color: 'white' }}
       >
         <Save size={16} />
-        {saved ? '✓ Saved' : 'Save & Connect'}
+        {saved ? t('settings.saved') : t('settings.saveAndConnect')}
       </button>
+
+      {isConnected && <McpSettings />}
+
+      {/* Language */}
+      <div>
+        <div
+          className="text-[11px] font-semibold uppercase tracking-[0.06em] mb-2 px-1"
+          style={{ color: 'var(--color-text-secondary)' }}
+        >
+          {t('settings.appearance')}
+        </div>
+        <div className="liquid-glass-card rounded-xl overflow-hidden" style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
+          <div className="flex items-center gap-3 px-4" style={{ minHeight: 52 }}>
+            <label htmlFor="settings-language" className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>
+              {t('settings.language')}
+            </label>
+            <select
+              id="settings-language"
+              value={locale}
+              onChange={(e) => setLocale(e.target.value as typeof locale)}
+              className="ml-auto bg-transparent border-none outline-none text-right text-[15px] cursor-pointer"
+              style={{ color: 'var(--color-text-secondary)' }}
+            >
+              {LOCALES.map((l) => (
+                <option key={l} value={l}>{LOCALE_LABELS[l]}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

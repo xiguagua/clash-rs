@@ -1,37 +1,35 @@
 use super::inbound::InboundHandlerTrait;
 use crate::{
     app::dispatcher::Dispatcher,
-    common::errors::new_io_error,
-    proxy::utils::{
-        ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener,
-    },
+    common::{errors::new_io_error, socket_mark::SocketMark},
+    proxy::utils::{AllowLan, TcpAcceptor, ToCanonical, is_own_listener},
     session::{Network, Session, Type},
 };
 
 use async_trait::async_trait;
 use std::{io, net::SocketAddr, os::fd::AsRawFd, sync::Arc};
 use tokio::net::TcpStream;
-use tracing::{trace, warn};
+use tracing::{info, trace, warn};
 
 pub struct RedirInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
-    fw_mark: Option<u32>,
+    fw_mark: Option<SocketMark>,
 }
 
 impl Drop for RedirInbound {
     fn drop(&mut self) {
-        warn!("Redir inbound listener on {} stopped", self.addr);
+        info!("Redir inbound listener on {} stopped", self.addr);
     }
 }
 
 impl RedirInbound {
     pub fn new(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: AllowLan,
         dispatcher: Arc<Dispatcher>,
-        fw_mark: Option<u32>,
+        fw_mark: Option<SocketMark>,
     ) -> Self {
         Self {
             addr,
@@ -53,43 +51,12 @@ impl InboundHandlerTrait for RedirInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "redir")?;
+        let listen_addr = acceptor.local_addr()?;
 
         loop {
-            let (socket, _) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("redir accept failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let src_addr = match socket.peer_addr() {
-                Ok(a) => a.to_canonical(),
-                Err(e) => {
-                    warn!("redir peer_addr failed: {e}");
-                    continue;
-                }
-            };
-
-            if !self.allow_lan {
-                let local_ip = match socket.local_addr() {
-                    Ok(a) => a.ip().to_canonical(),
-                    Err(e) => {
-                        warn!("redir local_addr failed: {e}");
-                        continue;
-                    }
-                };
-                if src_addr.ip() != local_ip {
-                    warn!("Connection from {} is not allowed", src_addr);
-                    continue;
-                }
-            }
-
-            if let Err(e) = apply_tcp_options(&socket) {
-                warn!("redir apply_tcp_options failed: {e}");
-                continue;
-            }
+            let (socket, src_addr) = acceptor.accept().await;
 
             // get redirect traffic original destination
             let orig_dst = match get_original_destination_addr(&socket) {
@@ -99,6 +66,10 @@ impl InboundHandlerTrait for RedirInbound {
                     continue;
                 }
             };
+            if is_own_listener(listen_addr, orig_dst) {
+                warn!("redir: {src_addr} connected to the listener itself");
+                continue;
+            }
 
             let sess = Session {
                 network: Network::Tcp,
@@ -148,9 +119,9 @@ fn get_original_destination_addr(s: &TcpStream) -> io::Result<SocketAddr> {
                     let err = io::Error::last_os_error();
                     match err.raw_os_error() {
                         None => return Err(err),
-                        // ENOPROTOOPT, EOPNOTSUPP (ENOTSUP): IP6T_SO_ORIGINAL_DST
-                        // doesn't exist ENOENT: Destination
-                        // address is not IPv6
+                        // ENOPROTOOPT, EOPNOTSUPP (ENOTSUP):
+                        // IP6T_SO_ORIGINAL_DST doesn't exist ENOENT:
+                        // Destination address is not IPv6
                         #[allow(unreachable_patterns)]
                         Some(libc::ENOPROTOOPT)
                         | Some(libc::ENOENT)

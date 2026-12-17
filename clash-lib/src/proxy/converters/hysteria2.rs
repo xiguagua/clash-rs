@@ -130,7 +130,10 @@ impl TryFrom<OutboundHysteria2> for Handler {
         let hop_interval = value.hop_interval.map(std::time::Duration::from_secs);
         let opts = HystOption {
             name: value.name,
-            sni: value.sni.or(addr.domain().map(|s| s.to_owned())),
+            sni: value
+                .sni
+                .filter(|sni| !sni.is_empty())
+                .unwrap_or_else(|| addr.host()),
             addr,
             alpn: value.alpn.unwrap_or_default(),
             ca: value.ca.map(|s| s.into()),
@@ -140,7 +143,7 @@ impl TryFrom<OutboundHysteria2> for Handler {
             ports: ports_gen,
             hop_interval,
             obfs,
-            up_down: value.up.zip(value.down),
+            up_down: (value.up.map(|x| x.0), value.down.map(|x| x.0)),
             ca_str: value.ca_str,
             cwnd: value.cwnd,
             udp_mtu: value.udp_mtu,

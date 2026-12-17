@@ -1,21 +1,15 @@
+use crate::{
+    common::socket_mark::SocketMark,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
+};
 mod stream;
 
 use arti_client::{StreamPrefs, TorClientConfig};
 use async_trait::async_trait;
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
-    common::errors::new_io_error,
-    session::Session,
+    app::dns::ThreadSafeDNSResolver, common::errors::new_io_error, session::Session,
 };
-
-use self::stream::StreamWrapper;
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
@@ -31,7 +25,7 @@ struct CustomTcpProvider<T> {
     inner: T,
     iface: Option<crate::app::net::OutboundInterface>,
     #[allow(dead_code)]
-    so_mark: Option<u32>,
+    so_mark: Option<SocketMark>,
 }
 
 #[async_trait]
@@ -53,7 +47,6 @@ where
         let stream = crate::proxy::utils::new_tcp_stream(
             *addr,
             self.iface.as_ref(),
-            #[cfg(target_os = "linux")]
             self.so_mark,
         )
         .await?;
@@ -82,7 +75,7 @@ type TorRuntime = tor_rtcompat::CompoundRuntime<
 pub struct HandlerOptions {
     pub name: String,
     pub interface: Option<String>,
-    pub routing_mark: Option<u32>,
+    pub routing_mark: Option<SocketMark>,
 }
 
 pub struct Handler {
@@ -151,7 +144,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let s = self
             .client
             .connect_with_prefs(
@@ -167,16 +160,14 @@ impl OutboundHandler for Handler {
             )
             .await
             .map_err(|x| new_io_error(x.to_string()))?;
-        let s = InstrumentedStreamWrapper::new(StreamWrapper::new(s));
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(s), self.name()))
     }
 
     async fn connect_datagram(
         &self,
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         Err(new_io_error("Tor outbound handler does not support UDP"))
     }
 

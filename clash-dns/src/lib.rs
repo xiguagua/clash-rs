@@ -10,7 +10,7 @@ mod handler;
 mod tls;
 mod utils;
 
-pub use handler::{DNSError, get_dns_listener};
+pub use handler::{DEFAULT_DNS_SERVER_TIMEOUT, DNSError, get_dns_listener};
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "kebab-case")]
@@ -67,15 +67,7 @@ pub(crate) mod tests {
 
     pub(crate) fn setup_default_crypto_provider() {
         CRYPTO_PROVIDER_LOCK.get_or_init(|| {
-            #[cfg(feature = "aws-lc-rs")]
-            {
-                let _ =
-                    rustls::crypto::aws_lc_rs::default_provider().install_default();
-            }
-            #[cfg(feature = "ring")]
-            {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            }
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         });
     }
 }

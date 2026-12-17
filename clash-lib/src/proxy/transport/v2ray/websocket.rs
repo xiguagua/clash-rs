@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::proxy::{
     AnyStream,
-    transport::{self, TlsClient, Transport},
+    transport::{self, TLSOptions, TlsClient, Transport},
 };
 
 use super::V2RayOBFSOption;
@@ -49,14 +49,12 @@ impl V2rayWsClient {
         }
 
         let tls_client = if tls {
-            Some(TlsClient::new(
+            Some(TlsClient::new(TLSOptions {
                 skip_cert_verify,
-                host.clone(),
-                Some(vec!["http/1.1".to_owned()]),
-                None,
-                None,
-                None,
-            )?)
+                sni: host.clone(),
+                alpn: vec!["http/1.1".to_owned()],
+                ..Default::default()
+            })?)
         } else {
             None
         };

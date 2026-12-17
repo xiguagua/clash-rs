@@ -1,17 +1,17 @@
 use std::{
     io,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
 };
 
-use bytes::{Buf, BufMut, BytesMut};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use bytes::{BufMut, BytesMut};
 
-use crate::proxy::{AnyStream, transport::VisionOptions};
+use crate::{
+    common::io::chunked::{ChunkDecoder, ChunkEncoder, ChunkedStream, Frame},
+    proxy::{AnyStream, transport::VisionOptions},
+};
 
 /// Vision command bytes (first byte of each frame header).
 ///
@@ -20,26 +20,13 @@ const CMD_PADDING_CONTINUE: u8 = 0x00; // more Vision frames coming
 const CMD_PADDING_END: u8 = 0x01; // last Vision frame, do not splice yet
 const CMD_PADDING_DIRECT: u8 = 0x02; // last Vision frame, enter splice mode
 
-/// TLS ApplicationData record type; triggers the direct-mode transition.
-const TLS_APPLICATION_DATA: u8 = 0x17;
+/// A frame's content length is a `u16`; larger writes are split.
+const MAX_FRAME_CONTENT: usize = u16::MAX as usize;
 
-/// State machine for the server-side Vision read path.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadState {
-    /// Still receiving Vision-framed data.
-    Framed,
-    /// Server sent `CMD_PADDING_END` (0x01): Vision framing done, stay in TLS.
-    End,
-    /// Server sent `CMD_PADDING_DIRECT` (0x02): Vision framing done, bypass
-    /// Reality TLS (XTLS-splice).
-    Direct,
-}
-
-impl ReadState {
-    fn is_done(self) -> bool {
-        matches!(self, ReadState::End | ReadState::Direct)
-    }
-}
+/// Length of the user UUID that prefixes the first frame in each direction.
+const UUID_LEN: usize = 16;
+/// `[command: u8][content_len: u16][padding_len: u16]`
+const FRAME_HEADER: usize = 5;
 
 /// Wraps a VLESS stream with Vision framing (xtls-rprx-vision flow).
 ///
@@ -60,328 +47,123 @@ impl ReadState {
 /// - `0x02` `PaddingDirect`:   last Vision frame; enter XTLS-splice (raw) mode.
 ///
 /// ## XTLS-splice mode
-/// When CMD_PADDING_DIRECT (0x02) is sent or received, both peers must bypass
-/// the outer Reality TLS layer and communicate over raw TCP.  VisionStream
-/// signals this via optional `Arc<AtomicBool>` flags shared with the
-/// `SplicableTlsStream` that sits below VlessStream in the stack.
-pub struct VisionStream {
-    inner: AnyStream,
+/// Only the server decides to splice: once it has recognised the proxied
+/// traffic as TLS 1.3 it sends `CMD_PADDING_DIRECT` (0x02) and leaves the outer
+/// TLS layer (Xray-core `proxy/proxy.go`, `VisionWriter.WriteMultiBuffer`).
+/// The client therefore never sends `CMD_PADDING_DIRECT` and keeps its whole
+/// uplink framed inside TLS; the server's uplink reader follows suit, because
+/// it only goes raw after receiving that command.  On the downlink,
+/// `VisionStream` signals `CMD_PADDING_DIRECT` through the optional
+/// `Arc<AtomicBool>` shared with the `SplicableTlsStream` below.
+pub type VisionStream = ChunkedStream<AnyStream, VisionCodec>;
 
-    // --- write state ---
-    /// User UUID to prepend to the very first Vision frame, then `None`.
-    user_uuid: Option<[u8; 16]>,
-    /// True once we have sent the first TLS ApplicationData record as a
-    /// Vision `0x02` frame; subsequent writes are raw.
-    write_direct: bool,
-    /// Buffered Vision-framed bytes for the in-progress write.
-    write_buf: BytesMut,
-    /// True when the pending `write_buf` was built from an ApplicationData
-    /// payload, so we flip `write_direct` once the buffer is drained.
-    write_buf_app_data: bool,
-
-    // --- read state ---
-    /// Whether the server's 16-byte UUID prefix has been consumed.
+pub struct VisionCodec {
+    /// User UUID to prepend to the very first written frame, then `None`.
+    user_uuid: Option<[u8; UUID_LEN]>,
+    /// Whether the server's UUID prefix has been consumed.
     server_uuid_consumed: bool,
-    /// Fully decoded payload bytes ready to be returned to the caller.
-    decoded: BytesMut,
-    /// Raw bytes from `inner` that have not yet been Vision-decoded.
-    raw: BytesMut,
-    /// Current Vision read state (framed / end / direct-splice).
-    read_state: ReadState,
-
-    // --- XTLS-splice signals (optional, only used with Reality transport) ---
-    /// Set when CMD_DIRECT received from server → underlying TLS must switch
-    /// to raw reads.
+    /// Set on `CMD_PADDING_DIRECT` so the TLS layer below reads raw.
     read_splice_flag: Option<Arc<AtomicBool>>,
-    /// Set when CMD_DIRECT sent to server → underlying TLS must switch to raw
-    /// writes.
-    write_splice_flag: Option<Arc<AtomicBool>>,
 }
 
-impl VisionStream {
-    /// Create a `VisionStream`.
-    ///
-    /// Pass `Some(VisionOptions)` when the underlying transport is Reality, to
-    /// enable XTLS-splice: once `CMD_PADDING_DIRECT` is exchanged, the flags
-    /// inside `opts` signal `SplicableTlsStream` to bypass Reality TLS and
-    /// communicate over raw TCP.  Pass `None` for plain TLS (no splice).
-    pub fn new(
-        inner: AnyStream,
-        uuid: String,
-        opts: Option<VisionOptions>,
-    ) -> io::Result<Self> {
-        let uuid_bytes = uuid::Uuid::parse_str(&uuid)
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID")
-            })?
-            .into_bytes();
-        let (read_splice_flag, write_splice_flag) = opts
-            .map(|o| (Some(o.read_flag), Some(o.write_flag)))
-            .unwrap_or((None, None));
-        Ok(Self {
-            inner,
+/// Create a `VisionStream`.
+///
+/// Pass `Some(VisionOptions)` when the underlying transport is Reality, to
+/// enable XTLS-splice: once the server sends `CMD_PADDING_DIRECT`, the flag
+/// inside `opts` signals `SplicableTlsStream` to bypass Reality TLS for
+/// reads.  Pass `None` for plain TLS (no splice).
+pub fn new_vision_stream(
+    inner: AnyStream,
+    uuid: String,
+    opts: Option<VisionOptions>,
+) -> io::Result<VisionStream> {
+    let uuid_bytes = uuid::Uuid::parse_str(&uuid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID"))?
+        .into_bytes();
+    Ok(ChunkedStream::new(
+        inner,
+        VisionCodec {
             user_uuid: Some(uuid_bytes),
-            write_direct: false,
-            write_buf: BytesMut::new(),
-            write_buf_app_data: false,
             server_uuid_consumed: false,
-            decoded: BytesMut::new(),
-            raw: BytesMut::new(),
-            read_state: ReadState::Framed,
-            read_splice_flag,
-            write_splice_flag,
+            read_splice_flag: opts.map(|o| o.read_flag),
+        },
+    ))
+}
+
+impl ChunkDecoder for VisionCodec {
+    fn header_len(&self) -> usize {
+        if self.server_uuid_consumed {
+            FRAME_HEADER
+        } else {
+            UUID_LEN + FRAME_HEADER
+        }
+    }
+
+    fn body_len(&mut self, header: &[u8]) -> io::Result<usize> {
+        let h = &header[header.len() - FRAME_HEADER..];
+        let content_len = u16::from_be_bytes([h[1], h[2]]) as usize;
+        let padding_len = u16::from_be_bytes([h[3], h[4]]) as usize;
+        Ok(content_len + padding_len)
+    }
+
+    fn decode(&mut self, frame: &mut [u8]) -> io::Result<Frame> {
+        let hl = self.header_len();
+        self.server_uuid_consumed = true;
+        let h = &frame[hl - FRAME_HEADER..hl];
+        let command = h[0];
+        let content = hl..hl + u16::from_be_bytes([h[1], h[2]]) as usize;
+        Ok(match command {
+            // Vision framing done, stay in TLS.
+            CMD_PADDING_END => Frame::Last(content),
+            // Vision framing done, the server leaves TLS (XTLS-splice).
+            CMD_PADDING_DIRECT => {
+                if let Some(flag) = &self.read_splice_flag {
+                    flag.store(true, Ordering::Release);
+                }
+                Frame::Last(content)
+            }
+            _ => Frame::Data(content),
         })
     }
+}
 
-    /// Build a Vision frame for `data` into `self.write_buf`.
-    fn build_vision_frame(&mut self, data: &[u8]) {
-        let is_first_frame = self.user_uuid.is_some();
+impl ChunkEncoder for VisionCodec {
+    fn max_payload(&self) -> usize {
+        MAX_FRAME_CONTENT
+    }
 
-        // Prepend UUID on the first frame (cleared immediately after).
-        if let Some(uuid) = self.user_uuid.take() {
-            self.write_buf.put_slice(&uuid);
-        }
-
-        let is_app_data = data.first() == Some(&TLS_APPLICATION_DATA);
-        let command = if is_app_data {
-            CMD_PADDING_DIRECT
-        } else {
-            CMD_PADDING_CONTINUE
+    /// The uplink never switches to direct copy, so every write is a
+    /// `CMD_PADDING_CONTINUE` frame; the Xray server keeps unpadding for as
+    /// long as the command is `0x00`.
+    fn encode(&mut self, data: &[u8], dst: &mut BytesMut) -> io::Result<()> {
+        // UUID and random padding (at least 1 byte) on the first frame only.
+        let padding_len: u16 = match self.user_uuid.take() {
+            Some(uuid) => {
+                dst.put_slice(&uuid);
+                (rand::random::<u8>() as u16) + 1
+            }
+            None => 0,
         };
-
-        let content_len = data.len() as u16;
-        // Add random padding only on the first frame for traffic-analysis
-        // resistance; subsequent frames use no padding.
-        // Always at least 1 byte of padding on the first frame so receivers
-        // can rely on non-zero padding_len (and to avoid a flaky test where
-        // rand::random::<u8>() == 0 with probability 1/256).
-        let padding_len: u16 = if is_first_frame {
-            (rand::random::<u8>() as u16) + 1
-        } else {
-            0
-        };
-
-        self.write_buf.put_u8(command);
-        self.write_buf.put_u16(content_len);
-        self.write_buf.put_u16(padding_len);
-        self.write_buf.put_slice(data);
+        dst.reserve(FRAME_HEADER + data.len() + padding_len as usize);
+        dst.put_u8(CMD_PADDING_CONTINUE);
+        dst.put_u16(data.len() as u16);
+        dst.put_u16(padding_len);
+        dst.put_slice(data);
         for _ in 0..padding_len {
-            self.write_buf.put_u8(rand::random::<u8>());
+            dst.put_u8(rand::random::<u8>());
         }
-
-        self.write_buf_app_data = is_app_data;
+        Ok(())
     }
 }
-
-// ---------------------------------------------------------------------------
-// AsyncRead
-// ---------------------------------------------------------------------------
-
-impl AsyncRead for VisionStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut(); // safe: VisionStream is Unpin
-
-        loop {
-            // 1. Return already-decoded data.
-            if !this.decoded.is_empty() {
-                let amt = this.decoded.len().min(buf.remaining());
-                buf.put_slice(&this.decoded[..amt]);
-                this.decoded.advance(amt);
-                return Poll::Ready(Ok(()));
-            }
-
-            // 2. Direct/splice mode: raw passthrough.
-            if this.read_state.is_done() {
-                return Pin::new(&mut this.inner).poll_read(cx, buf);
-            }
-
-            // 3. Decode Vision frames from the raw buffer.
-            let changed = decode_vision_frames(
-                &mut this.raw,
-                &mut this.decoded,
-                &mut this.read_state,
-                &mut this.server_uuid_consumed,
-            );
-
-            // Signal the underlying SplicableTlsStream to bypass TLS.
-            if this.read_state == ReadState::Direct
-                && let Some(flag) = &this.read_splice_flag
-            {
-                flag.store(true, Ordering::Release);
-            }
-
-            if changed || this.read_state.is_done() {
-                continue;
-            }
-
-            // 4. Need more raw bytes — read from inner into a local buffer
-            //    (avoids borrowing `this.raw` and `this.inner` simultaneously).
-            let mut tmp = [0u8; 8192];
-            let mut tmp_buf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    let filled = tmp_buf.filled();
-                    if filled.is_empty() {
-                        if !this.raw.is_empty() {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "connection closed with incomplete Vision frame",
-                            )));
-                        }
-                        return Poll::Ready(Ok(()));
-                    }
-
-                    this.raw.extend_from_slice(filled);
-                }
-            }
-        }
-    }
-}
-
-/// Drain Vision frames from `raw` into `decoded`.
-///
-/// Returns `true` if any content bytes were produced or `read_state` changed.
-fn decode_vision_frames(
-    raw: &mut BytesMut,
-    decoded: &mut BytesMut,
-    read_state: &mut ReadState,
-    server_uuid_consumed: &mut bool,
-) -> bool {
-    let before = decoded.len();
-
-    loop {
-        // First server frame is preceded by the 16-byte server UUID.
-        if !*server_uuid_consumed {
-            if raw.len() < 16 + 5 {
-                break; // need UUID (16) + frame header (5)
-            }
-            raw.advance(16);
-            *server_uuid_consumed = true;
-        }
-
-        // Frame header: [command:1][content_len:2 BE][padding_len:2 BE]
-        if raw.len() < 5 {
-            break;
-        }
-        let command = raw[0];
-        let content_len = u16::from_be_bytes([raw[1], raw[2]]) as usize;
-        let padding_len = u16::from_be_bytes([raw[3], raw[4]]) as usize;
-
-        if raw.len() < 5 + content_len + padding_len {
-            break; // incomplete frame — wait for more data
-        }
-
-        raw.advance(5);
-        decoded.extend_from_slice(&raw[..content_len]);
-        raw.advance(content_len);
-        raw.advance(padding_len);
-
-        // CMD_PADDING_END (0x01): Vision framing done, stay in TLS.
-        // CMD_PADDING_DIRECT (0x02): Vision framing done, enter XTLS-splice.
-        if command == CMD_PADDING_END {
-            *read_state = ReadState::End;
-            decoded.extend_from_slice(raw);
-            raw.clear();
-            break;
-        } else if command == CMD_PADDING_DIRECT {
-            *read_state = ReadState::Direct;
-            decoded.extend_from_slice(raw);
-            raw.clear();
-            break;
-        }
-    }
-
-    read_state.is_done() || decoded.len() > before
-}
-
-// ---------------------------------------------------------------------------
-// AsyncWrite
-// ---------------------------------------------------------------------------
-
-impl AsyncWrite for VisionStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut(); // safe: VisionStream is Unpin
-
-        // After the splice transition, send raw bytes.
-        if this.write_direct {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
-        }
-
-        let orig_len = buf.len();
-
-        // Build the Vision frame for `buf` if we don't already have one
-        // pending from a previous Pending-returning call.
-        if this.write_buf.is_empty() {
-            this.build_vision_frame(buf);
-        }
-
-        // Write all pending framed bytes to the inner stream.
-        loop {
-            if this.write_buf.is_empty() {
-                break;
-            }
-            let n = {
-                let pending: &[u8] = &this.write_buf;
-                // `pending` borrows `this.write_buf` (field A)
-                // `&mut this.inner` borrows `this.inner` (field B) — disjoint
-                match Pin::new(&mut this.inner).poll_write(cx, pending) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "broken pipe",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => n,
-                }
-            }; // `pending` borrow ends here
-            this.write_buf.advance(n);
-        }
-
-        // All framed bytes written.
-        if this.write_buf_app_data {
-            this.write_direct = true;
-            this.write_buf_app_data = false;
-            // Signal the underlying SplicableTlsStream to bypass TLS.
-            if let Some(flag) = &this.write_splice_flag {
-                flag.store(true, Ordering::Release);
-            }
-        }
-        Poll::Ready(Ok(orig_len))
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-impl crate::proxy::ProxyStream for VisionStream {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     const TEST_UUID_STR: &str = "5415d8e0-df92-3655-afa4-b79de66413f5";
     const TEST_UUID: [u8; 16] = [
@@ -392,7 +174,7 @@ mod tests {
     fn make_vision_pair() -> (VisionStream, tokio::io::DuplexStream) {
         let (client, server) = tokio::io::duplex(65536);
         (
-            VisionStream::new(Box::new(client), TEST_UUID_STR.to_owned(), None)
+            new_vision_stream(Box::new(client), TEST_UUID_STR.to_owned(), None)
                 .unwrap(),
             server,
         )
@@ -402,13 +184,11 @@ mod tests {
     -> (VisionStream, tokio::io::DuplexStream, Arc<AtomicBool>) {
         let (client, server) = tokio::io::duplex(65536);
         let read_flag = Arc::new(AtomicBool::new(false));
-        let write_flag = Arc::new(AtomicBool::new(false));
         let opts = VisionOptions {
             read_flag: Arc::clone(&read_flag),
-            write_flag,
         };
         (
-            VisionStream::new(
+            new_vision_stream(
                 Box::new(client),
                 TEST_UUID_STR.to_owned(),
                 Some(opts),
@@ -480,32 +260,127 @@ mod tests {
         assert_eq!(plen, 0);
     }
 
+    /// Only the server switches to direct copy, so ApplicationData must be
+    /// framed like any other payload and later writes must stay framed too
+    /// (a client-side `CMD_PADDING_DIRECT` would make the server read raw
+    /// bytes while this side still encrypts).
     #[tokio::test]
-    async fn test_write_app_data_uses_direct_command_and_switches_to_raw() {
+    async fn test_write_app_data_stays_framed() {
         let (mut vs, mut server) = make_vision_pair();
 
-        // Send a fake TLS ApplicationData record.
-        let app_data = [TLS_APPLICATION_DATA, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4];
-        vs.write_all(&app_data).await.unwrap();
+        // A fake TLS ApplicationData record.
+        let app_data = [0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4];
+        let written = vs.write(&app_data).await.unwrap();
+        assert_eq!(written, app_data.len());
         vs.flush().await.unwrap();
 
         let mut buf = vec![0u8; 65536];
         let n = server.read(&mut buf).await.unwrap();
         let received = &buf[..n];
 
-        // UUID prefix on first frame, then CMD_PADDING_DIRECT.
+        // UUID prefix on first frame, then a plain Continue frame.
         assert_eq!(&received[..16], &TEST_UUID);
         let (cmd, content, ..) = parse_frame(received, 16);
-        assert_eq!(cmd, CMD_PADDING_DIRECT);
+        assert_eq!(cmd, CMD_PADDING_CONTINUE);
         assert_eq!(content, app_data);
 
-        // Next write must be raw (no Vision framing).
-        let raw_payload = b"raw bytes after splice";
-        vs.write_all(raw_payload).await.unwrap();
+        // The next write must still be Vision-framed.
+        let payload = b"more app data";
+        assert_eq!(vs.write(payload).await.unwrap(), payload.len());
         vs.flush().await.unwrap();
 
         let n = server.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], raw_payload.as_slice());
+        let (cmd, content, plen, next) = parse_frame(&buf[..n], 0);
+        assert_eq!(cmd, CMD_PADDING_CONTINUE);
+        assert_eq!(content, payload);
+        assert_eq!(plen, 0);
+        assert_eq!(next, n, "exactly one frame on the wire");
+    }
+
+    /// Read exactly one Vision frame (no UUID prefix) off the wire.
+    async fn read_frame(server: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>, u16) {
+        let mut head = [0u8; 5];
+        server.read_exact(&mut head).await.unwrap();
+        let content_len = u16::from_be_bytes([head[1], head[2]]) as usize;
+        let padding_len = u16::from_be_bytes([head[3], head[4]]);
+        let mut content = vec![0u8; content_len];
+        server.read_exact(&mut content).await.unwrap();
+        let mut padding = vec![0u8; padding_len as usize];
+        server.read_exact(&mut padding).await.unwrap();
+        (head[0], content, padding_len)
+    }
+
+    /// A caller may switch buffers after `Pending` (e.g. a cancelled write in
+    /// `select!`).  The returned count must never exceed the current buffer,
+    /// and bytes reported as written must actually reach the wire.
+    #[tokio::test]
+    async fn test_write_after_pending_with_different_buffer() {
+        // Tiny pipe so the first frame cannot be written in one go.
+        let (client, mut server) = tokio::io::duplex(8);
+        let mut vs =
+            new_vision_stream(Box::new(client), TEST_UUID_STR.to_owned(), None)
+                .unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        // The frame is accepted even though the pipe is full.
+        let first = [0xaau8; 100];
+        match Pin::new(&mut vs).poll_write(&mut cx, &first) {
+            Poll::Ready(Ok(n)) => assert_eq!(n, first.len()),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // A different, shorter buffer must not be reported as written while
+        // the earlier frame is still pending.
+        assert!(Pin::new(&mut vs).poll_write(&mut cx, b"z").is_pending());
+
+        let reader = tokio::spawn(async move {
+            let mut uuid = [0u8; 16];
+            server.read_exact(&mut uuid).await.unwrap();
+            assert_eq!(uuid, TEST_UUID);
+            let (cmd, content, _) = read_frame(&mut server).await;
+            assert_eq!(cmd, CMD_PADDING_CONTINUE);
+            assert_eq!(content, [0xaau8; 100]);
+            let (cmd, content, plen) = read_frame(&mut server).await;
+            assert_eq!(cmd, CMD_PADDING_CONTINUE);
+            assert_eq!(content, b"z");
+            assert_eq!(plen, 0);
+        });
+
+        assert_eq!(vs.write(b"z").await.unwrap(), 1);
+        vs.flush().await.unwrap();
+        reader.await.unwrap();
+    }
+
+    /// `content_len` is a `u16`: a larger write is split into several frames
+    /// instead of silently truncating the length field.
+    #[tokio::test]
+    async fn test_write_splits_payload_larger_than_u16() {
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let mut vs =
+            new_vision_stream(Box::new(client), TEST_UUID_STR.to_owned(), None)
+                .unwrap();
+
+        let payload = vec![0x5au8; MAX_FRAME_CONTENT + 100];
+        let written = vs.write(&payload).await.unwrap();
+        assert_eq!(written, MAX_FRAME_CONTENT, "first frame is capped");
+        vs.flush().await.unwrap();
+
+        let mut uuid = [0u8; 16];
+        server.read_exact(&mut uuid).await.unwrap();
+        assert_eq!(&uuid, &TEST_UUID);
+        let (cmd, content, _) = read_frame(&mut server).await;
+        assert_eq!(cmd, CMD_PADDING_CONTINUE);
+        assert_eq!(content.len(), MAX_FRAME_CONTENT);
+        assert_eq!(content, payload[..MAX_FRAME_CONTENT]);
+
+        // Remainder goes out as its own frame.
+        let rest = &payload[MAX_FRAME_CONTENT..];
+        assert_eq!(vs.write(rest).await.unwrap(), rest.len());
+        vs.flush().await.unwrap();
+        let (cmd, content, plen) = read_frame(&mut server).await;
+        assert_eq!(cmd, CMD_PADDING_CONTINUE);
+        assert_eq!(content, rest);
+        assert_eq!(plen, 0);
     }
 
     // -----------------------------------------------------------------------
@@ -688,5 +563,29 @@ mod tests {
         let mut expected = part1.to_vec();
         expected.extend_from_slice(part2);
         assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn test_read_frames_split_anywhere() {
+        use crate::common::io::chunked::tests::{Scripted, Step};
+
+        let mut wire =
+            server_first_frame(&TEST_UUID, CMD_PADDING_CONTINUE, b"one", 3);
+        wire.extend(server_frame(CMD_PADDING_CONTINUE, b"two"));
+        wire.extend(server_frame(CMD_PADDING_DIRECT, b"three"));
+        wire.extend_from_slice(b"raw");
+        for cut in 1..wire.len() {
+            let inner = Scripted::new(vec![
+                Step::Data(wire[..cut].to_vec()),
+                Step::Pending,
+                Step::Data(wire[cut..].to_vec()),
+            ]);
+            let mut vs =
+                new_vision_stream(Box::new(inner), TEST_UUID_STR.to_owned(), None)
+                    .unwrap();
+            let mut out = Vec::new();
+            vs.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"onetwothreeraw", "cut {cut}");
+        }
     }
 }

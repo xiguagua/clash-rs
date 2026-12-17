@@ -8,7 +8,8 @@ use crate::{
     config::internal::proxy::OutboundTrojan,
     proxy::{
         HandlerCommonOptions,
-        transport::{GrpcClient, TlsClient, TransportLayer, WsClient},
+        converters::utils::{Network, build_transport},
+        transport::{TLSOptions, TlsClient, TransportLayer},
         trojan::{Handler, HandlerOptions},
     },
 };
@@ -37,72 +38,45 @@ impl TryFrom<&OutboundTrojan> for Handler {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
                 connector: s.common_opts.connect_via.clone(),
-                ..Default::default()
             },
             server: s.common_opts.server.to_owned(),
             port: s.common_opts.port,
             password: s.password.clone(),
             udp: s.udp.unwrap_or_default(),
             tls: {
-                let client = TlsClient::new(
+                let client = TlsClient::new(TLSOptions {
                     skip_cert_verify,
-                    s.sni
-                        .as_ref()
-                        .map(|x| x.to_owned())
-                        .unwrap_or(s.common_opts.server.to_owned()),
-                    s.alpn.clone().or(Some({
-                        let network = s.network.as_deref();
-                        let alpn: &[&str] = if let Some("ws") = network {
-                            &DEFAULT_WS_ALPN
-                        } else {
-                            &DEFAULT_ALPN
+                    sni: s.sni.as_ref().unwrap_or(&s.common_opts.server).clone(),
+                    alpn: s.alpn.clone().unwrap_or_else(|| {
+                        let alpn: &[&str] = match s.network.as_deref() {
+                            Some("ws") => &DEFAULT_WS_ALPN,
+                            _ => &DEFAULT_ALPN,
                         };
-
-                        alpn.iter()
-                            .copied()
-                            .map(|x| x.to_owned())
-                            .collect::<Vec<String>>()
-                    })),
-                    None,
-                    s.tls_cert.as_deref(),
-                    s.tls_key.as_deref(),
-                )?;
+                        alpn.iter().map(|x| x.to_string()).collect()
+                    }),
+                    tls_cert: s.tls_cert.clone(),
+                    tls_key: s.tls_key.clone(),
+                    ..Default::default()
+                })?;
                 Some(TransportLayer::Tls(client))
             },
-            transport: s
-                .network
-                .as_ref()
-                .map(|x| match x.as_str() {
-                    "ws" => s
-                        .ws_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: WsClient = (x, &s.common_opts)
-                                .try_into()
-                                .expect("invalid ws_opts");
-                            TransportLayer::Ws(client)
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "ws_opts is required for ws".to_owned(),
-                        )),
-                    "grpc" => s
-                        .grpc_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: GrpcClient =
-                                (s.sni.clone(), x, &s.common_opts)
-                                    .try_into()
-                                    .expect("invalid grpc_opts");
-                            TransportLayer::Grpc(client)
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "grpc_opts is required for grpc".to_owned(),
-                        )),
-                    _ => Err(Error::InvalidConfig(format!(
+            transport: match s.network.as_deref() {
+                Some(x) if !matches!(x, "tcp" | "ws" | "grpc") => {
+                    return Err(Error::InvalidConfig(format!(
                         "unsupported trojan network: {x}"
-                    ))),
-                })
-                .transpose()?,
+                    )));
+                }
+                kind => build_transport(
+                    &Network {
+                        kind,
+                        sni: s.sni.as_ref(),
+                        ws: s.ws_opts.as_ref(),
+                        grpc: s.grpc_opts.as_ref(),
+                        ..Default::default()
+                    },
+                    &s.common_opts,
+                )?,
+            },
         });
         Ok(h)
     }

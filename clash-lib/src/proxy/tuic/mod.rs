@@ -1,61 +1,43 @@
-mod compat;
-mod handle_stream;
-mod handle_task;
+mod datagram;
 pub(crate) mod types;
 
 use crate::{
     common::tls::{DefaultTlsVerifier, build_tls_client_config},
-    proxy::{tuic::types::SocketAdderTrans, utils::new_udp_socket},
+    proxy::{self, ConnectedDatagram, ConnectedStream},
 };
 use anyhow::Result;
 use async_trait::async_trait;
 
-use tracing::debug;
-use tuic_core::quinn::{
-    ClientConfig as QuinnConfig, Endpoint as QuinnEndpoint, EndpointConfig,
-    IdleTimeout, TokioRuntime, TransportConfig as QuinnTransportConfig, VarInt,
-    bbr::BbrConfig,
-    congestion::{Bbr3Config, CubicConfig, NewRenoConfig},
-    crypto::rustls::QuicClientConfig,
-};
-
 use erased_serde::Serialize as ErasedSerialize;
-use std::{
-    collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr},
-    sync::{
-        Arc,
-        atomic::{AtomicU16, Ordering},
-    },
-    time::Duration,
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use wind_core::AppContext;
+use wind_quinn::VarInt;
+use wind_tuic::quinn::outbound::{
+    CryptoWrapper, PeerResolver, ReconnectConfig, SocketWrapper, TuicOutbound,
+    TuicOutboundOpts, UdpSocketFactory,
 };
 
 use uuid::Uuid;
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     proxy::{
         DialWithConnector,
-        tuic::types::{ServerAddr, TuicEndpoint},
+        quic_offload::{
+            Deferral,
+            wind::{DeferredClientConfig, OffloadSocket},
+        },
+        tuic::types::ServerAddr,
+        utils::{DialCache, new_udp_socket_blocking},
     },
     session::Session,
 };
 
-use crate::session::SocksAddr as ClashSocksAddr;
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
-
-use self::types::{CongestionControl, TuicConnection, UdpRelayMode, UdpSession};
+use self::types::{CongestionControl, UdpRelayMode};
 
 use super::{
     ConnectorType, HandlerCommonOptions, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse, datagram::UdpPacket,
+    PlainProxyAPIResponse,
 };
 
 #[derive(Debug, Clone)]
@@ -96,9 +78,18 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
-    ep: OnceCell<TuicEndpoint>,
-    conn: AsyncMutex<Option<Arc<TuicConnection>>>,
-    next_assoc_id: AtomicU16,
+    /// Shared with the Wind outbound; cancelling it on drop stops the
+    /// reconnect supervisor and closes the connection.
+    ctx: Arc<AppContext>,
+    outbound: DialCache<Connected>,
+}
+
+/// An outbound and its context.
+#[derive(Clone)]
+struct Connected {
+    outbound: Arc<TuicOutbound>,
+    /// A child of the handler's: cancelled when the outbound is retired.
+    ctx: Arc<AppContext>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -106,6 +97,12 @@ impl std::fmt::Debug for Handler {
         f.debug_struct("Tuic")
             .field("name", &self.opts.name)
             .finish()
+    }
+}
+
+impl Drop for Handler {
+    fn drop(&mut self) {
+        self.ctx.token.cancel();
     }
 }
 
@@ -133,7 +130,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
         self.do_connect_stream(sess, resolver).await.map_err(|e| {
             tracing::error!("{:?}", e);
             std::io::Error::other(e.to_string())
@@ -144,7 +141,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         self.do_connect_datagram(sess, resolver).await.map_err(|e| {
             tracing::error!("{:?}", e);
             std::io::Error::other(e.to_string())
@@ -166,11 +163,6 @@ impl PlainProxyAPIResponse for Handler {
         let mut m = HashMap::new();
         m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert("uuid".to_owned(), Box::new(self.opts.uuid.to_string()) as _);
-        m.insert(
-            "password".to_owned(),
-            Box::new(self.opts.password.clone()) as _,
-        );
         let udp_relay_mode = match &self.opts.udp_relay_mode {
             crate::proxy::tuic::types::UdpRelayMode::Native => "native",
             crate::proxy::tuic::types::UdpRelayMode::Quic => "quic",
@@ -196,277 +188,217 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            ep: OnceCell::new(),
-            conn: AsyncMutex::new(None),
-            next_assoc_id: AtomicU16::new(0),
+            ctx: Arc::new(AppContext::default()),
+            outbound: DialCache::default(),
         }
     }
 
-    /// Compute Quinn `max_idle_timeout` and `keep_alive_interval` from the
-    /// configured `idle_timeout` and `heartbeat_interval`.
+    /// Build the Wind TUIC outbound for this handler's configuration.
     ///
-    /// - `idle_timeout == 0` disables the local QUIC idle timeout (`None`).
-    /// - `heartbeat_interval == 0` disables QUIC keep-alive PINGs (`None`).
-    /// - Otherwise, the keep-alive interval is capped at `idle_timeout / 2` so
-    ///   at least two PINGs fit inside the idle window (never exceeding the
-    ///   idle timeout even when `idle_timeout < 2s`), with a 1s floor when the
-    ///   idle window allows it.
-    fn compute_timeouts(
-        idle_timeout: Duration,
-        heartbeat_interval: Duration,
-    ) -> Result<(Option<IdleTimeout>, Option<Duration>)> {
-        let max_idle_timeout =
-            if idle_timeout.is_zero() {
-                None
-            } else {
-                Some(idle_timeout.try_into().map_err(|e| {
-                    anyhow::anyhow!("invalid tuic idle-timeout: {e}")
-                })?)
-            };
-
-        let keep_alive_interval = if heartbeat_interval.is_zero() {
-            None
-        } else if idle_timeout.is_zero() {
-            Some(heartbeat_interval.max(Duration::from_secs(1)))
-        } else {
-            let half_idle = (idle_timeout / 2).max(Duration::from_millis(1));
-            let floor = Duration::from_secs(1).min(half_idle);
-            Some(heartbeat_interval.min(half_idle).max(floor))
-        };
-
-        Ok((max_idle_timeout, keep_alive_interval))
-    }
-
-    async fn init_endpoint(
+    /// The rustls `ClientConfig` is built here (mTLS, custom verifier,
+    /// `disable-sni`, ALPN) and handed to Wind verbatim so the whole
+    /// connection/TLS surface stays under Clash's configuration.
+    async fn init_outbound(
         opts: HandlerOptions,
+        ctx: Arc<AppContext>,
         resolver: ThreadSafeDNSResolver,
         sess: &Session,
-    ) -> Result<TuicEndpoint> {
+    ) -> Result<Arc<TuicOutbound>> {
+        anyhow::ensure!(
+            !opts.heartbeat_interval.is_zero(),
+            "TUIC heartbeat interval must be positive"
+        );
+        anyhow::ensure!(
+            !opts.gc_interval.is_zero(),
+            "TUIC GC interval must be positive"
+        );
         let verifier =
             Arc::new(DefaultTlsVerifier::new(None, opts.skip_cert_verify));
         let mut crypto = build_tls_client_config(
             verifier,
             opts.tls_cert.as_deref(),
             opts.tls_key.as_deref(),
+            None,
         )
         .map_err(|e| anyhow::anyhow!("tuic TLS: {e}"))?;
         // TODO(error-handling) if alpn not match the following error will be
         // throw: aborted by peer: the cryptographic handshake failed: error
         // 120: peer doesn't support any known protocol
         crypto.alpn_protocols.clone_from(&opts.alpn);
-        crypto.enable_early_data = true;
+        crypto.enable_early_data = opts.reduce_rtt;
         crypto.enable_sni = !opts.disable_sni;
 
-        let mut quinn_config =
-            QuinnConfig::new(Arc::new(QuicClientConfig::try_from(crypto)?));
-        let mut transport_config = QuinnTransportConfig::default();
-        let (max_idle_timeout, keep_alive_interval) =
-            Self::compute_timeouts(opts.idle_timeout, opts.heartbeat_interval)?;
+        let server = ServerAddr::new(
+            opts.server.clone(),
+            opts.port,
+            opts.ip.as_ref().and_then(|ip| ip.parse().ok()),
+            opts.sni.clone(),
+        );
+        let peer_addr = server.resolve(&resolver).await?;
 
-        transport_config
-            .max_concurrent_bidi_streams(opts.max_open_stream)
-            .max_concurrent_uni_streams(opts.max_open_stream)
-            .send_window(opts.send_window)
-            .stream_receive_window(opts.receive_window)
-            // TUIC "heartbeat" datagrams are unreliable and are skipped while
-            // no relay tasks are active (see `cyclical_tasks`), so they cannot
-            // be the only thing keeping an idle connection alive. A QUIC PING
-            // (this is what mihomo's KeepAlivePeriod does) is retransmitted and
-            // keeps NAT mappings and the server's idle timer alive.
-            .keep_alive_interval(keep_alive_interval)
-            .max_idle_timeout(max_idle_timeout);
-        match opts.congestion_controller {
-            CongestionControl::Cubic => transport_config
-                .congestion_controller_factory(Arc::new(CubicConfig::default())),
-            CongestionControl::NewReno => transport_config
-                .congestion_controller_factory(Arc::new(NewRenoConfig::default())),
-            CongestionControl::Bbr => transport_config
-                .congestion_controller_factory(Arc::new(BbrConfig::default())),
-            CongestionControl::Bbr3 => transport_config
-                .congestion_controller_factory(Arc::new(Bbr3Config::default())),
+        // Re-resolve the server before each Wind reconnect so DNS rotation and
+        // failover are followed instead of pinning the address resolved above.
+        // An explicit `ip` override still short-circuits inside `resolve`.
+        let peer_resolver: PeerResolver = {
+            let server = server.clone();
+            let resolver = resolver.clone();
+            Arc::new(move || {
+                let server = server.clone();
+                let resolver = resolver.clone();
+                Box::pin(async move {
+                    server.resolve(&resolver).await.map_err(|e| e.to_string())
+                })
+            })
         };
 
-        quinn_config.transport_config(Arc::new(transport_config));
-
-        // TODO: we should try to resolve the server address once?
-        let socket = {
-            if resolver.ipv6() {
-                new_udp_socket(
-                    Some((Ipv6Addr::UNSPECIFIED, 0).into()),
-                    sess.iface.as_ref(),
-                    #[cfg(target_os = "linux")]
-                    sess.so_mark,
-                    None,
-                )
-                .await?
-            } else {
-                new_udp_socket(
-                    Some((Ipv4Addr::UNSPECIFIED, 0).into()),
-                    None,
-                    #[cfg(target_os = "linux")]
-                    sess.so_mark,
-                    None,
-                )
-                .await?
-            }
+        // Preserve Clash's outbound socket policy: bind the QUIC UDP socket to
+        // the selected interface and/or set the Linux routing mark, so policy
+        // routing and TUN setups don't leak the TUIC connection out the wrong
+        // egress (or route it back through the tunnel).
+        let socket_factory: UdpSocketFactory = {
+            let iface = sess.iface.clone();
+            let so_mark = sess.so_mark;
+            Arc::new(move |peer: std::net::SocketAddr| {
+                new_udp_socket_blocking(None, iface.as_ref(), so_mark, Some(peer))
+            })
         };
 
-        debug!("binding socket to: {:?}", socket.local_addr()?);
+        // Sends and 1-RTT packet protection run on a dedicated thread, so
+        // quinn's connection driver only builds packets (see `quic_offload`).
+        // Wind applies both wrappers to the endpoint it reuses across
+        // reconnects, so they share one deferral.
+        let deferral = Arc::new(Deferral::default());
+        let socket_wrapper: SocketWrapper = {
+            let deferral = deferral.clone();
+            Arc::new(move |socket| {
+                Ok(Box::new(OffloadSocket::new(socket, deferral.clone())?) as _)
+            })
+        };
+        let crypto_wrapper: CryptoWrapper = Arc::new(move |inner| {
+            Arc::new(DeferredClientConfig {
+                inner,
+                deferral: deferral.clone(),
+            })
+        });
 
-        let endpoint = QuinnEndpoint::new(
-            EndpointConfig::default(),
-            None,
-            socket.into_std()?,
-            Arc::new(TokioRuntime),
-        )?;
-
-        endpoint.set_default_client_config(quinn_config);
-
-        // Parse ip field if provided
-        let ip_addr = opts.ip.as_ref().and_then(|ip_str| ip_str.parse().ok());
-
-        let endpoint = TuicEndpoint {
-            ep: endpoint,
-            server: ServerAddr::new(opts.server, opts.port, ip_addr, opts.sni),
-            uuid: opts.uuid,
-            password: Arc::from(opts.password.into_bytes().into_boxed_slice()),
-            udp_relay_mode: opts.udp_relay_mode,
+        let wind_opts = TuicOutboundOpts {
+            peer_addr,
+            peer_resolver: Some(peer_resolver),
+            sni: server.server_name().to_owned(),
+            auth: (
+                opts.uuid,
+                Arc::from(opts.password.clone().into_bytes().into_boxed_slice()),
+            ),
             zero_rtt_handshake: opts.reduce_rtt,
             heartbeat: opts.heartbeat_interval,
             gc_interval: opts.gc_interval,
             gc_lifetime: opts.gc_lifetime,
+            skip_cert_verify: opts.skip_cert_verify,
+            alpn: opts
+                .alpn
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect(),
+            reconnect: ReconnectConfig::default(),
+            client_config: Some(Arc::new(crypto)),
+            congestion_control: opts.congestion_controller.into(),
+            max_concurrent_bi_streams: Some(
+                u32::try_from(opts.max_open_stream.into_inner()).unwrap_or(u32::MAX),
+            ),
+            max_concurrent_uni_streams: Some(
+                u32::try_from(opts.max_open_stream.into_inner()).unwrap_or(u32::MAX),
+            ),
+            send_window: Some(opts.send_window),
+            stream_receive_window: Some(opts.receive_window.into_inner()),
+            max_idle_time: Some(opts.idle_timeout),
+            udp_relay_mode: opts.udp_relay_mode.into(),
+            socket_factory: Some(socket_factory),
+            socket_wrapper: Some(socket_wrapper),
+            crypto_wrapper: Some(crypto_wrapper),
         };
 
-        Ok(endpoint)
+        let outbound = tokio::time::timeout(
+            opts.request_timeout,
+            TuicOutbound::new(ctx, wind_opts),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("TUIC connect timed out"))?
+        .map_err(|e| anyhow::anyhow!("TUIC connect: {e}"))?;
+        outbound
+            .start_poll()
+            .await
+            .map_err(|e| anyhow::anyhow!("TUIC poll: {e}"))?;
+        Ok(Arc::new(outbound))
     }
 
-    async fn get_conn(
+    /// The outbound for the session's interface binding.
+    async fn get_outbound(
         &self,
-        resolver: &ThreadSafeDNSResolver,
         sess: &Session,
-    ) -> Result<Arc<TuicConnection>> {
-        let endpoint = self
-            .ep
-            .get_or_try_init(|| {
-                Self::init_endpoint(self.opts.clone(), resolver.clone(), sess)
-            })
-            .await?;
-
-        let fut = async {
-            let mut guard = self.conn.lock().await;
-
-            let conn = match guard.as_ref() {
-                None => {
-                    // init
-                    let new_conn = endpoint.connect(resolver, false).await?;
-                    *guard = Some(new_conn.clone());
-                    new_conn
-                }
-                Some(existing) if existing.check_open().is_err() => {
-                    // reconnect
-                    let new_conn = endpoint.connect(resolver, true).await?;
-                    *guard = Some(new_conn.clone());
-                    new_conn
-                }
-                Some(existing) => existing.clone(),
-            };
-
-            Ok(conn)
-        };
-
-        tokio::time::timeout(self.opts.request_timeout, fut).await?
+        resolver: &ThreadSafeDNSResolver,
+    ) -> Result<Connected> {
+        self.outbound
+            .get_or_dial(
+                sess.iface.as_ref(),
+                // Wind reconnects by itself.
+                |_| true,
+                |retired| retired.ctx.token.cancel(),
+                || async {
+                    let ctx = Arc::new(AppContext {
+                        tasks: Default::default(),
+                        token: self.ctx.token.child_token(),
+                    });
+                    let outbound = Self::init_outbound(
+                        self.opts.clone(),
+                        ctx.clone(),
+                        resolver.clone(),
+                        sess,
+                    )
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                    Ok(Connected { outbound, ctx })
+                },
+            )
+            .await
+            .map_err(anyhow::Error::msg)
     }
 
     async fn do_connect_stream(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> Result<BoxedInstrumentedStream> {
-        let conn = self.get_conn(&resolver, sess).await?;
-        let dest = sess.destination.clone().into_tuic();
-        let tuic_tcp = conn.connect_tcp(dest).await?;
-        let s = InstrumentedStreamWrapper::new(tuic_tcp);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+    ) -> Result<ConnectedStream> {
+        let Connected { outbound, .. } = self.get_outbound(sess, &resolver).await?;
+        let dest = sess.destination.clone().into();
+        let io = tokio::time::timeout(
+            self.opts.request_timeout,
+            outbound.connect_tcp(&dest),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("TUIC stream connect timed out"))?
+        .map_err(|e| anyhow::anyhow!("TUIC stream connect: {e}"))?;
+        Ok(proxy::Connected::new(Box::new(io), self.name()))
     }
 
     async fn do_connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> Result<BoxedInstrumentedDatagram> {
-        let conn = self.get_conn(&resolver, sess).await?;
-        let assos_id = self.next_assoc_id.fetch_add(1, Ordering::SeqCst);
-        let quic_udp = TuicDatagramOutbound::new(assos_id, conn, sess.source.into());
-        let s = InstrumentedDatagramWrapper::new(quic_udp);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+    ) -> Result<ConnectedDatagram> {
+        let Connected { outbound, ctx } = self.get_outbound(sess, &resolver).await?;
+        let quic_udp = datagram::new_datagram(outbound, ctx, sess);
+        Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
     }
 }
-
-#[derive(Debug)]
-struct TuicDatagramOutbound {
-    send_tx: tokio_util::sync::PollSender<UdpPacket>,
-    recv_rx: tokio::sync::mpsc::Receiver<UdpPacket>,
-}
-
-impl TuicDatagramOutbound {
-    pub fn new(
-        assoc_id: u16,
-        conn: Arc<TuicConnection>,
-        local_addr: ClashSocksAddr,
-    ) -> Self {
-        // TODO not sure about the size of buffer
-        let (send_tx, send_rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-        let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-        let udp_sessions = conn.udp_sessions.clone();
-        tokio::spawn(async move {
-            // capture vars
-            let (mut send_rx, recv_tx) = (send_rx, recv_tx);
-            udp_sessions.write().await.insert(
-                assoc_id,
-                UdpSession {
-                    incoming: recv_tx,
-                    local_addr,
-                },
-            );
-            while let Some(next_send) = send_rx.recv().await {
-                let res = conn
-                    .outgoing_udp(
-                        next_send.data.into(),
-                        next_send.dst_addr.into_tuic(),
-                        assoc_id,
-                    )
-                    .await;
-                if res.is_err() {
-                    break;
-                }
-            }
-            // TuicDatagramOutbound dropped or outgoing_udp occurs error
-            tracing::info!(
-                "[udp] [dissociate] closing UDP session [{assoc_id:#06x}]"
-            );
-            _ = conn.dissociate(assoc_id).await;
-            udp_sessions.write().await.remove(&assoc_id);
-            anyhow::Ok(())
-        });
-
-        Self {
-            send_tx: tokio_util::sync::PollSender::new(send_tx),
-            recv_rx,
-        }
-    }
-}
-
-impl crate::proxy::ProxyStream for tuic_core::quinn::Connect {}
 
 #[cfg(test)]
 pub(crate) mod test_utils;
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+    use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{test_utils::TuicServerProcess, *};
@@ -478,7 +410,7 @@ mod tests {
                 noop::NoopResolver,
             },
         },
-        session::Session,
+        session::{Session, SocksAddr as ClashSocksAddr},
     };
 
     fn gen_options(port: u16) -> anyhow::Result<HandlerOptions> {
@@ -568,11 +500,12 @@ mod tests {
             iface: None,
             country: None,
             asn: None,
-            traffic_stats: None,
+            asn_number: None,
             inbound_user: None,
+            ..Default::default()
         };
 
-        let mut stream = handler.connect_stream(&session, resolver).await?;
+        let mut stream = handler.connect_stream(&session, resolver).await?.io;
 
         for _ in 0..10 {
             stream.write_all(b"hello").await?;
@@ -583,6 +516,124 @@ mod tests {
         }
 
         drop(echo);
+        Ok(())
+    }
+
+    /// 0-RTT (`reduce-rtt`) TCP ping-pong. The first connection completes a
+    /// full handshake and caches a TLS session ticket; the second reconnects
+    /// on the same endpoint, which may resume via `into_0rtt()`. Auth must
+    /// still be sent before the Connect command on both.
+    #[tokio::test]
+    #[cfg_attr(
+        qemu_emulated,
+        ignore = "QUIC under qemu-user (cross test) is unreliable"
+    )]
+    async fn test_tuic_reduce_rtt_tcp() -> anyhow::Result<()> {
+        crate::tests::initialize();
+        let server = TuicServerProcess::start().await?;
+        let port = server.port();
+
+        let mut opts = gen_options(port)?;
+        opts.reduce_rtt = true;
+        let handler = Arc::new(Handler::new(opts));
+        handler
+            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
+            .await;
+
+        let resolver = Arc::new(NoopResolver);
+
+        let session = |target_port: u16| Session {
+            network: crate::session::Network::Tcp,
+            typ: crate::session::Type::Socks5,
+            source: "127.0.0.1:54321".parse().unwrap(),
+            destination: format!("127.0.0.1:{target_port}").parse().unwrap(),
+            resolved_ip: None,
+            so_mark: None,
+            iface: None,
+            country: None,
+            asn: None,
+            asn_number: None,
+            inbound_user: None,
+            ..Default::default()
+        };
+
+        // First connection: full handshake, which also caches a ticket.
+        let echo = TcpEchoServer::start().await?;
+        let mut stream = handler
+            .connect_stream(&session(echo.port()), resolver.clone())
+            .await?
+            .io;
+        stream.write_all(b"hello").await?;
+        stream.flush().await?;
+        let mut buf = vec![0u8; 5];
+        stream.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"world");
+        drop(stream);
+        drop(echo);
+
+        // Let the NewSessionTicket arrive before tearing the connection down.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let outbound = handler
+            .outbound
+            .get(None)
+            .expect("outbound must be initialized")
+            .outbound;
+        outbound
+            .connection
+            .load_full()
+            .inner()
+            .close(0u32.into(), b"test reconnect");
+
+        // Wait for the reconnect supervisor to swap in a fresh connection
+        // (the default backoff is 500ms).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while outbound
+            .connection
+            .load_full()
+            .inner()
+            .close_reason()
+            .is_some()
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "TUIC client did not reconnect within 10s"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Second connection: same endpoint, so it may resume with 0-RTT.
+        let echo = TcpEchoServer::start().await?;
+        let mut stream = handler
+            .connect_stream(&session(echo.port()), resolver)
+            .await?
+            .io;
+        stream.write_all(b"hello").await?;
+        stream.flush().await?;
+        stream.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"world");
+
+        drop(echo);
+        Ok(())
+    }
+
+    /// Connections to a dead server wait for one attempt, not for one each.
+    #[tokio::test]
+    async fn dead_server_fails_concurrent_connects_together() -> anyhow::Result<()> {
+        crate::tests::initialize();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let mut opts = gen_options(silent.local_addr()?.port())?;
+        opts.request_timeout = Duration::from_secs(1);
+        let handler = Handler::new(opts);
+        let sess = Session::default();
+
+        let connects = (0..5)
+            .map(|_| handler.connect_stream(&sess, Arc::new(NoopResolver) as _));
+        let results = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::join_all(connects),
+        )
+        .await?;
+        assert!(results.iter().all(Result::is_err));
         Ok(())
     }
 
@@ -623,14 +674,15 @@ mod tests {
             iface: None,
             country: None,
             asn: None,
-            traffic_stats: None,
+            asn_number: None,
             inbound_user: None,
+            ..Default::default()
         };
 
         let result = handler.connect_stream(&session, resolver).await;
         // The stream connect may succeed initially (auth is async), but
         // reading/writing should fail after the server rejects authentication.
-        if let Ok(mut stream) = result {
+        if let Ok(mut stream) = result.map(|connected| connected.io) {
             let mut buf = [0u8; 5];
             // Give the server time to process auth and close
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -688,11 +740,12 @@ mod tests {
             iface: None,
             country: None,
             asn: None,
-            traffic_stats: None,
+            asn_number: None,
             inbound_user: None,
+            ..Default::default()
         };
 
-        let mut stream = handler.connect_stream(&session, resolver).await?;
+        let mut stream = handler.connect_stream(&session, resolver).await?.io;
 
         for _ in 0..10 {
             stream.write_all(b"hello").await?;
@@ -744,11 +797,12 @@ mod tests {
             iface: None,
             country: None,
             asn: None,
-            traffic_stats: None,
+            asn_number: None,
             inbound_user: None,
+            ..Default::default()
         };
 
-        let mut stream = handler.connect_stream(&session, resolver).await?;
+        let mut stream = handler.connect_stream(&session, resolver).await?.io;
 
         for _ in 0..10 {
             stream.write_all(b"hello").await?;
@@ -762,368 +816,207 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_compute_timeouts_edge_cases() {
-        // Default: 30s idle, 3s heartbeat -> 3s keep-alive
-        let (idle, ka) = Handler::compute_timeouts(
-            Duration::from_secs(30),
-            Duration::from_secs(3),
-        )
-        .unwrap();
-        assert!(idle.is_some());
-        assert_eq!(ka, Some(Duration::from_secs(3)));
-
-        // idle_timeout == 0 disables max_idle_timeout
-        let (idle, ka) =
-            Handler::compute_timeouts(Duration::ZERO, Duration::from_secs(3))
-                .unwrap();
-        assert!(idle.is_none());
-        assert_eq!(ka, Some(Duration::from_secs(3)));
-
-        // heartbeat_interval == 0 disables keep_alive_interval
-        let (idle, ka) =
-            Handler::compute_timeouts(Duration::from_secs(30), Duration::ZERO)
-                .unwrap();
-        assert!(idle.is_some());
-        assert!(ka.is_none());
-
-        // Small idle_timeout (< 2s) keeps keep_alive_interval <= idle_timeout / 2
-        let (idle, ka) = Handler::compute_timeouts(
-            Duration::from_millis(1000),
-            Duration::from_secs(3),
-        )
-        .unwrap();
-        assert!(idle.is_some());
-        assert_eq!(ka, Some(Duration::from_millis(500)));
-
-        // Oversized idle_timeout (> VarInt::MAX ms) returns Err instead of panicking
-        let res = Handler::compute_timeouts(
-            Duration::from_millis(u64::MAX),
-            Duration::from_secs(3),
-        );
-        assert!(res.is_err());
+    /// Minimal UDP echo server: every datagram is sent back to its sender.
+    async fn spawn_udp_echo(bind: &str) -> anyhow::Result<SocketAddr> {
+        let socket = tokio::net::UdpSocket::bind(bind).await?;
+        let addr = socket.local_addr()?;
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                if socket.send_to(&buf[..n], peer).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(addr)
     }
-}
 
-#[cfg(all(test, docker_test, throughput_test))]
-mod e2e {
-    use std::io::Write as _;
+    /// UDP relay round trip in native mode: datagrams travel as `Packet`
+    /// commands and are fragmented/reassembled by both sides.
+    #[tokio::test]
+    #[cfg_attr(
+        qemu_emulated,
+        ignore = "QUIC under qemu-user (cross test) is unreliable"
+    )]
+    async fn test_tuic_udp_roundtrip_native() -> anyhow::Result<()> {
+        udp_roundtrip(UdpRelayMode::Native).await
+    }
 
-    use crate::{
-        proxy::utils::test_utils::{
-            config_helper,
-            consts::*,
-            docker_runner::{
-                DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
-            },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
-        },
-        tests::initialize,
-    };
+    /// UDP relay round trip in QUIC mode: each destination gets its own
+    /// datagram stream.
+    #[tokio::test]
+    #[cfg_attr(
+        qemu_emulated,
+        ignore = "QUIC under qemu-user (cross test) is unreliable"
+    )]
+    async fn test_tuic_udp_roundtrip_quic() -> anyhow::Result<()> {
+        udp_roundtrip(UdpRelayMode::Quic).await
+    }
 
-    const CONTAINER_PORT: u16 = 10002;
-    const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MB
+    async fn udp_roundtrip(mode: UdpRelayMode) -> anyhow::Result<()> {
+        use crate::proxy::datagram::UdpPacket;
 
-    // Inlined from tuic.toml — UUID/password auth, BBR, h3 ALPN
-    const TUIC_SERVER_CONFIG: &str = r#"server = "0.0.0.0:10002"
+        crate::tests::initialize();
+        let server = TuicServerProcess::start().await?;
+        let echo = spawn_udp_echo("127.0.0.1:0").await?;
 
-data_dir = ""
-zero_rtt_handshake = false
-dual_stack = false
+        let mut opts = gen_options(server.port())?;
+        opts.udp_relay_mode = mode;
+        let handler = Arc::new(Handler::new(opts));
+        handler
+            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
+            .await;
 
-acl = '''
-direct 0.0.0.0/0
-direct ::/0
-'''
+        let session = Session {
+            network: crate::session::Network::Udp,
+            typ: crate::session::Type::Socks5,
+            source: "127.0.0.1:54321".parse()?,
+            destination: ClashSocksAddr::Ip(echo),
+            resolved_ip: None,
+            so_mark: None,
+            iface: None,
+            country: None,
+            asn: None,
+            asn_number: None,
+            inbound_user: None,
+            ..Default::default()
+        };
 
-[users]
-00000000-0000-0000-0000-000000000001 = "passwd"
+        let mut datagram = handler
+            .connect_datagram(&session, Arc::new(NoopResolver))
+            .await?
+            .io;
 
-[tls]
-certificate = "/opt/tuic/fullchain.pem"
-private_key = "/opt/tuic/privkey.pem"
-alpn = ["h3"]
+        // Two probes on one association: the second reply must still land in
+        // this session, not a freshly registered one.
+        for probe in [b"hello-udp".as_slice(), b"second".as_slice()] {
+            datagram
+                .send(UdpPacket {
+                    data: probe.to_vec(),
+                    dst_addr: ClashSocksAddr::Ip(echo),
+                    ..Default::default()
+                })
+                .await?;
+            let reply =
+                tokio::time::timeout(Duration::from_secs(4), datagram.next())
+                    .await
+                    .expect("UDP reply timed out")
+                    .expect("UDP session ended before the reply");
+            assert_eq!(reply.data, probe);
+        }
 
-[outbound.default]
-type = "direct"
-ip_mode = "auto"
-"#;
+        Ok(())
+    }
 
-    async fn get_tuic_runner() -> anyhow::Result<DockerTestRunner> {
-        let test_config_dir = config_helper::test_config_base_dir();
-        let cert = test_config_dir.join("certs/example.org.pem");
-        let key = test_config_dir.join("certs/example.org-key.pem");
+    /// A dropped QUIC connection must end the existing UDP association instead
+    /// of silently blackholing it: the datagram stream closes so the caller
+    /// can recreate the association on the reconnected link.
+    #[tokio::test]
+    #[cfg_attr(
+        qemu_emulated,
+        ignore = "QUIC under qemu-user (cross test) is unreliable"
+    )]
+    async fn test_tuic_udp_association_ends_on_reconnect() -> anyhow::Result<()> {
+        use crate::proxy::datagram::UdpPacket;
 
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        tmp.write_all(TUIC_SERVER_CONFIG.as_bytes())?;
+        crate::tests::initialize();
+        let server = TuicServerProcess::start().await?;
+        let echo = spawn_udp_echo("127.0.0.1:0").await?;
 
-        let runner = DockerTestRunnerBuilder::new()
-            .image(IMAGE_TUIC)
-            .no_port()
-            .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/tuic/config.json"),
-                (cert.to_str().unwrap(), "/opt/tuic/fullchain.pem"),
-                (key.to_str().unwrap(), "/opt/tuic/privkey.pem"),
-            ])
-            .env(&["TUIC_FORCE_TOML=1"])
-            .build()
+        let handler = Arc::new(Handler::new(gen_options(server.port())?));
+        handler
+            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
+            .await;
+
+        let session = Session {
+            network: crate::session::Network::Udp,
+            typ: crate::session::Type::Socks5,
+            source: "127.0.0.1:54321".parse()?,
+            destination: ClashSocksAddr::Ip(echo),
+            resolved_ip: None,
+            so_mark: None,
+            iface: None,
+            country: None,
+            asn: None,
+            asn_number: None,
+            inbound_user: None,
+            ..Default::default()
+        };
+
+        let mut datagram = handler
+            .connect_datagram(&session, Arc::new(NoopResolver))
+            .await?
+            .io;
+
+        datagram
+            .send(UdpPacket {
+                data: b"hello-udp".to_vec(),
+                dst_addr: ClashSocksAddr::Ip(echo),
+                ..Default::default()
+            })
             .await?;
-        drop(tmp);
-        Ok(runner)
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_tuic_bbr() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_tuic_runner().await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("tuic container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: tuic
-    server: {server}
-    port: {port}
-    uuid: 00000000-0000-0000-0000-000000000001
-    password: passwd
-    alpn:
-      - h3
-    congestion-controller: bbr
-    disable-sni: true
-    skip-cert-verify: true
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "tuic-bbr",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
+        let reply = tokio::time::timeout(Duration::from_secs(4), datagram.next())
             .await
-    }
+            .expect("UDP reply timed out")
+            .expect("UDP session ended before the reply");
+        assert_eq!(reply.data, b"hello-udp");
 
-    #[tokio::test]
-    async fn e2e_throughput_tuic_bbr_netem() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
+        // Force the connection down; the supervisor reconnects with the
+        // default 500ms backoff.
+        let outbound = handler
+            .outbound
+            .get(None)
+            .expect("outbound must be initialized")
+            .outbound;
+        outbound
+            .connection
+            .load_full()
+            .inner()
+            .close(0u32.into(), b"test reconnect");
 
-        let container = get_tuic_runner().await?;
-        container.apply_netem(50, 1.0).await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("tuic container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
+        // The association must end rather than keep accepting sends.
+        match tokio::time::timeout(Duration::from_secs(4), datagram.next()).await {
+            Ok(None) => {}
+            other => panic!(
+                "expected the UDP association stream to end after reconnect, got \
+                 {other:?}"
+            ),
+        }
 
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: tuic
-    server: {server}
-    port: {port}
-    uuid: 00000000-0000-0000-0000-000000000001
-    password: passwd
-    alpn:
-      - h3
-    congestion-controller: bbr
-    disable-sni: true
-    skip-cert-verify: true
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
+        // Wait for the reconnect supervisor to swap in a fresh connection.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while outbound
+            .connection
+            .load_full()
+            .inner()
+            .close_reason()
+            .is_some()
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "TUIC client did not reconnect within 10s"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "tuic-bbr-netem",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
+        // A fresh association on the reconnected link must still work.
+        let mut datagram = handler
+            .connect_datagram(&session, Arc::new(NoopResolver))
+            .await?
+            .io;
+        datagram
+            .send(UdpPacket {
+                data: b"after-reconnect".to_vec(),
+                dst_addr: ClashSocksAddr::Ip(echo),
+                ..Default::default()
             })
+            .await?;
+        let reply = tokio::time::timeout(Duration::from_secs(4), datagram.next())
             .await
-    }
+            .expect("UDP reply after reconnect timed out")
+            .expect("UDP session ended before the reply after reconnect");
+        assert_eq!(reply.data, b"after-reconnect");
 
-    #[tokio::test]
-    async fn e2e_throughput_tuic_cubic() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_tuic_runner().await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("tuic container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: tuic
-    server: {server}
-    port: {port}
-    uuid: 00000000-0000-0000-0000-000000000001
-    password: passwd
-    alpn:
-      - h3
-    congestion-controller: cubic
-    disable-sni: true
-    skip-cert-verify: true
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "tuic-cubic",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_tuic_new_reno() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_tuic_runner().await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("tuic container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: tuic
-    server: {server}
-    port: {port}
-    uuid: 00000000-0000-0000-0000-000000000001
-    password: passwd
-    alpn:
-      - h3
-    congestion-controller: new_reno
-    disable-sni: true
-    skip-cert-verify: true
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "tuic-new_reno",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
+        Ok(())
     }
 }

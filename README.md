@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://github.com/Watfaq/clash-rs">
-    <img width="200" src="https://github.com/ibigbug/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272">
+  <a href="https://github.com/oxi-proxy/clash-rs">
+    <img width="200" src="clash-dashboard/public/favicon.svg" alt="ClashRS">
   </a>
 </p>
 
@@ -8,162 +8,73 @@
 
 <div align="center">
 
-A custom protocol, rule based network proxy software.
+A high-performance, rule-based network proxy core written in Rust.
 
-[![CI](https://github.com/ibigbug/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Watfaq/clash-rs/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/ibigbug/clash-rs/graph/badge.svg?token=ZQK5WB63KR)](https://codecov.io/gh/ibigbug/clash-rs)
+[![CI](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/oxi-proxy/clash-rs/graph/badge.svg)](https://codecov.io/gh/oxi-proxy/clash-rs)
+
+English | [简体中文](README.zh_CN.md)
 
 </div>
 
-## ✨ Features
+## 📚 Documentation
 
-- 🌈 Flexible traffic routing rules based off source/destination IP/Domain/GeoIP etc.
-- 📦 Local anti spoofing DNS with support of UDP/TCP/DoH/DoT remote, and expose it as a local UDP/TCP/DoH/DoT server.
-- ⚙️ AnyTLS/Hysteria2/Shadowquic/Shadowsocks/Socks5(TCP/UDP)/SSH/Tailscale/tor(onion)/Trojan/Tuic/VLess/Vmess/Wireguard(userspace) outbound support with different underlying transports(gRPC/TLS/H2/WebSocket/etc.).
-- 🔀 Multiple inbound modes: HTTP, SOCKS5, Mixed, Shadowsocks, AnyTLS, Redir, TProxy, and TUN (utun) for transparent proxying.
-- 🌍 Dynamic remote rule/proxy loader.
-- 🎵 Tracing with Jaeger
+Full user documentation — including features, supported platforms, installation, CLI flags, protocol support, and configuration reference — is hosted at **[docs.oxi-proxy.dev/clash](https://docs.oxi-proxy.dev/clash/)**:
 
-## 📡 Protocol Support
+- [User Manual](https://docs.oxi-proxy.dev/clash/en/) — Overview, key features, and supported platforms
+- [Quick Start](https://docs.oxi-proxy.dev/clash/en/quick-start/) — Prebuilt binaries, Docker, building from source, Cargo features, and minimal config
+- [CLI & Environment](https://docs.oxi-proxy.dev/clash/en/quick-start/cli/) — Command-line flags, runtime environment variables, and systemd service setup
+- [GUI Clients & Web Dashboard](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/) — Desktop/mobile clients and built-in or external dashboards
+- [Configuration Reference](https://docs.oxi-proxy.dev/clash/en/config/) — [Inbounds](https://docs.oxi-proxy.dev/clash/en/config/inbounds/), [Outbounds](https://docs.oxi-proxy.dev/clash/en/config/outbounds/), [DNS](https://docs.oxi-proxy.dev/clash/en/config/dns/), [TUN](https://docs.oxi-proxy.dev/clash/en/config/tun/), [Proxy Groups](https://docs.oxi-proxy.dev/clash/en/config/proxy-groups/), [Rules](https://docs.oxi-proxy.dev/clash/en/config/rules/), and [Providers](https://docs.oxi-proxy.dev/clash/en/config/providers/)
+- [Mihomo Compatibility & Safe Paths](https://docs.oxi-proxy.dev/clash/en/guides/compatibility/) — Migration guide and path confinement rules
+- [WebAssembly Plugins](https://docs.oxi-proxy.dev/clash/en/config/outbounds/plugin/) — Add custom outbound protocols (needs a build with the `plugin` feature, such as `plus`), and [write your own](https://docs.oxi-proxy.dev/clash/en/development/wasm-plugins/)
+- [REST API & Controller](https://docs.oxi-proxy.dev/clash/en/guides/api/) — HTTP/WebSocket controller API
+- [Developer Guide](https://docs.oxi-proxy.dev/clash/en/development/) — Workspace layout, concurrency, graceful shutdown, and error handling
 
-### Inbounds
+## 🤖 MCP & AI Assistant
 
-| Type | Description | Notes |
-|------|-------------|-------|
-| `http` | HTTP proxy | |
-| `socks` | SOCKS5 (TCP + UDP) | |
-| `mixed` | HTTP + SOCKS5 on a single port | |
-| `shadowsocks` | Shadowsocks inbound with multi-user support | `shadowsocks` feature |
-| `anytls` | AnyTLS inbound with multi-user support, GFW fallback camouflage | |
-| `tun` | TUN device for transparent proxying | All platforms |
-| `tproxy` | Transparent proxy (TCP + UDP) | Linux; `tproxy` feature |
-| `redir` | TCP redirect | Linux; `redir` feature |
-| `tunnel` | Routes all traffic to a fixed target | |
-
-### Outbounds
-
-| Protocol | Transports | Notes |
-|----------|-----------|-------|
-| `direct` | — | |
-| `reject` | — | |
-| `ss` | plain · obfs-http · obfs-tls · v2ray-plugin-ws · v2ray-plugin-ws-tls · shadow-tls | `shadowsocks` feature |
-| `socks5` | plain TCP · TLS | |
-| `anytls` | TLS | |
-| `trojan` | TLS · WebSocket+TLS · gRPC+TLS | |
-| `vmess` | TCP · TCP+TLS · WebSocket+TLS · H2+TLS · gRPC+TLS | |
-| `vless` | TLS · WebSocket+TLS · H2+TLS · gRPC+TLS · REALITY | |
-| `wireguard` | UDP (userspace) | `wireguard` feature |
-| `hysteria2` | QUIC · obfs-salamander | |
-| `tuic` | QUIC (bbr / cubic / new_reno) | `tuic` feature |
-| `shadowquic` | QUIC · over-stream | `shadowquic` feature |
-| `ssh` | SSH tunnel | `ssh` feature |
-| `tor` | Onion routing | `onion` feature (`plus` build) |
-| `tailscale` | Mesh VPN | `tailscale` feature (`plus` build) |
-
-## 🖥 Environment Support
-
-- Linux
-- macOS
-- Windows
-  - You need to copy the [wintun.dll](https://wintun.net/) file which matches your architecture to the same directory as your executable and run your program as administrator.
-- iOS
-  - [![ChocLite App Store](https://developer.apple.com/app-store/marketing/guidelines/images/badge-example-preferred_2x.png)](https://apps.apple.com/by/app/choclite/id6467517938)
-  - TestFlight Access: [TestFlight](https://testflight.apple.com/join/cLy4Ub5C)
-
-## 💰 Sponsors
-- [Fast Access Cloud](https://fast-access.cloud/)
-
-
-## 📦 Install
-
-### Use With GUI
-
-https://github.com/LibNyanpasu/clash-nyanpasu
-
-### Download Prebuilt Binary
-
-Can be found at https://github.com/Watfaq/clash-rs/releases
-
-### Docker Image
-
-https://github.com/Watfaq/clash-rs/pkgs/container/clash-rs
-
-### Local Build
-
-Dependencies
-
-* cmake (3.29 or newer)
-* libclang([LLVM](https://github.com/llvm/llvm-project/releases/tag/llvmorg-16.0.4))
-* [nasm](https://www.nasm.us/pub/nasm/releasebuilds/2.16/win64/) (Windows)
-* protoc(for geodata proto generation)
-* [pre-commit](https://pre-commit.com/) for managing git hooks
-
-```
-$ pipx install pre-commit
-$ pre-commit install
-
-$ cargo build
-```
-
-## 🔨 Usage
-
-### Example Config
-
-sample.yaml:
+ClashRS serves a [Model Context Protocol](https://modelcontextprotocol.io/) endpoint at `/mcp` on the external controller, so AI agents can explain routes, inspect failed connections, suggest rules and switch nodes. It is on whenever `external-controller` is set; turn it off with:
 
 ```yaml
-port: 7890
+mcp:
+  enable: false
 ```
 
-### Run
-```shell
--> % ./target/debug/clash-rs -c sample.yaml
-```
+- **AI agents**: `claude mcp add --transport http clash-rs http://127.0.0.1:9090/mcp`. Agents sign in with OAuth from this machine; you approve each one and choose read, write or admin access in the browser.
+- **Dashboard**: the **AI Assistant** page chats with Claude or any OpenAI-compatible model (OpenAI, DeepSeek, OpenRouter, Ollama, ...) and asks before any change. Authorized agents are listed under Settings → MCP.
 
-### Help
-```shell
--> % ./target/debug/clash-rs -h
-Usage: clash-rs [OPTIONS]
+## 📦 Downloads & Clients
 
-Options:
-  -d, --directory <DIRECTORY>      Set working directory (config-relative paths resolve from here)
-  -c, --config <FILE>              Specify configuration file [default: config.yaml] [short aliases: f]
-  -t, --test-config                Test configuration and exit
-  -v, --version                    Print clash-rs version and exit [short aliases: V]
-  -l, --log-file <LOG_FILE>        Additionally log to file
-      --help-improve               Enable crash report to help improve clash
-      --controller-ipc <IPC_PATH>  Specify the IPC path for the controller [aliases: --ext-ctl-pipe, --ext-ctl-unix]
-      --compatibility              Enable compatibility mode for mihomo-consistent behavior
-  -h, --help                       Print help
-```
+- **Prebuilt Binaries**: [GitHub Releases](https://github.com/oxi-proxy/clash-rs/releases)
+- **Container Images**: [ghcr.io/oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs/pkgs/container/clash-rs)
+  - Published `amd64` and `arm64` images run the glibc build on distroless Debian 13. Mount your configuration at `/root/.config/clash/`. To inspect YAML, run the bundled `yq` directly with `--entrypoint /usr/bin/yq`.
+- **Android**: [clash-android](https://github.com/rust-proxy/clash-android)
+- **iOS / iPadOS**: [ChocLite](https://apps.apple.com/app/id6467517938) (official iOS client built on ClashRS; beta builds on [TestFlight](https://testflight.apple.com/join/cLy4Ub5C))
 
-## FFI
+  [![Download ChocLite on the App Store](https://developer.apple.com/app-store/marketing/guidelines/images/badge-example-preferred_2x.png)](https://apps.apple.com/app/id6467517938)
 
-### Compile for apple platforms
+  For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/).
 
-To create a framework for iOS and macOS platforms
+## 💰 Sponsors
 
-```shell
-git clone https://github.com/Watfaq/clash-rs.git
-cd clash-rs
-chmod +x scripts/build_apple.sh
-./scripts/build_apple.sh
-```
+- [Fast Access Cloud](https://fast-access.cloud/)
 
-This command will generate a `clashrs.xcframework` file in the `build` directory.
-
-## 🔗 Links
-
-- [Documentation](https://watfaq.gitbook.io/clashrs-user-manual/)
-- [Config Reference](https://watfaq.github.io/clash-rs/)
-- [Roadmap](https://github.com/Watfaq/clash-rs/issues/59)
-
-
-## 🤝 Contributing
+## 🤝 Contributing & Community
 
 - [CONTRIBUTING.md](CONTRIBUTING.md)
+- [Roadmap](https://github.com/oxi-proxy/clash-rs/issues/59)
 - [Telegram User Group](https://t.me/thisisnotclash)
 
+Install Git hooks with [pre-commit](https://pre-commit.com/) before submitting changes:
+
+```shell
+pipx install pre-commit
+pre-commit install
+```
+
 ## ❤️ Inspired By
+
 - [Dreamacro/clash](https://github.com/Dreamacro/clash)
 - [eycorsican/leaf](https://github.com/eycorsican/leaf)
+
+[QEMU guest tests for the TUN lifecycle and TCP/UDP echo](.github/docs/qemu/README.md)

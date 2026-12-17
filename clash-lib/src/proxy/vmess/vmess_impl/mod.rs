@@ -1,8 +1,7 @@
 mod cipher;
 mod client;
-mod header;
-// pub mod http;
 mod datagram;
+mod header;
 mod kdf;
 mod stream;
 mod user;
@@ -10,9 +9,6 @@ mod user;
 pub(crate) const VERSION: u8 = 1;
 
 pub(crate) const OPTION_CHUNK_STREAM: u8 = 1;
-#[allow(unused)]
-pub(crate) const OPTION_CHUNK_MASK: u8 = 2;
-
 type Security = u8;
 
 pub(crate) const SECURITY_AES_128_GCM: Security = 3;
@@ -29,7 +25,6 @@ use std::net::SocketAddr;
 
 use bytes::BufMut;
 pub use client::{Builder, VmessOption};
-pub use datagram::OutboundDatagramVmess;
 
 use crate::session::SocksAddr;
 

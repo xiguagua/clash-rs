@@ -1,4 +1,8 @@
-use crate::{Error, common::utils::default_bool_true, config::utils};
+use crate::{
+    Error,
+    common::{http::HttpHeaders, utils::default_bool_true},
+    config::utils,
+};
 use serde::{Deserialize, de::value::MapDeserializer};
 use serde_yaml::Value;
 #[cfg(feature = "shadowquic")]
@@ -7,7 +11,6 @@ use std::{
     collections::HashMap,
     fmt::{Display, Formatter},
 };
-use uuid::Uuid;
 
 pub const PROXY_DIRECT: &str = "DIRECT";
 pub const PROXY_REJECT: &str = "REJECT";
@@ -45,7 +48,7 @@ pub fn map_serde_error(
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
-#[serde(tag = "type")]
+#[serde(tag = "type", remote = "Self")]
 pub enum OutboundProxyProtocol {
     #[serde(rename = "direct")]
     Direct(OutboundDirect),
@@ -73,6 +76,9 @@ pub enum OutboundProxyProtocol {
     #[cfg(feature = "tuic")]
     #[serde(rename = "tuic")]
     Tuic(OutboundTuic),
+    #[cfg(feature = "naive")]
+    #[serde(rename = "naive")]
+    Naive(OutboundNaive),
     #[serde(rename = "hysteria2")]
     Hysteria2(OutboundHysteria2),
     #[serde(rename = "ssh")]
@@ -84,6 +90,10 @@ pub enum OutboundProxyProtocol {
     #[serde(rename = "tailscale")]
     #[cfg(feature = "tailscale")]
     Tailscale(OutboundTailscale),
+    /// Any `type` that is not built in, served by a plugin of that name.
+    #[cfg(feature = "plugin")]
+    #[serde(skip)]
+    Plugin(OutboundPlugin),
 }
 
 impl OutboundProxyProtocol {
@@ -106,6 +116,8 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Tor(tor) => &tor.name,
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(tuic) => &tuic.common_opts.name,
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(naive) => &naive.common_opts.name,
             OutboundProxyProtocol::Hysteria2(hysteria2) => &hysteria2.name,
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(ssh) => &ssh.common_opts.name,
@@ -113,7 +125,116 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::ShadowQuic(sq) => &sq.common_opts.name,
             #[cfg(feature = "tailscale")]
             OutboundProxyProtocol::Tailscale(ts) => &ts.name,
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => &p.name,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for OutboundProxyProtocol {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[cfg(feature = "plugin")]
+        {
+            use serde::de::Error as _;
+            let value = Value::deserialize(deserializer)?;
+            if let Some(typ) = value.get("type").and_then(Value::as_str)
+                && !builtin_types().contains(&typ)
+            {
+                return OutboundPlugin::from_value(value)
+                    .map(OutboundProxyProtocol::Plugin)
+                    .map_err(D::Error::custom);
+            }
+            OutboundProxyProtocol::deserialize(value).map_err(D::Error::custom)
+        }
+        #[cfg(not(feature = "plugin"))]
+        OutboundProxyProtocol::deserialize(deserializer)
+    }
+}
+
+impl serde::Serialize for OutboundProxyProtocol {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => p.raw.serialize(serializer),
+            _ => OutboundProxyProtocol::serialize(self, serializer),
+        }
+    }
+}
+
+/// The `type` values handled by built-in protocols in this build.
+#[cfg(feature = "plugin")]
+pub fn builtin_types() -> &'static [&'static str] {
+    use std::sync::LazyLock;
+
+    // serde names every known variant when it rejects an unknown tag.
+    #[derive(Debug)]
+    struct Probe(&'static [&'static str]);
+    impl std::fmt::Display for Probe {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "probe")
+        }
+    }
+    impl std::error::Error for Probe {}
+    impl serde::de::Error for Probe {
+        fn custom<T: Display>(_: T) -> Self {
+            Probe(&[])
+        }
+
+        fn unknown_variant(_: &str, expected: &'static [&'static str]) -> Self {
+            Probe(expected)
+        }
+    }
+
+    static TYPES: LazyLock<&'static [&'static str]> = LazyLock::new(|| {
+        let probe = MapDeserializer::<_, Probe>::new(std::iter::once((
+            "type",
+            "\0not-a-type",
+        )));
+        match OutboundProxyProtocol::deserialize(probe) {
+            Err(Probe(types)) => types,
+            Ok(_) => &[],
+        }
+    });
+    *TYPES
+}
+
+/// A proxy whose `type` names a plugin. The whole entry is handed to the
+/// plugin as its options.
+#[cfg(feature = "plugin")]
+#[derive(Debug, Clone)]
+pub struct OutboundPlugin {
+    pub name: String,
+    /// The plugin serving this proxy: the entry's `type`.
+    pub plugin: String,
+    pub server: Option<String>,
+    pub connect_via: Option<String>,
+    pub raw: Value,
+}
+
+#[cfg(feature = "plugin")]
+impl OutboundPlugin {
+    fn from_value(raw: Value) -> Result<Self, String> {
+        // Absent or null is `None`; any other non-string is an error.
+        let field = |k: &str| match raw.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("field `{k}` must be a string")),
+        };
+        let name = field("name")?.ok_or("missing field `name`")?;
+        let plugin = field("type")?.ok_or("missing field `type`")?;
+        Ok(Self {
+            name,
+            plugin,
+            server: field("server")?,
+            connect_via: field("dialer-proxy")?.or(field("connect-via")?),
+            raw,
+        })
     }
 }
 
@@ -128,7 +249,7 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProtocol {
                 "missing field `name` in outbound proxy protocol".to_owned(),
             ))?
             .to_owned();
-        OutboundProxyProtocol::deserialize(MapDeserializer::new(mapping.into_iter()))
+        <Self as Deserialize>::deserialize(MapDeserializer::new(mapping.into_iter()))
             .map_err(map_serde_error(name))
     }
 }
@@ -151,6 +272,8 @@ impl Display for OutboundProxyProtocol {
             OutboundProxyProtocol::Tor(_) => write!(f, "Tor"),
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(_) => write!(f, "Tuic"),
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(_) => write!(f, "Naive"),
             OutboundProxyProtocol::Hysteria2(_) => write!(f, "Hysteria2"),
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(_) => write!(f, "Ssh"),
@@ -158,6 +281,8 @@ impl Display for OutboundProxyProtocol {
             OutboundProxyProtocol::ShadowQuic(_) => write!(f, "ShadowQUIC"),
             #[cfg(feature = "tailscale")]
             OutboundProxyProtocol::Tailscale(_) => write!(f, "Tailscale"),
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => write!(f, "Plugin({})", p.plugin),
         }
     }
 }
@@ -176,6 +301,33 @@ pub struct CommonConfigOptions {
     pub connect_via: Option<String>,
 }
 
+/// Chromium-backed NaiveProxy. TLS verification is always enabled.
+#[cfg(feature = "naive")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundNaive {
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    pub username: String,
+    pub password: String,
+    /// HTTP/2 by default; QUIC when true.
+    #[serde(default)]
+    pub quic: bool,
+    pub concurrency: Option<u32>,
+    pub congestion_controller: Option<String>,
+    /// File path or inline PEM containing trusted server CA certificates.
+    pub ca_cert: Option<String>,
+    pub cronet_lib_path: Option<String>,
+    /// CONNECT deadline in milliseconds, including engine initialization.
+    pub request_timeout: Option<u64>,
+    /// UoT v2 requires a compatible server and is opt-in.
+    #[serde(default)]
+    pub udp: bool,
+    /// Recognized so unsupported TLS bypasses/overrides cannot be ignored.
+    pub skip_cert_verify: Option<bool>,
+    pub sni: Option<String>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundDirect {
@@ -188,6 +340,7 @@ pub struct OutboundReject {
     pub name: String,
 }
 
+#[cfg(feature = "shadowsocks")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundShadowsocks {
@@ -252,7 +405,7 @@ pub struct XhttpOpt {
 #[serde(rename_all = "kebab-case")]
 pub struct RealityOpt {
     pub public_key: String,
-    pub short_id: String,
+    pub short_id: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -264,16 +417,20 @@ pub struct OutboundAnytls {
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
     pub skip_cert_verify: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
     pub fingerprint: Option<String>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Make the ClientHello look like a browser's. `chrome`, and the Chromium
+    /// based `edge`, `android`, `360` and `qq`, all look like Chrome, as does
+    /// `random`. Others are ignored with a warning.
     pub client_fingerprint: Option<String>,
     pub udp: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Seconds between checks for idle sessions. 30 by default and for values
+    /// up to 5.
     pub idle_session_check_interval: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Seconds before an idle session is closed. 30 by default and for values
+    /// up to 5.
     pub idle_session_timeout: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Idle sessions to keep after the timeout. 0 by default.
     pub min_idle_session: Option<u64>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.
@@ -351,6 +508,9 @@ pub struct OutboundVless {
     pub xhttp_opts: Option<XhttpOpt>,
     pub reality_opts: Option<RealityOpt>,
     pub flow: Option<String>,
+    /// Make the ClientHello look like a browser's. `chrome`, and the Chromium
+    /// based `edge`, `android`, `360` and `qq`, all look like Chrome, as does
+    /// `random`. Others are ignored with a warning.
     pub client_fingerprint: Option<String>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.
@@ -386,15 +546,16 @@ pub struct OutboundWireguard {
 pub struct OutboundTor {
     pub name: String,
     pub interface: Option<String>,
-    pub routing_mark: Option<u32>,
+    pub routing_mark: Option<crate::common::socket_mark::SocketMark>,
 }
 
+#[cfg(feature = "tuic")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTuic {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
-    pub uuid: Uuid,
+    pub uuid: uuid::Uuid,
     pub password: String,
     /// override field 'server' dns record
     pub ip: Option<String>,
@@ -498,6 +659,31 @@ pub struct OutboundTailscale {
     pub ephemeral: bool,
 }
 
+#[cfg(feature = "tailscale")]
+impl OutboundTailscale {
+    /// Resolve a relative `state_dir` against `cwd` so that configs can use
+    /// portable relative paths (e.g. `state-dir: "tailscale"`) instead of
+    /// platform-specific absolute paths.
+    ///
+    /// `cwd` is normally the absolute directory containing the config file.
+    /// Relative `cwd` values (such as the default `.`) are made absolute
+    /// against the process working directory when possible, so the resolved
+    /// path does not depend on the working directory at open time.
+    ///
+    /// Because `state_dir` is a `String`, non-UTF-8 paths are converted
+    /// lossily; prefer a UTF-8 working directory to avoid silent corruption.
+    pub fn resolve_state_dir(&mut self, cwd: &std::path::Path) {
+        if let Some(ref state_dir) = self.state_dir {
+            let path = std::path::Path::new(state_dir);
+            if path.is_relative() {
+                let cwd =
+                    std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+                self.state_dir = Some(cwd.join(path).to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
 #[cfg(feature = "ssh")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "kebab-case")]
@@ -533,11 +719,12 @@ pub struct OutboundHysteria2 {
     pub obfs_password: Option<String>,
     pub alpn: Option<Vec<String>>,
     /// set brutal congestion control, need compare with tx which is received by
-    /// auth request
-    pub up: Option<u64>,
-    /// receive_bps: send by auth request
-    pub down: Option<u64>,
+    /// auth request. Mbps, or a rate with a unit such as `50 Mbps`
+    pub up: Option<utils::Bandwidth>,
+    /// receive_bps: send by auth request. Same format as `up`
+    pub down: Option<utils::Bandwidth>,
     pub sni: Option<String>,
+    #[serde(default)]
     pub skip_cert_verify: bool,
     pub ca: Option<String>,
     pub ca_str: Option<String>,
@@ -603,6 +790,61 @@ impl OutboundGroupProtocol {
             OutboundGroupProtocol::Select(g) => g.proxies.as_ref(),
         }
     }
+
+    /// Returns the providers the group uses, if any.
+    pub fn use_provider(&self) -> Option<&Vec<String>> {
+        match &self {
+            OutboundGroupProtocol::Relay(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::UrlTest(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::Fallback(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::LoadBalance(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::Smart(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::Select(g) => g.use_provider.as_ref(),
+        }
+    }
+
+    pub fn icon(&self) -> Option<&String> {
+        match &self {
+            OutboundGroupProtocol::Relay(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::UrlTest(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::Fallback(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::LoadBalance(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::Smart(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::Select(g) => g.icon.as_ref(),
+        }
+    }
+
+    pub fn health_check(&self) -> GroupHealthCheck<'_> {
+        let (url, interval, lazy) = match self {
+            OutboundGroupProtocol::Relay(g) => (g.url.as_deref(), 0, Some(true)),
+            OutboundGroupProtocol::UrlTest(g) => {
+                (Some(g.url.as_str()), g.interval, g.lazy)
+            }
+            OutboundGroupProtocol::Fallback(g) => {
+                (Some(g.url.as_str()), g.interval, g.lazy)
+            }
+            OutboundGroupProtocol::LoadBalance(g) => {
+                (Some(g.url.as_str()), g.interval, g.lazy)
+            }
+            OutboundGroupProtocol::Smart(g) => {
+                (g.url.as_deref(), g.interval, g.lazy)
+            }
+            OutboundGroupProtocol::Select(g) => (g.url.as_deref(), 0, Some(true)),
+        };
+        GroupHealthCheck {
+            url,
+            interval,
+            lazy: lazy.unwrap_or_default(),
+        }
+    }
+}
+
+/// How the proxies of a group are checked.
+pub struct GroupHealthCheck<'a> {
+    pub url: Option<&'a str>,
+    /// In seconds. 0 turns automatic checks off.
+    pub interval: u64,
+    pub lazy: bool,
 }
 
 impl Display for OutboundGroupProtocol {
@@ -685,6 +927,10 @@ pub enum LoadBalanceStrategy {
     StickySession,
 }
 
+fn default_smart_interval() -> u64 {
+    300
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 pub struct OutboundGroupSmart {
     pub name: String,
@@ -697,13 +943,21 @@ pub struct OutboundGroupSmart {
     pub lazy: Option<bool>,
     pub icon: Option<String>,
     pub url: Option<String>,
+    /// Seconds between latency tests of `proxies` (default: 300, 0 turns them
+    /// off). The providers in `use` have their own `health-check`.
+    #[serde(
+        default = "default_smart_interval",
+        deserialize_with = "utils::deserialize_u64"
+    )]
+    pub interval: u64,
 
     /// Maximum retries for failed connections (default: 3)
     #[serde(rename = "max-retries")]
     pub max_retries: Option<u32>,
 
     /// Site stickiness factor (0.0-1.0, default: 0.8)
-    /// Higher values make the same site more likely to use the same proxy
+    /// Higher values make the same site more likely to use the same proxy:
+    /// at 0.8 another one must score five times better to take over
     #[serde(rename = "site-stickiness")]
     pub site_stickiness: Option<f64>,
 
@@ -752,6 +1006,20 @@ pub struct OutboundHttpProvider {
     pub interval: Option<u64>,
     pub path: Option<String>,
     pub health_check: Option<HealthCheck>,
+    /// Extra HTTP request headers sent when fetching `url`. Each name maps
+    /// to a list of values (a single string is also accepted). A
+    /// `User-Agent` set here replaces the default `clash-rs/<version>`.
+    #[serde(default, skip_serializing_if = "HttpHeaders::is_empty")]
+    pub header: HttpHeaders,
+}
+
+impl OutboundHttpProvider {
+    pub(crate) fn cache_path(&mut self) -> &mut String {
+        self.path.get_or_insert_with(|| {
+            let hash = crate::common::utils::md5_str(self.url.as_bytes());
+            format!("proxy_providers/{hash}.yaml")
+        })
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -794,7 +1062,7 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProviderDef {
 mod tailscale_tests {
     use super::{OutboundProxyProtocol, OutboundTailscale};
     use serde_yaml::Value;
-    use std::collections::HashMap;
+    use std::{collections::HashMap, path::Path};
 
     #[test]
     fn parse_tailscale_outbound_proxy_protocol() {
@@ -838,6 +1106,137 @@ mod tailscale_tests {
             Some("https://controlplane.tailscale.com")
         );
         assert!(ephemeral);
+    }
+
+    fn parse_tailscale(yaml: &str) -> OutboundTailscale {
+        let OutboundProxyProtocol::Tailscale(config) =
+            serde_yaml::from_str(yaml).expect("should parse tailscale")
+        else {
+            panic!("expected tailscale config");
+        };
+        config
+    }
+
+    fn resolved_state_dir(config: &OutboundTailscale) -> &Path {
+        Path::new(
+            config
+                .state_dir
+                .as_deref()
+                .expect("state_dir should be resolved"),
+        )
+    }
+
+    #[test]
+    fn test_tailscale_resolve_relative_state_dir() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+                state-dir: tailscale
+                ephemeral: false
+            "#,
+        );
+
+        // Use the platform temp dir so the assertion also holds on Windows,
+        // where joining a Unix-style path would use Windows semantics.
+        let cwd = std::env::temp_dir();
+        config.resolve_state_dir(&cwd);
+
+        let expected = cwd.join("tailscale");
+        assert_eq!(resolved_state_dir(&config), expected.as_path());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_dot_prefixed_state_dir() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+                state-dir: ./tailscale
+            "#,
+        );
+
+        let cwd = std::env::temp_dir();
+        config.resolve_state_dir(&cwd);
+
+        // Path equality normalizes the `./` component.
+        let expected = cwd.join("tailscale");
+        assert_eq!(resolved_state_dir(&config), expected.as_path());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_trailing_separator_state_dir() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+                state-dir: tailscale/
+            "#,
+        );
+
+        let cwd = std::env::temp_dir();
+        config.resolve_state_dir(&cwd);
+
+        // Path equality ignores the trailing separator.
+        let expected = cwd.join("tailscale");
+        assert_eq!(resolved_state_dir(&config), expected.as_path());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_absolute_state_dir_unchanged() {
+        // Build the absolute path with the platform's own separator instead
+        // of hard-coding a Unix-style path.
+        let absolute = std::env::temp_dir().join("tailscale-state");
+        let mapping = HashMap::from([
+            ("name".to_owned(), Value::String("ts".to_owned())),
+            ("type".to_owned(), Value::String("tailscale".to_owned())),
+            (
+                "state-dir".to_owned(),
+                Value::String(absolute.to_string_lossy().into_owned()),
+            ),
+        ]);
+
+        let OutboundProxyProtocol::Tailscale(mut config) =
+            OutboundProxyProtocol::try_from(mapping)
+                .expect("should parse tailscale")
+        else {
+            panic!("expected tailscale config");
+        };
+
+        config.resolve_state_dir(&std::env::temp_dir().join("clash-cwd"));
+        assert_eq!(resolved_state_dir(&config), absolute.as_path());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_none_state_dir_unchanged() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+            "#,
+        );
+
+        config.resolve_state_dir(&std::env::temp_dir());
+        assert!(config.state_dir.is_none());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_relative_cwd_becomes_absolute() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+                state-dir: state
+            "#,
+        );
+
+        config.resolve_state_dir(Path::new("."));
+
+        let expected = std::env::current_dir()
+            .expect("process working directory")
+            .join("state");
+        assert_eq!(resolved_state_dir(&config), expected.as_path());
+        assert!(resolved_state_dir(&config).is_absolute());
     }
 }
 
@@ -907,6 +1306,27 @@ mod tests {
         let config: OutboundWireguard = serde_yaml::from_str(yaml_no_psk)
             .expect("should parse without pre-shared-key");
         assert!(config.pre_shared_key.is_none());
+    }
+}
+
+#[cfg(test)]
+mod smart_tests {
+    use super::OutboundGroupProtocol;
+
+    #[test]
+    fn smart_groups_are_tested_periodically() -> anyhow::Result<()> {
+        for (interval, expected) in [
+            ("", 300),
+            (", interval: 60", 60),
+            (", interval: '60'", 60),
+            (", interval: 0", 0),
+        ] {
+            let group: OutboundGroupProtocol = serde_yaml::from_str(&format!(
+                "{{type: smart, name: s, proxies: [DIRECT]{interval}}}"
+            ))?;
+            assert_eq!(group.health_check().interval, expected, "{interval}");
+        }
+        Ok(())
     }
 }
 

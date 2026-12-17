@@ -1,0 +1,14 @@
+# Build matrix for pull requests. The merge queue tests the other platforms, see
+# target-queue.toml. The ci:full label selects target.toml instead.
+
+[[target]]
+os = "ubuntu-latest"
+target = "x86_64-unknown-linux-gnu"
+release-name = "x86_64-unknown-linux-gnu"
+tool = "cross"
+# Cronet's archives carry SHT_CREL (LLVM compact relocations), which the image's
+# binutils 2.42 cannot read. x86_64-gnu already defaults to LLD since Rust 1.90,
+# but musl and aarch64 still use gcc + GNU ld, so ask rustc for the LLD backend:
+# it drives gcc's -fuse-ld=lld with its bundled ld.lld and crt still comes from gcc.
+rustflags = "-Z unstable-options -C linker-features=+lld --cfg tokio_unstable"
+extra-args = "--config=.github/docker-tests.toml -F plus,naive-static,naive-download"

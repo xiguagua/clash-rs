@@ -6,7 +6,6 @@ mod codec;
 mod congestion;
 mod datagram;
 mod salamander;
-mod stream;
 mod udp_hop;
 
 pub mod inbound;

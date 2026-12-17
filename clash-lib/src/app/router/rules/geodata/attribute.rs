@@ -1,4 +1,4 @@
-use crate::common::geodata::geodata_proto;
+use crate::app::geodata::geodata_proto;
 
 pub trait AttrMatcher {
     fn matches(&self, domain: &geodata_proto::Domain) -> bool;

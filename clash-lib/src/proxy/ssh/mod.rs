@@ -1,12 +1,21 @@
-use std::{
-    borrow::Cow, collections::HashMap, io, pin::Pin, sync::Arc, time::Duration,
-};
+use std::{borrow::Cow, collections::HashMap, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
 
+/// Read buffer in front of the SSH transport.
+const SSH_READ_BUFFER: usize = 256 * 1024;
+const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Bounds connect + auth; must stay below SSH_KEEPALIVE_INTERVAL.
+const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keepalive replies keep the session alive, so a server that never confirms
+/// the channel would otherwise hang setup.
+const SSH_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
 mod auth;
+mod closable;
 mod connector;
+use closable::{Closable, CloseGuard, Closer};
 use connector::Client;
 use russh::{
     ChannelStream, Preferred,
@@ -14,18 +23,12 @@ use russh::{
     kex::*,
     keys::Algorithm,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     common::errors::new_io_error,
     impl_default_connector,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
 };
 
@@ -35,50 +38,8 @@ use super::{
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 
-/// Wrapper for `ChannelStream` for `Debug` trait
-struct ChannelStreamWrapper {
-    inner: ChannelStream<Msg>,
-}
+impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
 
-impl std::fmt::Debug for ChannelStreamWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChannelStreamWrapper").finish()
-    }
-}
-
-impl AsyncRead for ChannelStreamWrapper {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for ChannelStreamWrapper {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<Result<usize, io::Error>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), io::Error>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), io::Error>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
 #[derive(Debug)]
 pub struct HandlerOptions {
     pub name: String,
@@ -113,7 +74,7 @@ pub struct HandlerOptions {
 pub struct Handler {
     opts: HandlerOptions,
 
-    connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
+    connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
 impl_default_connector!(Handler);
@@ -122,7 +83,7 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            connector: tokio::sync::RwLock::new(None),
+            connector: Default::default(),
         }
     }
 }
@@ -142,6 +103,69 @@ const KEX_ALGORITHMS: &[Name] = &[
     NONE,
     EXTENSION_SUPPORT_AS_CLIENT,
 ];
+
+/// Cipher preference, following golang's crypto/ssh (used by mihomo): AES-GCM
+/// first when the CPU has AES instructions, ChaCha20-Poly1305 first
+/// otherwise. russh's own default always leads with ChaCha20-Poly1305, whose
+/// OpenSSH variant runs ChaCha20 and Poly1305 as separate passes and costs
+/// several times more CPU per byte than hardware AES-GCM. Every SSH channel
+/// shares one session task, so that cost caps a connection's throughput.
+/// https://github.com/golang/crypto/blob/9290511cd23ab9813a307b7f2615325e3ca98902/ssh/common.go#L37
+fn cipher_preference() -> &'static [russh::cipher::Name] {
+    use russh::cipher::{
+        AES_128_CTR, AES_128_GCM, AES_192_CTR, AES_256_CTR, AES_256_GCM,
+        CHACHA20_POLY1305,
+    };
+    // russh negotiates one cipher and uses it for both directions, so a
+    // server whose server-to-client list lacks the chosen cipher fails the
+    // handshake. AES-256-GCM comes before AES-128-GCM so that a server with
+    // only AES-256-GCM server-to-client still works, as with russh's
+    // defaults. A server with only ChaCha20-Poly1305 server-to-client would
+    // need it first; servers normally offer the same list both ways, and
+    // leading with AES is what makes hardware AES-GCM the usual choice.
+    const AES_FIRST: &[russh::cipher::Name] = &[
+        AES_256_GCM,
+        AES_128_GCM,
+        CHACHA20_POLY1305,
+        AES_128_CTR,
+        AES_192_CTR,
+        AES_256_CTR,
+    ];
+    const CHACHA_FIRST: &[russh::cipher::Name] = &[
+        CHACHA20_POLY1305,
+        AES_256_GCM,
+        AES_128_GCM,
+        AES_128_CTR,
+        AES_192_CTR,
+        AES_256_CTR,
+    ];
+    if has_hardware_aes() {
+        AES_FIRST
+    } else {
+        CHACHA_FIRST
+    }
+}
+
+fn has_hardware_aes() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )))]
+    {
+        false
+    }
+}
 
 #[async_trait]
 impl OutboundHandler for Handler {
@@ -169,8 +193,8 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
-        let dialer = self.connector.read().await;
+    ) -> io::Result<ConnectedStream> {
+        let dialer = self.connector.get().cloned();
 
         self.connect_stream_with_connector(
             sess,
@@ -188,14 +212,15 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedStream> {
-        let stream = connector
+    ) -> io::Result<ConnectedStream> {
+        let Connected {
+            io: stream, chain, ..
+        } = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
                 self.opts.port,
                 sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
                 sess.so_mark,
             )
             .await?;
@@ -205,14 +230,21 @@ impl OutboundHandler for Handler {
         // host key algorithms
         let key = match self.opts.host_key_algorithms.clone() {
             Some(host_key_algorithms) => Cow::Owned(host_key_algorithms),
-            None => Default::default(),
+            // An empty list would offer no host key algorithms at all and fail
+            // every handshake, so fall back to russh's defaults.
+            None => Preferred::DEFAULT.key,
         };
-        // TODO: make inactivity_timeout configurable
+        // Keepalives keep idle tunnels open and detect a dead server in ~60s.
+        // russh spins if the keepalive timer fires before authentication, so
+        // the handshake is bounded by SSH_HANDSHAKE_TIMEOUT, which is shorter.
         let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(5)),
+            inactivity_timeout: None,
+            keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
+            keepalive_max: 3,
             preferred: Preferred {
                 kex,
                 key,
+                cipher: Cow::Borrowed(cipher_preference()),
                 ..Default::default()
             },
             ..<_>::default()
@@ -229,28 +261,57 @@ impl OutboundHandler for Handler {
         });
         let sh = connector::Client { server_public_key };
 
-        let mut session = client::connect_stream(config, stream, sh)
-            .await
-            .map_err(io::Error::other)?;
-
-        auth0(&mut session, &self.opts).await?;
+        // russh reads each packet's length and body with separate unbuffered
+        // reads; buffer them so a 32 KiB packet costs well under one syscall.
+        // BufReader passes writes straight through.
+        let closer = Arc::new(Closer::default());
+        let stream = tokio::io::BufReader::with_capacity(
+            SSH_READ_BUFFER,
+            Closable::new(stream, closer.clone()),
+        );
+        // Closes the transport unless authentication completes, including when
+        // the caller drops this future.
+        let close_guard = CloseGuard::new(closer);
+        let handshake = async {
+            let mut session = client::connect_stream(config, stream, sh)
+                .await
+                .map_err(io::Error::other)?;
+            auth0(&mut session, &self.opts).await?;
+            Ok::<_, io::Error>(session)
+        };
+        let session =
+            match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, handshake).await {
+                Ok(session) => session?,
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "ssh handshake timed out",
+                    ));
+                }
+            };
+        // Authenticated: dropping the session handle now ends its task.
+        close_guard.disarm();
 
         let dst = sess.destination.clone();
-        let channel = session
-            .channel_open_direct_tcpip(
+        let channel = tokio::time::timeout(
+            SSH_CHANNEL_OPEN_TIMEOUT,
+            session.channel_open_direct_tcpip(
                 dst.host(),
                 sess.destination.port() as _,
                 "0.0.0.0",
                 0,
-            )
-            .await
-            .map_err(io::Error::other)?;
-        let s: crate::proxy::AnyStream = Box::new(ChannelStreamWrapper {
-            inner: channel.into_stream(),
-        });
-        let chained = InstrumentedStreamWrapper::new(s);
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+            ),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "ssh channel open timed out")
+        })?
+        .map_err(io::Error::other)?;
+        Ok(Connected::via(
+            Box::new(channel.into_stream()),
+            self.name(),
+            chain,
+        ))
     }
 
     /// connect to remote target via UDP
@@ -258,7 +319,7 @@ impl OutboundHandler for Handler {
         &self,
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         Err(new_io_error("ssh udp is not implemented yet"))
     }
 
@@ -304,7 +365,7 @@ async fn auth0(
 
 #[cfg(all(test, docker_test))]
 mod tests {
-    use std::{future::Future, path::PathBuf};
+    use std::{future::Future, path::PathBuf, pin::Pin};
 
     use rand_chacha::rand_core::SeedableRng;
     use russh::keys::HashAlg;
@@ -633,270 +694,3 @@ mod tests {
         Ok(())
     }
 }
-
-#[cfg(all(test, docker_test, throughput_test))]
-mod e2e {
-    use std::{future::Future, path::PathBuf, pin::Pin};
-
-    use rand_chacha::rand_core::SeedableRng;
-    use russh::keys::Algorithm;
-
-    use crate::{
-        proxy::utils::test_utils::{
-            config_helper,
-            consts::*,
-            docker_runner::{
-                DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
-            },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
-        },
-        tests::initialize,
-    };
-
-    const SSH_PORT: u16 = 2222;
-    const PASSWORD: &str = "123456789";
-    const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MB
-
-    fn gen_ssh_key_pair(
-        algo: russh::keys::Algorithm,
-    ) -> anyhow::Result<(String, String)> {
-        let mut rng = rand_chacha::ChaCha12Rng::from_seed(Default::default());
-        let ssh_private_key = russh::keys::PrivateKey::random(&mut rng, algo)?;
-        let ssh_public_key = ssh_private_key.public_key();
-        let ssh_private_key_str = ssh_private_key
-            .to_openssh(ssh_key::LineEnding::LF)?
-            .to_string();
-        let ssh_public_key_str = ssh_public_key.to_openssh()?;
-        Ok((ssh_private_key_str, ssh_public_key_str))
-    }
-
-    fn copy_dir_recursive<'a>(
-        src: &'a std::path::Path,
-        dst: &'a std::path::Path,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>> {
-        Box::pin(async move {
-            tokio::fs::create_dir_all(dst).await?;
-            let mut entries = tokio::fs::read_dir(src).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                let src_path = entry.path();
-                let dst_path = dst.join(entry.file_name());
-                if entry.file_type().await?.is_dir() {
-                    copy_dir_recursive(&src_path, &dst_path).await?;
-                } else {
-                    tokio::fs::copy(&src_path, &dst_path).await?;
-                }
-            }
-            Ok(())
-        })
-    }
-
-    async fn prepare_ssh_config_dir(
-        base_dir: &std::path::Path,
-    ) -> anyhow::Result<tempfile::TempDir> {
-        let temp_dir = tempfile::tempdir()?;
-        let ssh_config_path = base_dir.join("ssh");
-        let ssh_config_tmp_path = temp_dir.path().join("ssh");
-
-        copy_dir_recursive(&ssh_config_path, &ssh_config_tmp_path).await?;
-
-        // Container expects sshd_config at /config/sshd/sshd_config
-        let source_sshd_config = ssh_config_tmp_path
-            .join("ssh_host_keys")
-            .join("sshd_config");
-        let target_sshd_dir = ssh_config_tmp_path.join("sshd");
-        tokio::fs::create_dir_all(&target_sshd_dir).await?;
-        tokio::fs::copy(&source_sshd_config, target_sshd_dir.join("sshd_config"))
-            .await?;
-
-        tokio::fs::create_dir_all(&ssh_config_tmp_path.join("logs").join("openssh"))
-            .await?;
-
-        // Generate server host key pairs
-        let host_key_path = ssh_config_tmp_path.join("ssh_host_keys");
-        for (name, algo) in [
-            (
-                "ecdsa",
-                Algorithm::Ecdsa {
-                    curve: russh::keys::EcdsaCurve::NistP256,
-                },
-            ),
-            ("ed25519", Algorithm::Ed25519),
-        ] {
-            let (private_key, public_key) = gen_ssh_key_pair(algo)?;
-            tokio::fs::write(
-                host_key_path.join(format!("ssh_host_{name}_key")),
-                private_key,
-            )
-            .await?;
-            tokio::fs::write(
-                host_key_path.join(format!("ssh_host_{name}_key.pub")),
-                public_key,
-            )
-            .await?;
-        }
-
-        Ok(temp_dir)
-    }
-
-    async fn get_ssh_runner(
-        ssh_config_tmp_path: PathBuf,
-    ) -> anyhow::Result<DockerTestRunner> {
-        let password_env = format!("USER_PASSWORD={}", PASSWORD);
-        DockerTestRunnerBuilder::new()
-            .image(IMAGE_OPENSSH)
-            .env(&[
-                "PUID=1000",
-                "PGID=1000",
-                "TZ=Etc/UTC",
-                "SUDO_ACCESS=true",
-                "PASSWORD_ACCESS=true",
-                &password_env,
-            ])
-            .no_port()
-            .mounts(&[(ssh_config_tmp_path.to_str().unwrap(), "/config")])
-            .build()
-            .await
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_ssh_password() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let test_config_dir = config_helper::test_config_base_dir();
-        let temp_dir = prepare_ssh_config_dir(&test_config_dir).await?;
-        let ssh_config_tmp_path = temp_dir.path().join("ssh");
-
-        let container = get_ssh_runner(ssh_config_tmp_path).await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("ssh container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = test_config_dir
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: ssh
-    server: {server}
-    port: {port}
-    username: linuxserver.io
-    password: "{password}"
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = SSH_PORT,
-            password = PASSWORD,
-        );
-        let binary = find_clash_rs_binary();
-
-        // Keep temp_dir alive until after the test
-        let result = container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "ssh-password",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await;
-        drop(temp_dir);
-        result
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_ssh_ed25519() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let test_config_dir = config_helper::test_config_base_dir();
-        let temp_dir = prepare_ssh_config_dir(&test_config_dir).await?;
-        let ssh_config_tmp_path = temp_dir.path().join("ssh");
-        let private_key_path = ssh_config_tmp_path
-            .join(".ssh")
-            .join("test_ed25519")
-            .to_str()
-            .unwrap()
-            .to_owned();
-
-        let container = get_ssh_runner(ssh_config_tmp_path).await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("ssh container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = test_config_dir
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: ssh
-    server: {server}
-    port: {port}
-    username: linuxserver.io
-    private-key: "{private_key_path}"
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = SSH_PORT,
-            private_key_path = private_key_path,
-        );
-        let binary = find_clash_rs_binary();
-
-        // Keep temp_dir alive until after the test
-        let result = container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "ssh-ed25519",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await;
-        drop(temp_dir);
-        result
-    }
-}
-
-impl crate::proxy::ProxyStream for ChannelStreamWrapper {}

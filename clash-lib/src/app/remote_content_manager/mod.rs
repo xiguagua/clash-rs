@@ -1,16 +1,21 @@
 use super::dns::ThreadSafeDNSResolver;
 use crate::{
-    app::net::DEFAULT_OUTBOUND_INTERFACE,
+    app::net::OutboundInterface,
     common::{
-        errors::new_io_error, timed_future::TimedFuture, tls::GLOBAL_ROOT_STORE,
+        errors::{IntoIoResultExt as _, new_io_error},
+        singleflight::SingleFlight,
+        socket_mark::SocketMark,
+        timed_future::TimedFuture,
+        tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
     },
-    proxy::{AnyOutboundHandler, OutboundType},
+    proxy::{AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType},
     session::Session,
 };
+use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, stream::FuturesUnordered};
 use http_body_util::Empty;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -19,75 +24,34 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 use tokio::sync::{RwLock, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, trace, warn};
 
 pub mod healthcheck;
 pub mod providers;
 
-static GLOBAL_TRAFFIC_RATE_BPS: AtomicU64 = AtomicU64::new(0);
+type UrlTestResult = Result<(Duration, Duration), (std::io::ErrorKind, String)>;
+/// Handler identity, URL, timeout. The identity keeps a replacement handler
+/// with the same name from joining the old one's test.
+type UrlTestKey = (usize, String, Duration);
+/// The `Weak` keeps the address in the key from being reused.
+type FinishedUrlTest =
+    (std::time::Instant, Weak<dyn OutboundHandler>, UrlTestResult);
 
-pub fn get_global_traffic_rate() -> u64 {
-    GLOBAL_TRAFFIC_RATE_BPS.load(Ordering::Relaxed)
-}
-pub fn set_global_traffic_rate(upload: u64, download: u64) {
-    GLOBAL_TRAFFIC_RATE_BPS.store(upload + download, Ordering::Relaxed);
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct TrafficStats {
-    /// Total bytes uploaded in this session
-    pub bytes_uploaded: u64,
-    /// Total bytes downloaded in this session
-    pub bytes_downloaded: u64,
-    /// Duration of the connection
-    pub connection_duration: Duration,
-    /// Average throughput in bytes per second
-    pub average_throughput: f64,
-    /// Peak throughput observed
-    pub peak_throughput: f64,
-    /// Frequency of requests per second
-    pub request_frequency: f64,
-    /// Whether traffic flows both ways significantly
-    pub is_bidirectional: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum TrafficPatternType {
-    /// Web browsing - moderate download, low upload, short-medium duration
-    WebBrowsing,
-    /// Video streaming - high download, low upload, long duration, steady
-    /// throughput
-    VideoStreaming,
-    /// File download - very high download, minimal upload, variable duration
-    FileDownload,
-    /// File upload - minimal download, high upload, variable duration
-    FileUpload,
-    /// Gaming - low throughput, high frequency, bidirectional, low latency
-    /// critical
-    Gaming,
-    /// Voice call - moderate bidirectional, steady throughput, medium duration
-    VoiceCall,
-    /// Video call - high bidirectional, steady throughput, medium-long duration
-    VideoCall,
-    /// Messaging - very low throughput, sporadic, bidirectional
-    Messaging,
-    /// Unknown pattern
-    Unknown,
-}
-
-/// Result of traffic pattern analysis with confidence score
-#[derive(Clone, Debug)]
-pub struct TrafficPattern {
-    pub pattern_type: TrafficPatternType,
-    /// Confidence score from 0.0 to 1.0
-    pub confidence: f64,
-}
+/// Bounds memory and sockets when a user tests a large group or provider.
+const MANUAL_TEST_CONCURRENCY: usize = 100;
+const DEFAULT_URL_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Finished tests are kept this long so automatic checks can reuse them.
+const URL_TEST_RETENTION: Duration = Duration::from_secs(3600);
+const MAX_DELAY_HISTORY: usize = 10;
+/// API clients choose the test URL, so only the latest ones are kept.
+const MAX_TEST_URLS: usize = 32;
 
 #[derive(Clone, Serialize)]
 pub struct DelayHistory {
@@ -96,10 +60,25 @@ pub struct DelayHistory {
     delay: Duration,
 }
 
-#[derive(Default)]
+/// Results of the tests against one URL.
+#[derive(Clone, Serialize)]
+pub struct UrlHealth {
+    alive: bool,
+    history: VecDeque<DelayHistory>,
+}
+
+fn push_delay(history: &mut VecDeque<DelayHistory>, delay: DelayHistory) {
+    if history.len() == MAX_DELAY_HISTORY {
+        history.pop_front();
+    }
+    history.push_back(delay);
+}
+
 struct ProxyState {
-    alive: AtomicBool,
+    alive: bool,
+    /// Tests against any URL.
     delay_history: VecDeque<DelayHistory>,
+    url_health: hashlink::LruCache<String, UrlHealth>,
     /// Consecutive failure count for fixed-interval backoff.
     /// Incremented on failure, reset to 0 on success.
     /// Used by `check()` to skip dead proxies: after 3+ consecutive
@@ -108,35 +87,77 @@ struct ProxyState {
     /// This minimizes the impact of permanently-dead nodes (e.g. AnyTLS
     /// servers that are down) while still detecting when they come back.
     consecutive_failures: u32,
-    /// Last healthcheck round this proxy was tested in.
-    /// Used together with `consecutive_failures` to implement backoff.
+    /// Last healthcheck round (global `check_round`) this proxy was tested
+    /// in. Lets url-test groups notice a new round of results.
     last_test_round: u64,
+    /// Automatic checks that included this proxy but skipped it since it was
+    /// last tested. Drives the backoff together with `consecutive_failures`.
+    rounds_since_test: u64,
+    /// When `rounds_since_test` last advanced or the proxy was last tested.
+    /// Checks within their `max_age` of it don't count another round.
+    last_round_at: Option<tokio::time::Instant>,
 }
 
-pub(crate) struct ProxyLivenessView<'a>(&'a HashMap<String, ProxyState>);
-
-impl ProxyLivenessView<'_> {
-    #[inline]
-    pub(crate) fn get(&self, name: &str) -> (bool, Option<Duration>, u64) {
-        self.0.get(name).map_or((true, None, 0), |s| {
-            (
-                s.alive.load(Ordering::Relaxed),
-                s.delay_history.back().map(|h| h.delay),
-                s.last_test_round,
-            )
-        })
+impl Default for ProxyState {
+    fn default() -> Self {
+        Self {
+            // Until a test fails.
+            alive: true,
+            delay_history: VecDeque::new(),
+            url_health: hashlink::LruCache::new(MAX_TEST_URLS),
+            consecutive_failures: 0,
+            last_test_round: 0,
+            rounds_since_test: 0,
+            last_round_at: None,
+        }
     }
 }
 
-/// ProxyManager is the latency registry.
+type SharedProxyState = Arc<Mutex<ProxyState>>;
+
+/// The state of each proxy by handler, since proxies of different providers can
+/// have the same name. The `Weak` keeps an address from being reused.
+#[derive(Default)]
+struct ProxyStates(HashMap<usize, (Weak<dyn OutboundHandler>, SharedProxyState)>);
+
+impl ProxyStates {
+    fn get(&self, proxy: &AnyOutboundHandler) -> Option<MutexGuard<'_, ProxyState>> {
+        let (_, state) = self.0.get(&handler_id(proxy))?;
+        Some(state.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn entry(&mut self, proxy: &AnyOutboundHandler) -> MutexGuard<'_, ProxyState> {
+        self.shared(proxy)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn shared(&mut self, proxy: &AnyOutboundHandler) -> &mut SharedProxyState {
+        let (_, state) = self
+            .0
+            .entry(handler_id(proxy))
+            .or_insert_with(|| (Arc::downgrade(proxy), Default::default()));
+        state
+    }
+}
+
+fn handler_id(proxy: &AnyOutboundHandler) -> usize {
+    Arc::as_ptr(proxy) as *const () as usize
+}
+
+/// Liveness and latency of every proxy, and the URL tests that measure them.
 #[derive(Clone)]
-pub struct ProxyManager {
-    proxy_state: Arc<RwLock<HashMap<String, ProxyState>>>,
+pub struct ProxyHealth {
+    pub(crate) unified_delay: Arc<AtomicBool>,
+    default_interface: Arc<RwLock<Option<OutboundInterface>>>,
+    proxy_state: Arc<RwLock<ProxyStates>>,
     dns_resolver: ThreadSafeDNSResolver,
     /// Firewall Mark for url test
-    fw_mark: Option<u32>,
-    /// Monotonically increasing round counter for healthcheck backoff.
-    /// Incremented each time `check()` is called.
+    fw_mark: Option<SocketMark>,
+    /// Monotonically increasing counter, incremented each time `check()` is
+    /// called. The backoff itself is counted per proxy
+    /// (`ProxyState::rounds_since_test`), so checks of other groups don't
+    /// shorten it.
     check_round: Arc<AtomicU64>,
     /// Rounds to wait before re-testing a consistently-failing proxy (cf>=3).
     /// Configurable via `CLASH_RS_BACKOFF_ROUNDS` env var (default 12 rounds).
@@ -144,17 +165,18 @@ pub struct ProxyManager {
     /// `consecutive_failures` resets to 0 and normal per-round testing resumes.
     backoff_rounds: u64,
     /// Shared semaphore limiting concurrent automatic healthcheck requests
-    /// across all groups and providers (`force = false`).
+    /// across all groups and providers.
     /// Configurable via `CLASH_RS_HEALTHCHECK_CONCURRENCY` env var (default 8).
     /// Limits CPU/memory burst on low-RAM routers when many proxies are alive.
-    auto_check_semaphore: Arc<Semaphore>,
-    /// Separate semaphore for manual user-triggered latency tests (`force = true`),
-    /// isolated from background healthchecks so manual tests are not blocked
-    /// behind periodic checks.
-    /// Configurable via `CLASH_RS_MANUAL_CHECK_CONCURRENCY` env var (default 16).
-    manual_check_semaphore: Arc<Semaphore>,
-    /// Instance-scoped generation counter bumped whenever proxy health, delay,
-    /// circuit-breaker, manual selection, or provider membership mutates.
+    check_semaphore: Arc<Semaphore>,
+    /// Like `check_semaphore`, for tests a user is waiting for (default 100).
+    manual_semaphore: Arc<Semaphore>,
+    /// See [`ProxyHealth::shutdown_token`].
+    shutdown: CancellationToken,
+    url_tests: Arc<SingleFlight<UrlTestKey, UrlTestResult>>,
+    finished_url_tests: Arc<Mutex<HashMap<UrlTestKey, FinishedUrlTest>>>,
+    /// Generation counter bumped whenever proxy health, delay, selection, or
+    /// provider membership mutates (used for UDP route cache invalidation).
     route_epoch: Arc<AtomicU64>,
 }
 
@@ -166,31 +188,75 @@ pub struct SiteTuning {
     pub alive_penalty: Option<f64>,
 }
 
-impl ProxyManager {
-    pub fn new(dns_resolver: ThreadSafeDNSResolver, fw_mark: Option<u32>) -> Self {
+/// See [`ProxyHealth::health_metrics`].
+#[derive(Default)]
+pub(crate) struct HealthMetrics {
+    pub alive: bool,
+    /// `None` while the proxy is dead.
+    pub last_delay: Option<Duration>,
+    pub packet_loss: Option<f64>,
+    pub rtt: Option<f64>,
+}
+
+fn packet_loss(history: &VecDeque<DelayHistory>) -> Option<f64> {
+    if history.is_empty() {
+        return None;
+    }
+    let failed_count = history.iter().filter(|x| x.delay.is_zero()).count();
+    Some(failed_count as f64 / history.len() as f64)
+}
+
+fn rtt(history: &VecDeque<DelayHistory>) -> Option<f64> {
+    let (sum, n) = history
+        .iter()
+        .filter(|x| !x.delay.is_zero())
+        .fold((0.0, 0usize), |(sum, n), x| {
+            (sum + x.delay.as_millis_f64(), n + 1)
+        });
+    (n > 0).then(|| sum / n as f64)
+}
+
+fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
+    r.map_err(|(kind, msg)| std::io::Error::new(kind, msg))
+}
+
+impl ProxyHealth {
+    /// Without a routing mark or an interface.
+    #[cfg(test)]
+    pub(crate) fn for_test(dns_resolver: ThreadSafeDNSResolver) -> Self {
+        Self::new(dns_resolver, None, false, Default::default())
+    }
+
+    pub(crate) fn new(
+        dns_resolver: ThreadSafeDNSResolver,
+        fw_mark: Option<SocketMark>,
+        unified_delay: bool,
+        default_interface: Arc<RwLock<Option<OutboundInterface>>>,
+    ) -> Self {
         let backoff_rounds = std::env::var("CLASH_RS_BACKOFF_ROUNDS")
             .ok()
             .and_then(|s| s.parse().ok())
             .filter(|v: &u64| *v > 0)
             .unwrap_or(12);
-        let auto_concurrency = std::env::var("CLASH_RS_HEALTHCHECK_CONCURRENCY")
+        let concurrency = std::env::var("CLASH_RS_HEALTHCHECK_CONCURRENCY")
             .ok()
             .and_then(|s| s.parse().ok())
-            .filter(|v: &usize| *v > 0)
-            .unwrap_or(8);
-        let manual_concurrency = std::env::var("CLASH_RS_MANUAL_CHECK_CONCURRENCY")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|v: &usize| *v > 0)
-            .unwrap_or(16);
+            .filter(|v: &usize| *v > 0);
         Self {
+            unified_delay: Arc::new(AtomicBool::new(unified_delay)),
             dns_resolver,
+            default_interface,
             proxy_state: Default::default(),
             fw_mark,
             check_round: Arc::new(AtomicU64::new(0)),
             backoff_rounds,
-            auto_check_semaphore: Arc::new(Semaphore::new(auto_concurrency)),
-            manual_check_semaphore: Arc::new(Semaphore::new(manual_concurrency)),
+            check_semaphore: Arc::new(Semaphore::new(concurrency.unwrap_or(8))),
+            manual_semaphore: Arc::new(Semaphore::new(
+                concurrency.unwrap_or(MANUAL_TEST_CONCURRENCY),
+            )),
+            shutdown: CancellationToken::new(),
+            url_tests: Default::default(),
+            finished_url_tests: Default::default(),
             route_epoch: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -210,25 +276,52 @@ impl ProxyManager {
         self.route_epoch.fetch_add(1, Ordering::Release);
     }
 
+    /// Parent token of the background tasks (health checks, provider
+    /// refreshes, group persistence) built for this configuration.
+    pub fn shutdown_token(&self) -> &CancellationToken {
+        &self.shutdown
+    }
+
+    /// Stop the background tasks built for this configuration. Called when a
+    /// reload replaces it, since reference cycles between handlers, providers
+    /// and the outbound registry can keep the old ones from being dropped.
+    pub fn stop(&self) {
+        self.shutdown.cancel();
+    }
+
     /// Handy wrapper of `url_test` that checks multiple proxies
     /// Implements fixed-interval backoff for consistently-failing proxies
     /// to minimize the impact of dead nodes while still detecting revival.
     ///
     /// `force` controls whether backoff is applied:
-    /// - `false` (automatic health checks): proxies with `consecutive_failures
-    ///   >= 3` are tested only once every `backoff_rounds` rounds, so dead
+    /// - `false` (automatic health checks): proxies with 3+ consecutive
+    ///   failures are tested only once every `backoff_rounds` rounds, so dead
     ///   nodes don't waste CPU/bandwidth on a 78 BogoMIPS router.
     /// - `true` (manual user-triggered latency test): backoff is bypassed and
     ///   every node is tested, because the user explicitly asked for a fresh
     ///   result (e.g. after restarting a server, or to verify the backoff list
     ///   is still accurate).
-    #[instrument(skip(self))]
     pub async fn check(
         &self,
         outbounds: &Vec<AnyOutboundHandler>,
         url: &str,
         timeout: Option<Duration>,
         force: bool,
+    ) -> Vec<std::io::Result<(Duration, Duration)>> {
+        self.check_with_max_age(outbounds, url, timeout, force, Duration::ZERO)
+            .await
+    }
+
+    /// Like [`Self::check`], but reuses a test of the same proxy and URL
+    /// that finished within `max_age`.
+    #[instrument(skip(self, outbounds))]
+    pub async fn check_with_max_age(
+        &self,
+        outbounds: &Vec<AnyOutboundHandler>,
+        url: &str,
+        timeout: Option<Duration>,
+        force: bool,
+        max_age: Duration,
     ) -> Vec<std::io::Result<(Duration, Duration)>> {
         let round = self
             .check_round
@@ -237,763 +330,377 @@ impl ProxyManager {
 
         // Determine which proxies to test vs skip (exponential backoff)
         let mut to_test = Vec::with_capacity(outbounds.len());
-        let mut skip_results: HashMap<
-            String,
-            std::io::Result<(Duration, Duration)>,
-        > = HashMap::new();
+        let mut results = Vec::with_capacity(outbounds.len());
 
         {
-            let state = self.proxy_state.read().await;
-            for outbound in outbounds {
-                let name = outbound.name();
-                if !force && let Some(s) = state.get(name) {
-                    let cf = s.consecutive_failures;
-                    if cf >= 3 {
-                        // Fixed-interval backoff: test every
-                        // `backoff_rounds` rounds
-                        // (default 12 = ~60min at 5min/round, configurable
-                        // via
-                        // CLASH_RS_BACKOFF_ROUNDS env var). A
-                        // consistently-failing
-                        // proxy is re-tested once every N rounds; on
-                        // success it
-                        // is reactivated (consecutive_failures reset to 0).
-                        let backoff = self.backoff_rounds;
-                        let elapsed = round.saturating_sub(s.last_test_round);
-                        if elapsed < backoff {
-                            // Skip this proxy — it's in backoff
-                            skip_results.insert(
-                                name.to_owned(),
-                                Err(new_io_error(format!(
-                                    "healthcheck skipped (backoff: {} consecutive \
-                                     failures, next test in {} round(s))",
-                                    cf,
-                                    backoff.saturating_sub(elapsed)
-                                ))),
-                            );
-                            continue;
+            let now = tokio::time::Instant::now();
+            let mut state = self.proxy_state.write().await;
+            for (index, outbound) in outbounds.iter().enumerate() {
+                let mut entry = state.entry(outbound);
+                let cf = entry.consecutive_failures;
+                if !force && cf >= 3 {
+                    // Fixed-interval backoff: a consistently-failing proxy is
+                    // re-tested once every `backoff_rounds` automatic checks
+                    // that include it (default 12 = ~60min at 5min/round,
+                    // configurable via CLASH_RS_BACKOFF_ROUNDS). Rounds are
+                    // counted per proxy, so other groups' checks don't
+                    // shorten the backoff. On success the proxy is
+                    // reactivated (consecutive_failures reset to 0).
+                    // Groups sharing a proxy count one round per `max_age`.
+                    let backoff = self.backoff_rounds;
+                    let same_round = entry
+                        .last_round_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < max_age);
+                    let elapsed = if same_round {
+                        entry.rounds_since_test
+                    } else {
+                        entry.rounds_since_test.saturating_add(1)
+                    };
+                    if elapsed < backoff {
+                        if !same_round {
+                            entry.rounds_since_test = elapsed;
+                            entry.last_round_at = Some(now);
                         }
+                        results.push((
+                            index,
+                            Err(new_io_error(format!(
+                                "healthcheck skipped (backoff: {} consecutive \
+                                 failures, next test in {} round(s))",
+                                cf,
+                                backoff - elapsed
+                            ))),
+                        ));
+                        continue;
                     }
                 }
-                to_test.push(outbound.clone());
-            }
-        }
-        // Update last_test_round for proxies being tested this round
-        {
-            let mut state = self.proxy_state.write().await;
-            for outbound in &to_test {
-                let name = outbound.name();
-                let entry = state.entry(name.to_owned()).or_default();
+                entry.rounds_since_test = 0;
+                entry.last_round_at = Some(now);
                 entry.last_test_round = round;
+                to_test.push((index, outbound.clone()));
             }
         }
 
         let mut futs = vec![];
-        // Isolate manual user-triggered tests (`force = true`, default 16) from
-        // background automatic healthchecks (`force = false`, default 8) so
-        // periodic checks do not stall manual latency tests.
-        let sem = if force {
-            self.manual_check_semaphore.clone()
-        } else {
-            self.auto_check_semaphore.clone()
-        };
-        for outbound in to_test {
-            let outbound = outbound.clone();
+        for (index, outbound) in to_test {
             let url = url.to_owned();
             let manager = self.clone();
-            let sem = sem.clone();
             futs.push(async move {
-                let _permit = sem.acquire().await.expect("semaphore closed");
                 let proxy_name = outbound.name().to_owned();
                 let result = manager
-                    .url_test(outbound, url.as_str(), timeout)
-                    .await
-                    .inspect_err(|e| {
-                        warn!("healthcheck {} -> {} failed: {}", proxy_name, url, e)
-                    });
-                (proxy_name, result)
+                    .shared_url_test(outbound, &url, timeout, max_age, force)
+                    .await;
+                let result = into_io_result(result).inspect_err(|e| {
+                    warn!("healthcheck {} -> {} failed: {}", proxy_name, url, e)
+                });
+                (index, result)
             });
         }
 
         let futs: FuturesUnordered<_> = futs.into_iter().collect();
-        let r: Vec<_> = futs.collect().await;
-
-        // Build a map of tested results by proxy name
-        let mut tested_results: HashMap<
-            String,
-            std::io::Result<(Duration, Duration)>,
-        > = HashMap::new();
-        for (name, result) in r {
-            tested_results.insert(name, result);
-        }
-
-        // Track consecutive failures for exponential backoff:
-        // Only automatic healthcheck failures (!force) increment
-        // consecutive_failures. Successful tests (both automatic and
-        // forced) reset consecutive_failures to 0.
-        {
-            let mut state = self.proxy_state.write().await;
-            for (name, result) in &tested_results {
-                let entry = state.entry(name.clone()).or_default();
-                if result.is_ok() {
-                    entry.consecutive_failures = 0;
-                } else if !force {
-                    entry.consecutive_failures =
-                        entry.consecutive_failures.saturating_add(1);
-                }
-            }
-        }
-
-        // Merge results in original outbound order, including skipped proxies
-        let mut results = vec![];
-        for outbound in outbounds {
-            let name = outbound.name();
-            if let Some(r) = skip_results.remove(name) {
-                results.push(r);
-            } else {
-                results.push(tested_results.remove(name).unwrap_or_else(|| {
-                    Err(new_io_error("healthcheck result missing".to_string()))
-                }));
-            }
-        }
-        results
+        results.extend(futs.collect::<Vec<_>>().await);
+        results.sort_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
     }
 
+    /// Makes each proxy of `new` share the state of the proxy with the same
+    /// name in `old`, the previous version of the list. So the result of a test
+    /// still running on the old one counts for both. Proxies sharing a name are
+    /// matched in order. Also forgets the proxies that no longer exist.
+    async fn carry_over(
+        &self,
+        old: &[AnyOutboundHandler],
+        new: &[AnyOutboundHandler],
+    ) {
+        let mut states = self.proxy_state.write().await;
+        states.0.retain(|_, (proxy, _)| proxy.strong_count() > 0);
+        let mut by_name = HashMap::<_, VecDeque<_>>::new();
+        for proxy in old {
+            let state = states.shared(proxy).clone();
+            by_name.entry(proxy.name()).or_default().push_back(state);
+        }
+        for proxy in new {
+            let state = by_name.get_mut(proxy.name()).and_then(VecDeque::pop_front);
+            if let Some(state) = state {
+                *states.shared(proxy) = state;
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn check_round(&self) -> u64 {
         self.check_round.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub async fn last_test_round_for<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a str>,
-    ) -> u64 {
+    pub async fn last_test_round_for(&self, proxies: &[AnyOutboundHandler]) -> u64 {
         let state = self.proxy_state.read().await;
-        names
-            .into_iter()
-            .filter_map(|name| state.get(name).map(|s| s.last_test_round))
+        proxies
+            .iter()
+            .filter_map(|proxy| state.get(proxy).map(|s| s.last_test_round))
             .max()
             .unwrap_or(0)
     }
 
-    pub async fn alive(&self, name: &str) -> bool {
+    pub async fn alive(&self, proxy: &AnyOutboundHandler) -> bool {
         self.proxy_state
             .read()
             .await
-            .get(name)
-            .map(|x| x.alive.load(Ordering::Relaxed))
+            .get(proxy)
+            .map(|x| x.alive)
             .unwrap_or(true) // if not found, assume it's alive
     }
 
+    #[cfg(test)]
     pub(crate) async fn alive_and_last_delay(
         &self,
-        name: &str,
+        proxy: &AnyOutboundHandler,
     ) -> (bool, Option<Duration>) {
         self.proxy_state
             .read()
             .await
-            .get(name)
+            .get(proxy)
             .map_or((true, None), |state| {
                 (
-                    state.alive.load(Ordering::Relaxed),
+                    state.alive,
                     state.delay_history.back().map(|history| history.delay),
                 )
             })
     }
 
-    /// Execute `f` with a read-only view of all proxy liveness, last-delay, and
-    /// test-round entries under a single `proxy_state` read lock acquisition.
-    pub(crate) async fn with_liveness_snapshot<R, F>(&self, f: F) -> R
-    where
-        F: FnOnce(ProxyLivenessView<'_>) -> R,
-    {
-        let state = self.proxy_state.read().await;
-        f(ProxyLivenessView(&state))
-    }
-
-    /// Return the first proxy in `proxies` marked alive (untested proxies
-    /// default to alive) under a single `proxy_state` read lock acquisition.
-    pub(crate) async fn first_alive(
+    /// [`Self::alive_and_last_delay`] for each proxy, under one lock.
+    pub(crate) async fn alive_and_last_delays(
         &self,
         proxies: &[AnyOutboundHandler],
-    ) -> Option<AnyOutboundHandler> {
+    ) -> Vec<(bool, Option<Duration>)> {
         let state = self.proxy_state.read().await;
         proxies
             .iter()
-            .find(|proxy| {
-                state
-                    .get(proxy.name())
-                    .is_none_or(|s| s.alive.load(Ordering::Relaxed))
+            .map(|proxy| {
+                state.get(proxy).map_or((true, None), |state| {
+                    (
+                        state.alive,
+                        state.delay_history.back().map(|history| history.delay),
+                    )
+                })
             })
-            .cloned()
+            .collect()
     }
 
+    /// [`Self::alive`], [`Self::last_delay`], packet loss and RTT in one
+    /// lookup.
+    pub(crate) async fn health_metrics(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> HealthMetrics {
+        let state = self.proxy_state.read().await;
+        let Some(state) = state.get(proxy) else {
+            return HealthMetrics {
+                alive: true,
+                ..Default::default()
+            };
+        };
+        let alive = state.alive;
+        HealthMetrics {
+            alive,
+            last_delay: state
+                .delay_history
+                .back()
+                .map(|history| history.delay)
+                .filter(|_| alive),
+            packet_loss: packet_loss(&state.delay_history),
+            rtt: rtt(&state.delay_history),
+        }
+    }
+
+    /// Liveness, delay history and the results by test URL read together, so a
+    /// check finishing in between cannot pair a stale `alive` with fresh
+    /// history.
+    pub async fn alive_and_history(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> (bool, Vec<DelayHistory>, HashMap<String, UrlHealth>) {
+        self.proxy_state.read().await.get(proxy).map_or_else(
+            || (true, Vec::new(), HashMap::new()),
+            |state| {
+                (
+                    state.alive,
+                    state.delay_history.iter().cloned().collect(),
+                    state
+                        .url_health
+                        .iter()
+                        .map(|(url, health)| (url.clone(), health.clone()))
+                        .collect(),
+                )
+            },
+        )
+    }
+
+    /// `test` is the URL and delay of the test that found `alive`.
     pub async fn report_alive(
         &self,
-        name: &str,
+        proxy: &AnyOutboundHandler,
         alive: bool,
-        history: Option<DelayHistory>,
+        test: Option<(&str, DelayHistory)>,
     ) {
         let mut state = self.proxy_state.write().await;
-        let entry = state.entry(name.to_owned()).or_default();
-        entry.alive.store(alive, Ordering::Relaxed);
+        let mut entry = state.entry(proxy);
+        entry.alive = alive;
         // Reset consecutive failures on success
         if alive {
             entry.consecutive_failures = 0;
         }
-        if let Some(ins) = history {
-            entry.delay_history.push_back(ins);
-            if entry.delay_history.len() > 10 {
-                entry.delay_history.pop_front();
+        if let Some((url, delay)) = test {
+            push_delay(&mut entry.delay_history, delay.clone());
+            if let Some(by_url) = entry.url_health.get_mut(url) {
+                by_url.alive = alive;
+                push_delay(&mut by_url.history, delay);
+            } else {
+                let history = VecDeque::from([delay]);
+                entry
+                    .url_health
+                    .insert(url.to_owned(), UrlHealth { alive, history });
             }
         }
+        drop(entry);
         drop(state);
         self.bump_route_epoch();
     }
 
+    #[cfg(test)]
     pub(crate) async fn report_delay(
         &self,
-        name: &str,
+        proxy: &AnyOutboundHandler,
         alive: bool,
         delay: Duration,
     ) {
         self.report_alive(
-            name,
+            proxy,
             alive,
-            Some(DelayHistory {
-                time: Utc::now(),
-                delay,
-            }),
+            Some((
+                "http://test/",
+                DelayHistory {
+                    time: Utc::now(),
+                    delay,
+                },
+            )),
         )
         .await;
     }
 
-    pub async fn delay_history(&self, name: &str) -> Vec<DelayHistory> {
+    #[cfg(test)]
+    pub async fn delay_history(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> Vec<DelayHistory> {
         self.proxy_state
             .read()
             .await
-            .get(name)
+            .get(proxy)
             .map(|x| x.delay_history.clone())
             .unwrap_or_default()
             .into()
     }
 
-    pub async fn last_delay(&self, name: &str) -> Option<Duration> {
-        let (alive, delay) = self.alive_and_last_delay(name).await;
+    #[cfg(test)]
+    pub async fn last_delay(&self, proxy: &AnyOutboundHandler) -> Option<Duration> {
+        let (alive, delay) = self.alive_and_last_delay(proxy).await;
         if alive { delay } else { None }
     }
 
-    pub async fn get_packet_loss(&self, name: &str) -> Option<f64> {
-        let history = self.delay_history(name).await;
-        if history.is_empty() {
-            None
-        } else {
-            let failed_count = history.iter().filter(|x| x.delay.is_zero()).count();
-            Some(failed_count as f64 / history.len() as f64)
-        }
-    }
-
-    pub async fn get_rtt(&self, name: &str) -> Option<f64> {
-        let history = self.delay_history(name).await;
-        if history.is_empty() {
-            None
-        } else {
-            let avg_rtt =
-                history.iter().map(|x| x.delay.as_millis_f64()).sum::<f64>()
-                    / history.len() as f64;
-            Some(avg_rtt)
-        }
-    }
-
-    /// This method analyzes traffic characteristics using multiple detection
-    /// algorithms and applies confidence boosting based on session context.
-    pub async fn analyze_traffic_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let mut patterns = Vec::new();
-
-        // Early exit for minimal data
-        if stats.bytes_uploaded + stats.bytes_downloaded < 1024 {
-            return TrafficPattern {
-                pattern_type: TrafficPatternType::Unknown,
-                confidence: 0.1,
-            };
-        }
-
-        // Run all pattern detection algorithms
-        patterns.push(self.detect_streaming_pattern(stats, sess));
-        patterns.push(self.detect_download_pattern(stats, sess));
-        patterns.push(self.detect_upload_pattern(stats, sess));
-        patterns.push(self.detect_gaming_pattern(stats, sess));
-        patterns.push(self.detect_voip_pattern(stats, sess));
-        patterns.push(self.detect_video_call_pattern(stats, sess));
-        patterns.push(self.detect_web_browsing_pattern(stats, sess));
-        patterns.push(self.detect_messaging_pattern(stats, sess));
-
-        // Find the pattern with highest confidence
-        let best_pattern = patterns
-            .into_iter()
-            .max_by(|a, b| {
-                a.confidence
-                    .partial_cmp(&b.confidence)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap_or(TrafficPattern {
-                pattern_type: TrafficPatternType::Unknown,
-                confidence: 0.0,
-            });
-
-        debug!(
-            "Traffic pattern analysis for {}: {:?} (confidence: {:.2})",
-            sess.destination.host(),
-            best_pattern.pattern_type,
-            best_pattern.confidence
-        );
-
-        best_pattern
-    }
-
-    fn detect_streaming_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let download_ratio = if stats.bytes_uploaded + stats.bytes_downloaded > 0 {
-            stats.bytes_downloaded as f64
-                / (stats.bytes_uploaded + stats.bytes_downloaded) as f64
-        } else {
-            0.0
-        };
-
-        let duration_secs = stats.connection_duration.as_secs();
-        let mut confidence = 0.0;
-
-        // Domain-based detection boost
-        let host = sess.destination.host().to_lowercase();
-        if host.contains("youtube")
-            || host.contains("netflix")
-            || host.contains("twitch")
-            || host.contains("video")
-            || host.contains("stream")
-            || host.contains("hls")
-        {
-            confidence += 0.2;
-        }
-
-        // High download ratio (>88% download, slightly relaxed)
-        if download_ratio > 0.88 {
-            confidence += 0.3;
-        }
-
-        // Long duration indicates streaming
-        match duration_secs {
-            0..=60 => {}                      // Too short for streaming
-            61..=300 => confidence += 0.1,    // Short stream
-            301..=1800 => confidence += 0.25, // Medium stream
-            _ => confidence += 0.3,           // Long stream
-        }
-
-        // Steady moderate to high throughput
-        if stats.average_throughput > 500_000.0
-            && stats.average_throughput < 100_000_000.0
-        {
-            confidence += 0.25;
-        }
-
-        // Consistent throughput (streaming should be relatively stable)
-        if stats.peak_throughput > 0.0 && stats.average_throughput > 0.0 {
-            let variance_ratio = stats.peak_throughput / stats.average_throughput;
-            if variance_ratio < 4.0 {
-                // Less variance indicates streaming
-                confidence += 0.15;
-            }
-        }
-
-        TrafficPattern {
-            pattern_type: TrafficPatternType::VideoStreaming,
-            confidence,
-        }
-    }
-
-    fn detect_download_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let download_ratio = if stats.bytes_uploaded + stats.bytes_downloaded > 0 {
-            stats.bytes_downloaded as f64
-                / (stats.bytes_uploaded + stats.bytes_downloaded) as f64
-        } else {
-            0.0
-        };
-
-        let mut confidence = 0.0;
-        let host = sess.destination.host().to_lowercase();
-
-        // Domain-based detection
-        if host.contains("cdn")
-            || host.contains("download")
-            || host.contains("files")
-            || host.contains("github")
-            || host.contains("releases")
-        {
-            confidence += 0.2;
-        }
-
-        // Very high download ratio (>94%)
-        if download_ratio > 0.94 {
-            confidence += 0.4;
-        }
-
-        // High sustained throughput
-        if stats.average_throughput > 5_000_000.0 {
-            confidence += 0.3;
-        }
-
-        // Large total download size
-        match stats.bytes_downloaded {
-            10_000_000..=100_000_000 => confidence += 0.2, // 10-100MB
-            100_000_001.. => confidence += 0.3,            // >100MB
-            _ => {}
-        }
-
-        TrafficPattern {
-            pattern_type: TrafficPatternType::FileDownload,
-            confidence,
-        }
-    }
-
-    fn detect_upload_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let upload_ratio = if stats.bytes_uploaded + stats.bytes_downloaded > 0 {
-            stats.bytes_uploaded as f64
-                / (stats.bytes_uploaded + stats.bytes_downloaded) as f64
-        } else {
-            0.0
-        };
-
-        let mut confidence = 0.0;
-        let host = sess.destination.host().to_lowercase();
-
-        // Domain-based detection
-        if host.contains("upload")
-            || host.contains("cloud")
-            || host.contains("drive")
-            || host.contains("storage")
-            || host.contains("backup")
-        {
-            confidence += 0.2;
-        }
-
-        // High upload ratio (>75%)
-        if upload_ratio > 0.75 {
-            confidence += 0.4;
-        }
-
-        // Sustained upload throughput
-        if stats.average_throughput > 2_000_000.0 {
-            confidence += 0.3;
-        }
-
-        // Large upload size
-        if stats.bytes_uploaded > 20_000_000 {
-            // 20MB+
-            confidence += 0.3;
-        }
-
-        TrafficPattern {
-            pattern_type: TrafficPatternType::FileUpload,
-            confidence,
-        }
-    }
-
-    fn detect_gaming_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let mut confidence = 0.0;
-        let host = sess.destination.host().to_lowercase();
-        let port = sess.destination.port();
-
-        // Gaming-related domains and ports
-        if host.contains("game")
-            || host.contains("steam")
-            || host.contains("riot")
-            || host.contains("blizzard")
-            || host.contains("xbox")
-            || host.contains("playstation")
-        {
-            confidence += 0.3;
-        }
-
-        // Common gaming ports
-        if matches!(port, 3478..=3480 | 27000..=28000 | 7777..=7784) {
-            confidence += 0.2;
-        }
-
-        // High request frequency with low latency requirements
-        if stats.request_frequency > 20.0 {
-            confidence += 0.3;
-        }
-
-        // Low overall throughput but highly bidirectional
-        if stats.average_throughput < 1_000_000.0 && stats.is_bidirectional {
-            confidence += 0.3;
-        }
-
-        // Gaming sessions tend to be long
-        if stats.connection_duration.as_secs() > 600 {
-            // 10+ minutes
-            confidence += 0.2;
-        }
-
-        TrafficPattern {
-            pattern_type: TrafficPatternType::Gaming,
-            confidence,
-        }
-    }
-
-    fn detect_voip_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let upload_download_ratio = if stats.bytes_downloaded > 0 {
-            stats.bytes_uploaded as f64 / stats.bytes_downloaded as f64
-        } else {
-            f64::INFINITY
-        };
-
-        let mut confidence = 0.0;
-        let host = sess.destination.host().to_lowercase();
-
-        // VoIP service domains
-        if host.contains("skype")
-            || host.contains("zoom")
-            || host.contains("teams")
-            || host.contains("discord")
-            || host.contains("webex")
-            || host.contains("voip")
-        {
-            confidence += 0.3;
-        }
-
-        // Balanced upload/download (0.4 to 2.5 ratio for VoIP)
-        if upload_download_ratio > 0.4 && upload_download_ratio < 2.5 {
-            confidence += 0.4;
-        }
-
-        // Voice codec throughput range
-        if stats.average_throughput > 16_000.0
-            && stats.average_throughput < 320_000.0
-        {
-            confidence += 0.3;
-        }
-
-        // Call duration patterns
-        match stats.connection_duration.as_secs() {
-            60..=3600 => confidence += 0.3, // 1 minute to 1 hour
-            3601.. => confidence += 0.2,    // Very long calls
-            _ => {}
-        }
-
-        TrafficPattern {
-            pattern_type: TrafficPatternType::VoiceCall,
-            confidence,
-        }
-    }
-
-    fn detect_video_call_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let upload_download_ratio = if stats.bytes_downloaded > 0 {
-            stats.bytes_uploaded as f64 / stats.bytes_downloaded as f64
-        } else {
-            f64::INFINITY
-        };
-
-        let mut confidence = 0.0;
-        let host = sess.destination.host().to_lowercase();
-
-        // Video call service domains
-        if host.contains("zoom")
-            || host.contains("teams")
-            || host.contains("meet")
-            || host.contains("webex")
-            || host.contains("facetime")
-            || host.contains("hangouts")
-        {
-            confidence += 0.3;
-        }
-
-        // Balanced but higher bandwidth than voice
-        if upload_download_ratio > 0.2 && upload_download_ratio < 5.0 {
-            confidence += 0.3;
-        }
-
-        // Video call throughput range
-        if stats.average_throughput > 200_000.0
-            && stats.average_throughput < 15_000_000.0
-        {
-            confidence += 0.4;
-        }
-
-        // Video call duration patterns
-        if stats.connection_duration.as_secs() > 120 {
-            confidence += 0.3;
-        }
-
-        TrafficPattern {
-            pattern_type: TrafficPatternType::VideoCall,
-            confidence,
-        }
-    }
-
-    fn detect_web_browsing_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let mut confidence = 0.0;
-        let port = sess.destination.port();
-        let host = sess.destination.host().to_lowercase();
-
-        // HTTP/HTTPS ports get strong signal
-        if port == 80 || port == 443 {
-            confidence += 0.4;
-        }
-
-        // Common web domains
-        if host.contains("www")
-            || host.contains("com")
-            || host.contains("org")
-            || host.contains("net")
-            || host.ends_with(".io")
-        {
-            confidence += 0.1;
-        }
-
-        // Web browsing download preference
-        let download_ratio = if stats.bytes_uploaded + stats.bytes_downloaded > 0 {
-            stats.bytes_downloaded as f64
-                / (stats.bytes_uploaded + stats.bytes_downloaded) as f64
-        } else {
-            0.0
-        };
-
-        if download_ratio > 0.65 && download_ratio < 0.93 {
-            confidence += 0.3;
-        }
-
-        // Web browsing throughput characteristics
-        if stats.average_throughput > 50_000.0
-            && stats.average_throughput < 8_000_000.0
-        {
-            confidence += 0.2;
-        }
-
-        // Browsing sessions are typically shorter
-        if stats.connection_duration.as_secs() < 1800 {
-            // Less than 30 minutes
-            confidence += 0.1;
-        }
-
-        TrafficPattern {
-            pattern_type: TrafficPatternType::WebBrowsing,
-            confidence,
-        }
-    }
-
-    fn detect_messaging_pattern(
-        &self,
-        stats: &TrafficStats,
-        sess: &Session,
-    ) -> TrafficPattern {
-        let mut confidence = 0.0;
-        let host = sess.destination.host().to_lowercase();
-
-        // Messaging service domains
-        if host.contains("whatsapp")
-            || host.contains("telegram")
-            || host.contains("signal")
-            || host.contains("messenger")
-            || host.contains("slack")
-            || host.contains("discord")
-        {
-            confidence += 0.3;
-        }
-
-        // Very low sustained throughput
-        if stats.average_throughput < 100_000.0 {
-            confidence += 0.4;
-        }
-
-        // Bidirectional but low volume
-        if stats.is_bidirectional
-            && stats.bytes_uploaded + stats.bytes_downloaded < 5_000_000
-        {
-            // Less than 5MB total
-            confidence += 0.3;
-        }
-
-        // Messaging can have long idle connections
-        if stats.connection_duration.as_secs() > 300 {
-            confidence += 0.3;
-        }
-
-        TrafficPattern {
-            pattern_type: TrafficPatternType::Messaging,
-            confidence,
-        }
-    }
-
-    /// Calculate adjustment factor based on total data transferred
-    fn calculate_data_size_factor(&self, stats: &TrafficStats) -> f64 {
-        let total_bytes = stats.bytes_uploaded + stats.bytes_downloaded;
-
-        match total_bytes {
-            0..=1_000_000 => 1.0,           // Small data: standard weights
-            1_000_001..=100_000_000 => 1.2, // Medium data: slightly favor stability
-            100_000_001..=1_000_000_000 => 1.5, // Large data: favor stability more
-            _ => 2.0,                       /* Very large data: heavily favor
-                                              * stability */
-        }
-    }
-
-    #[instrument(skip(self, outbound))]
     /// returns (actual_http_round_trip_time,
     /// overall_round_trip_time_including_tls_handshake)
+    #[cfg(test)]
     pub async fn url_test(
         &self,
         outbound: AnyOutboundHandler,
         url: &str,
         timeout: Option<Duration>,
     ) -> std::io::Result<(Duration, Duration)> {
+        into_io_result(
+            self.shared_url_test(outbound, url, timeout, Duration::ZERO, true)
+                .await,
+        )
+    }
+
+    /// Joins a running test of the same handler, URL and timeout, or reuses one
+    /// that finished within `max_age` or while this one was queued. `timeout`
+    /// doesn't include the queueing.
+    async fn shared_url_test(
+        &self,
+        outbound: AnyOutboundHandler,
+        url: &str,
+        timeout: Option<Duration>,
+        max_age: Duration,
+        force: bool,
+    ) -> UrlTestResult {
+        let queued = std::time::Instant::now();
+        let semaphore = if force {
+            &self.manual_semaphore
+        } else {
+            &self.check_semaphore
+        };
+        // Taken before joining, so a manual test only joins a running test and
+        // never one that is still queued.
+        let _permit = semaphore.acquire().await.ok(); // Never closed.
+        let timeout = timeout.unwrap_or(DEFAULT_URL_TEST_TIMEOUT);
+        let key = (handler_id(&outbound), url.to_owned(), timeout);
+        if let Some((at, _, result)) = self
+            .finished_url_tests
+            .lock()
+            .expect("finished_url_tests poisoned")
+            .get(&key)
+            && at.elapsed() < max_age.max(queued.elapsed())
+        {
+            return result.clone();
+        }
+        self.url_tests
+            .work(key.clone(), || async move {
+                let result = self
+                    .run_url_test(&outbound, &key.1, key.2)
+                    .await
+                    .map_err(|e| (e.kind(), e.to_string()));
+                if result.is_err() && !force {
+                    let mut state = self.proxy_state.write().await;
+                    let mut entry = state.entry(&outbound);
+                    entry.consecutive_failures =
+                        entry.consecutive_failures.saturating_add(1);
+                }
+                let mut finished = self
+                    .finished_url_tests
+                    .lock()
+                    .expect("finished_url_tests poisoned");
+                finished.retain(|_, (at, proxy, _)| {
+                    proxy.strong_count() > 0 && at.elapsed() < URL_TEST_RETENTION
+                });
+                let now = std::time::Instant::now();
+                finished
+                    .insert(key, (now, Arc::downgrade(&outbound), result.clone()));
+                result
+            })
+            .await
+    }
+
+    /// `timeout` covers the whole test, not each step.
+    #[instrument(skip(self, outbound))]
+    async fn run_url_test(
+        &self,
+        outbound: &AnyOutboundHandler,
+        url: &str,
+        timeout: Duration,
+    ) -> std::io::Result<(Duration, Duration)> {
         trace!("started");
-        let name = outbound.name().to_owned();
-        let name_clone = name.clone();
-        let default_timeout = Duration::from_secs(5);
-        let timeout = timeout.unwrap_or(default_timeout);
+        let name = outbound.name();
+        let deadline = tokio::time::Instant::now() + timeout;
 
         let dns_resolver = self.dns_resolver.clone();
         let tester = async move {
-            let name = name_clone;
-
             let uri = url
                 .parse::<http::Uri>()
                 .map_err(|e| new_io_error(format!("invalid url: {url}: {e}")))?;
 
-            let host = uri
-                .host()
-                .ok_or(new_io_error(format!("invalid url: {url}: no host found")))?
-                .to_owned();
+            let authority = uri.authority().ok_or_else(|| {
+                new_io_error(format!("invalid url: {url}: no host found"))
+            })?;
+            let host = authority.host().to_owned();
             let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
                 None => 80,
                 Some(s) => match s {
@@ -1008,21 +715,24 @@ impl ProxyManager {
             });
 
             let sess = Session {
-                destination: (host.to_owned(), port)
-                    .try_into()
-                    .expect("must be valid destination"),
-                iface: DEFAULT_OUTBOUND_INTERFACE.read().await.clone(),
+                destination: (host.to_owned(), port).try_into()?,
+                iface: self.default_interface.read().await.clone(),
                 so_mark: self.fw_mark,
                 ..Default::default()
             };
 
-            let (stream, connect_delay) = TimedFuture::new(
-                outbound.connect_stream(&sess, dns_resolver.clone()),
+            let (stream, connect_delay) = tokio::time::timeout_at(
+                deadline,
+                TimedFuture::new(
+                    outbound.connect_stream(&sess, dns_resolver.clone()),
+                ),
             )
-            .await;
+            .await
+            .context("URL test timeout")
+            .into_io()?;
 
             let stream = match stream {
-                Ok(s) => s,
+                Ok(s) => s.io,
                 Err(e) => {
                     if matches!(outbound.proto(), OutboundType::Anytls) {
                         let tcp_ms = connect_delay.as_millis();
@@ -1035,31 +745,29 @@ impl ProxyManager {
                 }
             };
 
-            let req = Request::get(url)
-                .header(hyper::header::HOST, host.as_str())
-                .header("Connection", "Close")
-                .version(hyper::Version::HTTP_11)
-                .body(Empty::<Bytes>::new())
-                .unwrap();
+            let unified = self.unified_delay.load(Ordering::Relaxed);
+            let request = || {
+                let target = uri.path_and_query().map_or("/", |p| p.as_str());
+                let builder = if unified {
+                    Request::head(target)
+                } else {
+                    Request::get(target)
+                };
+                builder
+                    .header(hyper::header::HOST, authority.as_str())
+                    .header(
+                        hyper::header::CONNECTION,
+                        if unified { "keep-alive" } else { "close" },
+                    )
+                    .version(hyper::Version::HTTP_11)
+                    .body(Empty::<Bytes>::new())
+                    .map_err(new_io_error)
+            };
 
             let mut tls_handshake_delay = None;
-            let resp = match uri.scheme() {
-                Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
-                    let io = TokioIo::new(stream);
-                    let (mut sender, conn) =
-                        hyper::client::conn::http1::handshake(io).await.map_err(
-                            |e| new_io_error(format!("failed to handshake: {e}")),
-                        )?;
-
-                    tokio::task::spawn(async move {
-                        if let Err(err) = conn.await {
-                            warn!("HTTP connection error: {}", err);
-                        }
-                    });
-
-                    TimedFuture::new(sender.send_request(req).boxed())
-                }
-                Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
+            let stream: AnyStream = match uri.scheme_str() {
+                Some("http") => stream,
+                Some("https") => {
                     let mut tls_config = rustls::ClientConfig::builder()
                         .with_root_certificates(GLOBAL_ROOT_STORE.clone())
                         .with_no_client_auth();
@@ -1072,30 +780,16 @@ impl ProxyManager {
                     let connector =
                         tokio_rustls::TlsConnector::from(Arc::new(tls_config));
 
-                    let (stream, delay) = TimedFuture::new(connector.connect(
-                        host.try_into().expect("must be valid SNI"),
-                        stream,
-                    ))
-                    .await;
-
-                    let stream = stream?;
-
-                    let io = TokioIo::new(stream);
-
-                    let (mut sender, conn) =
-                        hyper::client::conn::http1::handshake(io).await.map_err(
-                            |e| new_io_error(format!("failed to handshake: {e}")),
-                        )?;
-
-                    tokio::task::spawn(async move {
-                        if let Err(err) = conn.await {
-                            warn!("HTTP connection error: {}", err);
-                        }
-                    });
-
+                    let (stream, delay) = tokio::time::timeout_at(
+                        deadline,
+                        TimedFuture::new(connector.connect(
+                            host.try_into().map_err(new_io_error)?,
+                            stream,
+                        )),
+                    )
+                    .await?;
                     tls_handshake_delay = Some(delay);
-
-                    TimedFuture::new(sender.send_request(req).boxed())
+                    Box::new(stream?)
                 }
                 _ => {
                     return Err(new_io_error(format!(
@@ -1104,150 +798,82 @@ impl ProxyManager {
                 }
             };
 
-            let (res, delay) = resp.await;
-            let delay = match res {
-                Ok(res) => {
-                    trace!(
-                        delay = ?delay,
-                        status = ?res.status(),
-                        "success"
-                    );
-                    Ok(delay)
+            let (mut sender, conn) = tokio::time::timeout_at(
+                deadline,
+                hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+            )
+            .await
+            .map_err(|_| new_io_error("HTTP handshake timed out"))?
+            .map_err(|e| new_io_error(format!("failed to handshake: {e}")))?;
+            tokio::task::spawn(async move {
+                if let Err(err) = conn.await {
+                    warn!("HTTP connection error: {}", err);
                 }
-                Err(e) => {
-                    warn!(
-                        e = ?e,
-                        "failed"
-                    );
-                    Err(new_io_error(format!(
-                        "urltest for proxy {name} failed: {e}"
-                    )))
-                }
-            }?;
+            });
 
+            let (first, first_delay) = tokio::time::timeout_at(
+                deadline,
+                TimedFuture::new(Box::pin(sender.send_request(request()?))),
+            )
+            .await
+            .map_err(|_| new_io_error(format!("timeout for {url}")))?;
+            let first = first.map_err(|e| {
+                new_io_error(format!("urltest for proxy {name} failed: {e}"))
+            })?;
+            trace!(status = ?first.status(), delay = ?first_delay, "URL test succeeded");
+            drop(first);
+            let mut delay = first_delay;
+            if unified {
+                // If the server closes after the first response, its successful
+                // measurement still counts.
+                let request_for_second = request()?;
+                let second = async {
+                    sender.ready().await?;
+                    let (reply, duration) = TimedFuture::new(Box::pin(
+                        sender.send_request(request_for_second),
+                    ))
+                    .await;
+                    reply?;
+                    Ok::<_, hyper::Error>(duration)
+                };
+                if let Ok(Ok(second_delay)) =
+                    tokio::time::timeout_at(deadline, second).await
+                {
+                    delay = second_delay;
+                }
+            }
+            // Clash API clients reserve a zero delay for a failed probe.
+            let minimum = Duration::from_millis(1);
             Ok((
-                delay,
-                (connect_delay + tls_handshake_delay.unwrap_or_default() + delay),
+                delay.max(minimum),
+                (connect_delay + tls_handshake_delay.unwrap_or_default() + delay)
+                    .max(minimum),
             ))
         };
 
-        let result = match tokio::time::timeout(timeout, tester).await {
-            Ok(res) => res,
-            Err(_) => {
-                warn!("timed out");
-                Err(new_io_error(format!("timeout for {url}")))
-            }
-        };
+        let result = tester.await;
 
         self.report_alive(
-            &name,
+            outbound,
             result.is_ok(),
-            Some(DelayHistory {
-                time: Utc::now(),
-                delay: result
-                    .as_ref()
-                    .map(|(actual, _)| *actual)
-                    .unwrap_or_default(),
-            }),
+            Some((
+                url,
+                DelayHistory {
+                    time: Utc::now(),
+                    delay: result
+                        .as_ref()
+                        .map(|(actual, _)| *actual)
+                        .unwrap_or_default(),
+                },
+            )),
         )
         .await;
 
         result
     }
 
-    /// Based on session characteristics and traffic statistics.
-    pub async fn get_site_tuning(&self, sess: &Session) -> SiteTuning {
-        // Extract traffic statistics from the session if available
-        let traffic_stats = sess.traffic_stats.as_ref();
-
-        // Attempt intelligent pattern detection if traffic statistics are
-        // available
-        if let Some(stats) = traffic_stats {
-            let pattern = self.analyze_traffic_pattern(stats, sess).await;
-
-            // Only use pattern-specific tuning if confidence is high enough
-            if pattern.confidence > 0.6 {
-                // Apply pattern-specific tuning parameters optimized for each
-                // traffic type
-                let mut tuning = match pattern.pattern_type {
-                    // Gaming: Ultra-low latency critical, high packet loss penalty
-                    TrafficPatternType::Gaming => SiteTuning {
-                        delay_weight: Some(0.1),
-                        packet_loss_weight: Some(8000.0),
-                        rtt_weight: Some(0.1),
-                        alive_penalty: Some(20000.0),
-                    },
-                    // Voice calls: Low latency important, moderate packet loss
-                    // sensitivity
-                    TrafficPatternType::VoiceCall => SiteTuning {
-                        delay_weight: Some(0.2),
-                        packet_loss_weight: Some(6000.0),
-                        rtt_weight: Some(0.2),
-                        alive_penalty: Some(15000.0),
-                    },
-                    // Video calls: Balance between latency and stability
-                    TrafficPatternType::VideoCall => SiteTuning {
-                        delay_weight: Some(0.4),
-                        packet_loss_weight: Some(5000.0),
-                        rtt_weight: Some(0.3),
-                        alive_penalty: Some(12000.0),
-                    },
-                    // Video streaming: Favor stability over low latency
-                    TrafficPatternType::VideoStreaming => SiteTuning {
-                        delay_weight: Some(0.5),
-                        packet_loss_weight: Some(4000.0),
-                        rtt_weight: Some(0.4),
-                        alive_penalty: Some(10000.0),
-                    },
-                    // Web browsing: Balanced approach for general usage
-                    TrafficPatternType::WebBrowsing => SiteTuning {
-                        delay_weight: Some(0.6),
-                        packet_loss_weight: Some(2000.0),
-                        rtt_weight: Some(0.5),
-                        alive_penalty: Some(6000.0),
-                    },
-                    // Messaging: Moderate latency tolerance, low bandwidth
-                    TrafficPatternType::Messaging => SiteTuning {
-                        delay_weight: Some(0.8),
-                        packet_loss_weight: Some(1500.0),
-                        rtt_weight: Some(0.4),
-                        alive_penalty: Some(5000.0),
-                    },
-                    // File upload: Prioritize connection stability over speed
-                    TrafficPatternType::FileUpload => SiteTuning {
-                        delay_weight: Some(1.2),
-                        packet_loss_weight: Some(800.0),
-                        rtt_weight: Some(0.8),
-                        alive_penalty: Some(4000.0),
-                    },
-                    // File download: Maximum stability for large transfers
-                    TrafficPatternType::FileDownload => SiteTuning {
-                        delay_weight: Some(1.5),
-                        packet_loss_weight: Some(500.0),
-                        rtt_weight: Some(1.0),
-                        alive_penalty: Some(3000.0),
-                    },
-                    // Unknown patterns: Use fallback logic
-                    _ => self.get_fallback_tuning(sess),
-                };
-
-                // Apply data size scaling factor for large transfers
-                // Larger transfers benefit more from stable connections
-                let data_size_factor = self.calculate_data_size_factor(stats);
-                if let Some(ref mut delay_weight) = tuning.delay_weight {
-                    *delay_weight *= data_size_factor;
-                }
-                return tuning;
-            }
-        }
-
-        // Fallback to protocol and port-based tuning when no traffic data
-        // is available or pattern confidence is too low
-        self.get_fallback_tuning(sess)
-    }
-
-    /// Fallback tuning based on protocol and port
-    fn get_fallback_tuning(&self, sess: &Session) -> SiteTuning {
+    /// Scoring weights for the kind of traffic the protocol and port suggest.
+    pub fn get_site_tuning(&self, sess: &Session) -> SiteTuning {
         let is_udp = matches!(sess.network, crate::session::Network::Udp);
         let port = sess.destination.port();
 
@@ -1286,19 +912,137 @@ impl ProxyManager {
 mod tests {
     use crate::{
         app::{
-            dispatcher::InstrumentedStreamWrapper, dns::MockClashResolver,
-            remote_content_manager,
+            dns::{MockClashResolver, ThreadSafeDNSResolver},
+            remote_content_manager::{self, DelayHistory, MAX_TEST_URLS},
         },
         config::internal::proxy::PROXY_DIRECT,
-        proxy::{direct, mocks::MockDummyOutboundHandler},
+        proxy::{
+            AnyOutboundHandler, Connected, ConnectedDatagram, ConnectedStream,
+            ConnectorType, DialWithConnector, OutboundHandler, OutboundType, direct,
+            mocks::MockDummyOutboundHandler,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        },
+        session::Session,
         tests::initialize,
     };
+    use chrono::Utc;
     use futures::TryFutureExt;
     use httpmock::{Method::GET, MockServer};
     use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
+    fn proxy(name: &str) -> AnyOutboundHandler {
+        Arc::new(NoopOutboundHandler { name: name.into() })
+    }
+
     #[tokio::test]
-    async fn test_proxy_manager_alive() {
+    async fn proxies_with_the_same_name_have_their_own_health() {
+        let mut health =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        health.backoff_rounds = 12;
+        let (mine, other) = (proxy("node"), proxy("node"));
+        health.report_alive(&mine, false, None).await;
+        assert!(!health.alive(&mine).await);
+        assert!(health.alive(&other).await);
+
+        // Both in one check: each keeps its own result.
+        let url = "http://www.gstatic.com/generate_204";
+        let proxies = vec![mine, other];
+        for _ in 0..3 {
+            health.check(&proxies[..1].to_vec(), url, None, false).await;
+        }
+        let results = health.check(&proxies, url, None, false).await;
+        let skipped = results
+            .iter()
+            .map(|r| r.as_ref().is_err_and(|e| e.to_string().contains("backoff")));
+        assert_eq!(skipped.collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn refreshed_proxies_keep_their_health() {
+        let health =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let old = ["a", "b"].map(proxy);
+        let other_provider = proxy("c");
+        let delay = Duration::from_millis(50);
+        health.report_delay(&old[0], true, delay).await;
+        health.report_alive(&old[1], false, None).await;
+        health.report_alive(&other_provider, false, None).await;
+
+        let new = ["b", "a", "c"].map(proxy);
+        health.carry_over(&old, &new).await;
+        assert!(!health.alive(&new[0]).await);
+        assert_eq!(health.last_delay(&new[1]).await, Some(delay));
+        assert!(health.alive(&new[2]).await);
+
+        // A test that was still running on the old handler.
+        health.report_alive(&old[0], false, None).await;
+        assert!(!health.alive(&new[1]).await);
+
+        // The next update forgets what was dropped.
+        drop(old);
+        health.carry_over(&new, &new).await;
+        assert_eq!(health.proxy_state.read().await.0.len(), 4);
+
+        // Proxies sharing a name stay apart.
+        let old = ["same", "same"].map(proxy);
+        health.report_alive(&old[1], false, None).await;
+        let new = ["same", "same", "same"].map(proxy);
+        health.carry_over(&old, &new).await;
+        assert!(health.alive(&new[0]).await);
+        assert!(!health.alive(&new[1]).await);
+        assert!(health.alive(&new[2]).await);
+    }
+
+    #[tokio::test]
+    async fn results_are_kept_by_test_url() {
+        let health =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let node = proxy("node");
+        let report = async |url: &str, alive, millis| {
+            let delay = DelayHistory {
+                time: Utc::now(),
+                delay: Duration::from_millis(millis),
+            };
+            health.report_alive(&node, alive, Some((url, delay))).await;
+        };
+        report("http://a/", true, 50).await;
+        report("http://b/", false, 0).await;
+
+        let (alive, history, by_url) = health.alive_and_history(&node).await;
+        assert!(!alive);
+        assert_eq!(history.len(), 2);
+        let result = |url: &str| {
+            by_url.get(url).map(|health| {
+                let delays = health.history.iter().map(|h| h.delay.as_millis());
+                (health.alive, delays.collect::<Vec<_>>())
+            })
+        };
+        assert_eq!(result("http://a/"), Some((true, vec![50])));
+        assert_eq!(result("http://b/"), Some((false, vec![0])));
+
+        // The URLs used longest ago are dropped.
+        report("http://a/", true, 60).await;
+        for i in 1..MAX_TEST_URLS {
+            report(&format!("http://{i}/"), true, 10).await;
+        }
+        let (.., by_url) = health.alive_and_history(&node).await;
+        assert_eq!(by_url.len(), MAX_TEST_URLS);
+        assert!(by_url.contains_key("http://a/"));
+        assert!(!by_url.contains_key("http://b/"));
+    }
+
+    #[tokio::test]
+    async fn url_test_rejects_an_overlong_host() {
+        let manager = remote_content_manager::ProxyHealth::for_test(Arc::new(
+            MockClashResolver::new(),
+        ));
+        let url = format!("http://{}/", "a".repeat(300));
+        let handler = Arc::new(direct::Handler::new(PROXY_DIRECT));
+        assert!(manager.url_test(handler, &url, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_proxy_health_alive() {
         initialize();
 
         let server = MockServer::start();
@@ -1307,6 +1051,10 @@ mod tests {
             then.status(204);
         });
         let url = server.url("/generate_204");
+        let warm = server.mock(|when, then| {
+            when.method(httpmock::Method::HEAD).path("/warm");
+            then.status(204);
+        });
 
         let mut mock_resolver = MockClashResolver::new();
         mock_resolver
@@ -1315,26 +1063,40 @@ mod tests {
         mock_resolver.expect_ipv6().return_const(false);
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
+            remote_content_manager::ProxyHealth::for_test(Arc::new(mock_resolver));
 
-        let mock_handler = Arc::new(direct::Handler::new(PROXY_DIRECT));
+        let mock_handler: AnyOutboundHandler =
+            Arc::new(direct::Handler::new(PROXY_DIRECT));
+
+        manager
+            .unified_delay
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (delay, _) = manager
+            .url_test(mock_handler.clone(), &server.url("/warm"), None)
+            .await
+            .unwrap();
+        assert!(delay >= Duration::from_millis(1));
+        warm.assert_calls(2);
+        manager
+            .unified_delay
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
         manager
             .url_test(mock_handler.clone(), &url, None)
             .await
             .expect("test failed");
 
-        assert!(manager.alive(PROXY_DIRECT).await);
+        assert!(manager.alive(&mock_handler).await);
         assert!(
             manager
-                .last_delay(PROXY_DIRECT)
+                .last_delay(&mock_handler)
                 .await
                 .is_some_and(|x| x.as_nanos() > 0)
         );
-        assert!(!manager.delay_history(PROXY_DIRECT).await.is_empty());
+        assert!(!manager.delay_history(&mock_handler).await.is_empty());
 
-        manager.report_alive(PROXY_DIRECT, false, None).await;
-        assert!(!manager.alive(PROXY_DIRECT).await);
+        manager.report_alive(&mock_handler, false, None).await;
+        assert!(!manager.alive(&mock_handler).await);
 
         for _ in 0..10 {
             manager
@@ -1343,18 +1105,18 @@ mod tests {
                 .expect("test failed");
         }
 
-        assert!(manager.alive(PROXY_DIRECT).await);
+        assert!(manager.alive(&mock_handler).await);
         assert!(
             manager
-                .last_delay(PROXY_DIRECT)
+                .last_delay(&mock_handler)
                 .await
                 .is_some_and(|x| x.as_nanos() > 0)
         );
-        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 10);
+        assert_eq!(manager.delay_history(&mock_handler).await.len(), 10);
     }
 
     #[tokio::test]
-    async fn test_proxy_manager_timeout() {
+    async fn test_proxy_health_timeout() {
         initialize();
 
         let mut mock_resolver = MockClashResolver::new();
@@ -1363,7 +1125,7 @@ mod tests {
         });
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
+            remote_content_manager::ProxyHealth::for_test(Arc::new(mock_resolver));
 
         let mut mock_handler = MockDummyOutboundHandler::new();
         mock_handler
@@ -1373,14 +1135,13 @@ mod tests {
             .expect_proto()
             .return_const(crate::proxy::OutboundType::Direct);
         mock_handler.expect_connect_stream().returning(|_, _| {
-            Ok(Box::new(InstrumentedStreamWrapper::new(
-                tokio_test::io::Builder::new()
-                    .wait(Duration::from_secs(10))
-                    .build(),
-            )))
+            let io = tokio_test::io::Builder::new()
+                .wait(Duration::from_secs(10))
+                .build();
+            Ok(crate::proxy::Connected::new(Box::new(io), "test"))
         });
 
-        let mock_handler = Arc::new(mock_handler);
+        let mock_handler: AnyOutboundHandler = Arc::new(mock_handler);
 
         let result = manager
             .url_test(
@@ -1392,93 +1153,285 @@ mod tests {
             .await;
 
         assert!(result.is_err());
-        assert!(!manager.alive(PROXY_DIRECT).await);
-        assert_eq!(manager.last_delay(PROXY_DIRECT).await, None);
-        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 1);
+        assert!(!manager.alive(&mock_handler).await);
+        assert_eq!(manager.last_delay(&mock_handler).await, None);
+        assert_eq!(manager.delay_history(&mock_handler).await.len(), 1);
+    }
+
+    /// Backoff for a dead proxy is counted in checks that include it, not in
+    /// checks of any group.
+    #[tokio::test]
+    async fn backoff_is_not_shortened_by_other_groups() {
+        let manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let backoff = manager.backoff_rounds;
+        let dead: Vec<AnyOutboundHandler> = vec![proxy("dead")];
+        let other: Vec<AnyOutboundHandler> = vec![proxy("other")];
+        let url = "http://www.gstatic.com/generate_204";
+        let skipped = |r: &std::io::Result<_>| {
+            r.as_ref().is_err_and(|e| e.to_string().contains("backoff"))
+        };
+
+        // Three failures put "dead" into backoff.
+        for _ in 0..3 {
+            let r = manager.check(&dead, url, None, false).await;
+            assert!(!skipped(&r[0]));
+        }
+        // Another group's checks must not advance the backoff of "dead".
+        for _ in 0..backoff * 2 {
+            manager.check(&other, url, None, false).await;
+        }
+        for _ in 1..backoff {
+            let r = manager.check(&dead, url, None, false).await;
+            assert!(skipped(&r[0]), "dead proxy should still be in backoff");
+        }
+        // The `backoff_rounds`-th check that includes it tests it again.
+        let r = manager.check(&dead, url, None, false).await;
+        assert!(!skipped(&r[0]));
+    }
+
+    /// A proxy in several groups backs off for as many rounds as a proxy in
+    /// one group: checks within `max_age` of each other are one round.
+    #[tokio::test(start_paused = true)]
+    async fn backoff_counts_one_round_for_groups_sharing_a_proxy() {
+        let manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let backoff = manager.backoff_rounds;
+        let dead: Vec<AnyOutboundHandler> = vec![proxy("dead")];
+        let url = "http://www.gstatic.com/generate_204";
+        let max_age = Duration::from_secs(60);
+        let skipped = |r: &std::io::Result<_>| {
+            r.as_ref().is_err_and(|e| e.to_string().contains("backoff"))
+        };
+
+        for _ in 0..3 {
+            manager.check(&dead, url, None, false).await;
+        }
+        for _ in 1..backoff {
+            tokio::time::advance(max_age * 2).await;
+            // Two groups containing "dead" tick in the same round.
+            for _ in 0..2 {
+                let r = manager
+                    .check_with_max_age(&dead, url, None, false, max_age)
+                    .await;
+                assert!(skipped(&r[0]), "dead proxy should still be in backoff");
+            }
+        }
+        tokio::time::advance(max_age * 2).await;
+        let r = manager
+            .check_with_max_age(&dead, url, None, false, max_age)
+            .await;
+        assert!(!skipped(&r[0]));
     }
 
     #[tokio::test]
-    async fn test_proxy_manager_overall_timeout() {
+    async fn batched_health_lookups_match_single_ones() {
+        let manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let proxies = ["up", "down", "unknown"].map(proxy);
+        let [up, down, _] = &proxies;
+        manager
+            .report_delay(up, true, Duration::from_millis(100))
+            .await;
+        manager
+            .report_delay(down, true, Duration::from_millis(50))
+            .await;
+        manager.report_delay(down, false, Duration::ZERO).await;
+        let batch = manager.alive_and_last_delays(&proxies).await;
+        assert_eq!(batch.len(), proxies.len());
+        for (proxy, pair) in proxies.iter().zip(batch) {
+            assert_eq!(manager.alive_and_last_delay(proxy).await, pair);
+            let m = manager.health_metrics(proxy).await;
+            assert_eq!(m.alive, manager.alive(proxy).await);
+            assert_eq!(m.last_delay, manager.last_delay(proxy).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn rtt_excludes_failed_tests() {
+        let manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let [p, q] = &["p", "q"].map(proxy);
+        manager
+            .report_delay(p, true, Duration::from_millis(100))
+            .await;
+        manager.report_delay(p, false, Duration::ZERO).await;
+        manager
+            .report_delay(p, true, Duration::from_millis(300))
+            .await;
+        let metrics = manager.health_metrics(p).await;
+        assert_eq!(metrics.rtt, Some(200.0));
+        assert_eq!(metrics.packet_loss, Some(1.0 / 3.0));
+
+        manager.report_delay(q, false, Duration::ZERO).await;
+        assert_eq!(manager.health_metrics(q).await.rtt, None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_url_tests_share_one_request() {
         initialize();
 
-        let mut mock_resolver = MockClashResolver::new();
-        mock_resolver.expect_resolve().returning(|_, _| {
-            Ok(Some(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))))
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/generate_204");
+            then.status(204).delay(Duration::from_millis(300));
         });
+        let url = server.url("/generate_204");
 
+        let mut mock_resolver = MockClashResolver::new();
+        mock_resolver
+            .expect_resolve()
+            .returning(|_, _| Ok(Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))));
+        mock_resolver.expect_ipv6().return_const(false);
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
+            remote_content_manager::ProxyHealth::for_test(Arc::new(mock_resolver));
+        let handler: AnyOutboundHandler =
+            Arc::new(direct::Handler::new(PROXY_DIRECT));
 
-        #[derive(Debug)]
-        struct SlowConnectHandler;
+        let results = futures::future::join_all(
+            (0..5).map(|_| manager.url_test(handler.clone(), &url, None)),
+        )
+        .await;
+        assert!(results.iter().all(|r| r.is_ok()));
+        mock.assert_calls(1);
+        assert_eq!(manager.delay_history(&handler).await.len(), 1);
 
-        impl crate::proxy::DialWithConnector for SlowConnectHandler {}
+        // A finished test is reused only by checks that accept its age.
+        let proxies = vec![handler];
+        manager
+            .check_with_max_age(&proxies, &url, None, false, Duration::from_secs(60))
+            .await;
+        mock.assert_calls(1);
+        manager.check(&proxies, &url, None, false).await;
+        mock.assert_calls(2);
 
-        #[async_trait::async_trait]
-        impl crate::proxy::OutboundHandler for SlowConnectHandler {
-            fn name(&self) -> &str {
-                "slow-connect"
-            }
+        // Queued checks join the running test instead of each holding a permit.
+        let mut manager = manager;
+        manager.check_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        tokio::join!(
+            manager.check(&proxies, &url, None, false),
+            manager.check(&proxies, &url, None, false),
+        );
+        mock.assert_calls(3);
 
-            fn proto(&self) -> crate::proxy::OutboundType {
-                crate::proxy::OutboundType::Direct
-            }
+        // A replacement handler with the same name gets its own test.
+        let replacement: AnyOutboundHandler =
+            Arc::new(direct::Handler::new(PROXY_DIRECT));
+        let (a, b) = tokio::join!(
+            manager.url_test(proxies[0].clone(), &url, None),
+            manager.url_test(replacement, &url, None),
+        );
+        assert!(a.is_ok() && b.is_ok());
+        mock.assert_calls(5);
+    }
 
-            async fn support_udp(&self) -> bool {
-                false
-            }
+    #[tokio::test]
+    async fn overlapping_checks_count_one_failure() {
+        let manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let mut handler = MockDummyOutboundHandler::new();
+        handler.expect_name().return_const("dead".to_owned());
+        handler
+            .expect_proto()
+            .return_const(crate::proxy::OutboundType::Direct);
+        handler.expect_connect_stream().returning(|_, _| {
+            let io = tokio_test::io::Builder::new()
+                .wait(Duration::from_secs(10))
+                .build();
+            Ok(crate::proxy::Connected::new(Box::new(io), "test"))
+        });
+        let dead: Vec<AnyOutboundHandler> = vec![Arc::new(handler)];
+        let url = "http://www.gstatic.com/generate_204";
+        let timeout = Some(Duration::from_millis(200));
 
-            async fn connect_datagram(
-                &self,
-                _sess: &crate::session::Session,
-                _resolver: crate::app::dns::ThreadSafeDNSResolver,
-            ) -> std::io::Result<crate::app::dispatcher::BoxedInstrumentedDatagram>
-            {
-                unimplemented!()
-            }
+        let (a, b) = tokio::join!(
+            manager.check(&dead, url, timeout, false),
+            manager.check(&dead, url, timeout, false),
+        );
+        assert!(a[0].is_err() && b[0].is_err());
+        let state = manager.proxy_state.read().await;
+        assert_eq!(state.get(&dead[0]).map(|s| s.consecutive_failures), Some(1));
+    }
 
-            async fn support_connector(&self) -> crate::proxy::ConnectorType {
-                crate::proxy::ConnectorType::Tcp
-            }
+    /// Connects after a delay to a server that never answers.
+    #[derive(Debug)]
+    struct SlowHandler(Duration);
 
-            async fn connect_stream(
-                &self,
-                _sess: &crate::session::Session,
-                _resolver: crate::app::dns::ThreadSafeDNSResolver,
-            ) -> std::io::Result<crate::app::dispatcher::BoxedInstrumentedStream>
-            {
-                // Stage 1: connect takes 300ms (< 400ms timeout)
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                // Stage 2: HTTP response waits 300ms (< 400ms timeout),
-                // combined 600ms > 400ms overall timeout.
-                Ok(Box::new(InstrumentedStreamWrapper::new(
-                    tokio_test::io::Builder::new()
-                        .wait(Duration::from_millis(300))
-                        .build(),
-                )))
-            }
+    impl DialWithConnector for SlowHandler {}
+
+    #[async_trait::async_trait]
+    impl OutboundHandler for SlowHandler {
+        fn name(&self) -> &str {
+            "slow"
         }
 
-        let handler: crate::proxy::AnyOutboundHandler = Arc::new(SlowConnectHandler);
-        let start = std::time::Instant::now();
-        let result = manager
-            .url_test(
-                handler,
-                "http://www.gstatic.com/generate_204",
-                Some(Duration::from_millis(400)),
-            )
-            .await;
-        let elapsed = start.elapsed();
+        fn proto(&self) -> OutboundType {
+            OutboundType::Direct
+        }
 
-        assert!(result.is_err());
-        assert!(
-            result.unwrap_err().to_string().contains("timeout"),
-            "expected timeout error"
-        );
-        assert!(
-            elapsed < Duration::from_millis(550),
-            "overall timeout should cap total duration, took {:?}",
-            elapsed
-        );
+        async fn support_udp(&self) -> bool {
+            false
+        }
+
+        async fn connect_stream(
+            &self,
+            _sess: &Session,
+            _resolver: ThreadSafeDNSResolver,
+        ) -> std::io::Result<ConnectedStream> {
+            tokio::time::sleep(self.0).await;
+            let io = tokio_test::io::Builder::new()
+                .wait(Duration::from_secs(60))
+                .build();
+            Ok(Connected::new(Box::new(io), "slow"))
+        }
+
+        async fn connect_datagram(
+            &self,
+            _sess: &Session,
+            _resolver: ThreadSafeDNSResolver,
+        ) -> std::io::Result<ConnectedDatagram> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        async fn support_connector(&self) -> ConnectorType {
+            ConnectorType::None
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_covers_the_whole_test() {
+        initialize();
+        let manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let timeout = Duration::from_secs(5);
+        for url in ["http://example.com/", "https://example.com/"] {
+            let slow = Arc::new(SlowHandler(Duration::from_secs(4)));
+            let start = tokio::time::Instant::now();
+            assert!(manager.url_test(slow, url, Some(timeout)).await.is_err());
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= timeout && elapsed < timeout + Duration::from_secs(1),
+                "{url}: {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_tests_do_not_wait_for_automatic_ones() -> anyhow::Result<()> {
+        let mut manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        // Automatic tests stay queued.
+        manager.check_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        let url = "http://example.com/";
+        let proxies = vec![proxy("a"), proxy("b")];
+        let automatic = manager.check(&proxies, url, None, false);
+        tokio::pin!(automatic);
+        assert!(futures::poll!(&mut automatic).is_pending());
+
+        let limit = Duration::from_secs(1);
+        tokio::time::timeout(limit, manager.check(&proxies, url, None, true))
+            .await?;
+        assert!(futures::poll!(&mut automatic).is_pending());
+        Ok(())
     }
 }

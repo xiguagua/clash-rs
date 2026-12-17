@@ -3,7 +3,7 @@ use crate::{
     proxy::{
         HandlerCommonOptions,
         socks::outbound::{Handler, HandlerOptions},
-        transport::{TlsClient, TransportLayer},
+        transport::{TLSOptions, TlsClient, TransportLayer},
     },
 };
 
@@ -20,14 +20,11 @@ impl TryFrom<&OutboundSocks5> for Handler {
 
     fn try_from(s: &OutboundSocks5) -> Result<Self, Self::Error> {
         let tls_client = if s.tls {
-            Some(TransportLayer::Tls(TlsClient::new(
-                s.skip_cert_verify,
-                s.sni.clone().unwrap_or(s.common_opts.server.to_owned()),
-                None,
-                None,
-                None,
-                None,
-            )?))
+            Some(TransportLayer::Tls(TlsClient::new(TLSOptions {
+                skip_cert_verify: s.skip_cert_verify,
+                sni: s.sni.as_ref().unwrap_or(&s.common_opts.server).clone(),
+                ..Default::default()
+            })?))
         } else {
             None
         };
@@ -35,7 +32,6 @@ impl TryFrom<&OutboundSocks5> for Handler {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
                 connector: s.common_opts.connect_via.clone(),
-                ..Default::default()
             },
             server: s.common_opts.server.to_owned(),
             port: s.common_opts.port,

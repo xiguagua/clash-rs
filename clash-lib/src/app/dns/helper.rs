@@ -1,14 +1,13 @@
 use crate::{
-    app::net::DEFAULT_OUTBOUND_INTERFACE,
+    app::net::SharedOutboundInterface,
+    common::socket_mark::SocketMark,
     config::internal::proxy::PROXY_DIRECT,
     dns::{
         ClashResolver, EdnsClientSubnet, RuleDispatch, ThreadSafeDNSClient,
         dns_client::{DNSNetMode, DnsClient, Opts},
     },
-    proxy::{
-        self,
-        utils::{OutboundHandlerRegistry, SharedOutboundHandler},
-    },
+    proxy,
+    proxy::utils::{OutboundHandlerRegistry, SharedOutboundHandler},
 };
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::sync::Arc;
@@ -21,8 +20,9 @@ pub async fn make_clients(
     resolver: Option<Arc<dyn ClashResolver>>,
     outbounds: OutboundHandlerRegistry,
     edns_client_subnet: Option<EdnsClientSubnet>,
-    fw_mark: Option<u32>,
+    fw_mark: Option<SocketMark>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
+    default_iface: Option<SharedOutboundInterface>,
 ) -> Vec<ThreadSafeDNSClient> {
     let mut rv = Vec::new();
 
@@ -50,10 +50,9 @@ pub async fn make_clients(
             net: s.net.to_owned(),
             iface: s
                 .interface
-                .as_ref()
-                .or(DEFAULT_OUTBOUND_INTERFACE.read().await.as_ref())
-                .inspect(|x| debug!("DNS client interface: {:?}", x))
-                .cloned(),
+                .clone()
+                .inspect(|x| debug!("DNS client interface: {:?}", x)),
+            default_iface: default_iface.clone(),
             proxy,
             ecs: edns_client_subnet.clone(),
             fw_mark,
@@ -72,13 +71,11 @@ pub async fn make_clients(
 pub fn build_dns_response_message(
     req: &hickory_proto::op::Message,
     recursive_available: bool,
-    authoritative: bool,
 ) -> hickory_proto::op::Message {
     let mut res =
         hickory_proto::op::Message::response(req.metadata.id, req.metadata.op_code);
 
     res.metadata.recursion_available = recursive_available;
-    res.metadata.authoritative = authoritative;
     res.metadata.recursion_desired = req.metadata.recursion_desired;
     res.metadata.checking_disabled = req.metadata.checking_disabled;
 
@@ -94,4 +91,14 @@ pub fn build_dns_response_message(
     }
 
     res
+}
+
+/// Upstream replies that mean "this server could not answer", as opposed to a
+/// real answer such as NOERROR or NXDOMAIN.
+pub fn is_server_failure(msg: &hickory_proto::op::Message) -> bool {
+    use hickory_proto::op::ResponseCode;
+    matches!(
+        msg.metadata.response_code,
+        ResponseCode::ServFail | ResponseCode::Refused
+    )
 }

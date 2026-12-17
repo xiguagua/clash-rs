@@ -46,10 +46,11 @@ pub(crate) fn rewrite_websocket_uri(mut req: Request) -> Request {
 
                 // Reconstruct URI
                 if let Ok(new_uri) = Uri::from_parts(parts) {
+                    // The query may hold the API secret as `token`.
                     tracing::debug!(
-                        "Rewriting WebSocket URI from {} to {}",
-                        original_uri,
-                        new_uri
+                        "Rewriting WebSocket path from {} to {}",
+                        path,
+                        new_uri.path()
                     );
                     *req.uri_mut() = new_uri;
                 }
@@ -102,6 +103,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[tracing_test::traced_test]
     async fn test_websocket_uri_with_query_params() {
         let router = Router::new().route("/ws/api/messages", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
@@ -122,6 +124,8 @@ mod tests {
         let uri = String::from_utf8(body.to_vec()).unwrap();
 
         assert_eq!(uri, "/ws/api/messages?token=abc123&limit=10");
+        assert!(logs_contain("/ws/api/messages"));
+        assert!(!logs_contain("abc123"));
     }
 
     #[tokio::test]

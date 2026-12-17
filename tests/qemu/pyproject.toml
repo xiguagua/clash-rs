@@ -1,0 +1,12 @@
+[project]
+name = "clashrs-guest-tests"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "pytest==9.2.0",
+    "qemu-test @ git+https://github.com/rust-proxy/qemu-test.git@6cedf355071b3e5206a9d9fde002587696ee6930",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["unit"]
+pythonpath = ["."]

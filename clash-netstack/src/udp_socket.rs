@@ -1,6 +1,6 @@
 use crate::{Packet, packet::IpPacket};
 use etherparse::PacketBuilder;
-use log::{error, trace};
+use log::{debug, trace};
 use std::net::SocketAddr;
 use tokio::sync::mpsc;
 
@@ -67,45 +67,37 @@ pub struct SplitRead {
 }
 
 impl SplitRead {
+    /// The next valid datagram, or `None` once the stack is gone. Packets that
+    /// cannot be parsed are skipped: anything on the TUN can send them.
     pub async fn recv(&mut self) -> Option<UdpPacket> {
-        self.recv.recv().await.and_then(|data| {
-            let packet = match IpPacket::new_checked(data.data()) {
-                Ok(p) => p,
-                Err(err) => {
-                    error!("invalid IP packet: {err}");
-                    return None;
-                }
-            };
-
-            let src_ip = packet.src_addr();
-            let dst_ip = packet.dst_addr();
-            let payload = packet.payload();
-
-            let packet = match smoltcp::wire::UdpPacket::new_checked(payload) {
-                Ok(p) => p,
-                Err(err) => {
-                    error!(
-                        "invalid err: {err}, src_ip: {src_ip}, dst_ip: {dst_ip}, \
-                         payload: {payload:?}"
-                    );
-                    return None;
-                }
-            };
-            let src_port = packet.src_port();
-            let dst_port = packet.dst_port();
-
-            let src_addr = SocketAddr::new(src_ip, src_port);
-            let dst_addr = SocketAddr::new(dst_ip, dst_port);
-
-            trace!("created UDP socket for {src_addr} <-> {dst_addr}");
-
-            Some(UdpPacket {
-                data: Packet::new(packet.payload().to_vec()),
-                local_addr: src_addr,
-                remote_addr: dst_addr,
-            })
-        })
+        loop {
+            let data = self.recv.recv().await?;
+            match parse_datagram(data.data()) {
+                Ok(packet) => return Some(packet),
+                Err(e) => debug!("dropping UDP packet: {e}"),
+            }
+        }
     }
+}
+
+fn parse_datagram(data: &[u8]) -> Result<UdpPacket, &'static str> {
+    let ip = IpPacket::new_checked(data).map_err(|_| "invalid IP packet")?;
+    // Fragments are not reassembled; only the first one has a UDP header.
+    if ip.is_fragment() {
+        return Err("IP fragment");
+    }
+    let udp = smoltcp::wire::UdpPacket::new_checked(ip.payload())
+        .map_err(|_| "invalid UDP header")?;
+
+    let local_addr = SocketAddr::new(ip.src_addr(), udp.src_port());
+    let remote_addr = SocketAddr::new(ip.dst_addr(), udp.dst_port());
+    trace!("created UDP socket for {local_addr} <-> {remote_addr}");
+
+    Ok(UdpPacket {
+        data: Packet::new(udp.payload().to_vec()),
+        local_addr,
+        remote_addr,
+    })
 }
 
 #[derive(Clone)]

@@ -37,6 +37,16 @@ impl<T: AsRef<[u8]> + Copy> IpPacket<T> {
             IpPacket::Ipv6(ref packet) => packet.next_header(),
         }
     }
+
+    /// Always false for IPv6, where a fragment has its own next header.
+    pub fn is_fragment(&self) -> bool {
+        match *self {
+            IpPacket::Ipv4(ref packet) => {
+                packet.more_frags() || packet.frag_offset() != 0
+            }
+            IpPacket::Ipv6(_) => false,
+        }
+    }
 }
 
 impl<'a, T: AsRef<[u8]> + ?Sized> IpPacket<&'a T> {

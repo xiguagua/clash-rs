@@ -1,31 +1,39 @@
 use std::net::IpAddr;
 
-use crate::{
-    app::net::Interface,
-    config::{
-        config::{BindAddress, Controller, General},
-        def,
-    },
+use crate::config::{
+    config::{Controller, General, Interface},
+    def,
 };
 
 pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
-    let bind_address = if c.bind_address == BindAddress::default() && c.ipv6 {
-        BindAddress::dual_stack()
-    } else {
-        c.bind_address
-    };
     Ok(General {
         authentication: c.authentication.clone(),
+        allow_lan: c.allow_lan.unwrap_or_default(),
         controller: Controller {
-            external_controller: c.external_controller.clone(),
+            #[cfg(windows)]
+            pipe_sddl: None,
+            external_controller: c
+                .external_controller
+                .clone()
+                .filter(|addr| !addr.is_empty()),
             external_ui: c.external_ui.clone(),
             external_ui_download_url: c.external_ui_url.clone(),
             secret: c.secret.clone(),
-            cors_allow_origins: c.cors_allow_origins.clone(),
+            cors_allow_origins: c
+                .external_controller_cors
+                .as_ref()
+                .map(|cors| cors.allow_origins.clone().unwrap_or_default()),
+            cors_allow_private_network: c
+                .external_controller_cors
+                .as_ref()
+                .is_none_or(|cors| cors.allow_private_network),
             external_controller_ipc: c.external_controller_ipc.clone(),
+            mcp: c.mcp.as_ref().is_none_or(|m| m.enable),
         },
         mode: c.mode,
         log_level: c.log_level,
+        unified_delay: c.unified_delay,
+        disable_keep_alive: c.disable_keep_alive,
         ipv6: c.ipv6,
         interface: c.interface.as_ref().map(|iface| {
             if let Ok(addr) = iface.parse::<IpAddr>() {
@@ -34,13 +42,89 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
                 Interface::Name(iface.to_string())
             }
         }),
-        routing_mask: c.routing_mark,
+        routing_mark: c.routing_mark,
         mmdb: c.mmdb.to_owned(),
         mmdb_download_url: c.mmdb_download_url.to_owned(),
         asn_mmdb: c.asn_mmdb.to_owned(),
         asn_mmdb_download_url: c.asn_mmdb_download_url.to_owned(),
         geosite: c.geosite.to_owned(),
         geosite_download_url: c.geosite_download_url.to_owned(),
-        bind_address,
+        bind_address: c.effective_bind_address(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_keepalive_defaults_and_overrides() {
+        for (yaml, disabled) in [
+            ("{}", cfg!(any(target_os = "android", target_os = "ios"))),
+            ("disable-keep-alive: false", false),
+            ("disable-keep-alive: true", true),
+        ] {
+            let config = def::check_unknown_fields(yaml).unwrap();
+            assert_eq!(
+                convert(&config).unwrap().disable_keep_alive,
+                disabled,
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn controller_cors_config_precedence() -> anyhow::Result<()> {
+        let legacy = "cors-allow-origins: ['https://legacy.example']";
+        let origin = vec![String::from("https://legacy.example")];
+        for (yaml, origins, private_network) in [
+            (String::new(), None, true),
+            (legacy.into(), Some(origin.clone()), true),
+            (
+                format!(
+                    "{legacy}\nexternal-controller-cors: {{allow-private-network: \
+                     false}}"
+                ),
+                Some(origin),
+                false,
+            ),
+            (
+                format!("{legacy}\nexternal-controller-cors: {{allow-origins: []}}"),
+                Some(vec![]),
+                true,
+            ),
+            (
+                "external-controller-cors: {allow-private-network: true}".into(),
+                Some(vec![]),
+                true,
+            ),
+        ] {
+            let mut config = def::check_unknown_fields(&yaml)?;
+            config.desugar()?;
+            assert!(config.cors_allow_origins.is_none());
+            assert_eq!(config.external_controller_cors.is_some(), origins.is_some());
+            let controller = crate::config::RuntimeConfig::try_from(config)?
+                .general
+                .controller;
+            assert_eq!(controller.cors_allow_origins, origins, "{yaml}");
+            assert_eq!(
+                controller.cors_allow_private_network, private_network,
+                "{yaml}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_is_on_by_default() {
+        for (yaml, enabled) in [
+            ("", true),
+            ("mcp: {}", true),
+            ("mcp: {enable: true}", true),
+            ("mcp: {enable: false}", false),
+        ] {
+            let config = def::check_unknown_fields(yaml).unwrap();
+            assert_eq!(convert(&config).unwrap().controller.mcp, enabled, "{yaml}");
+        }
+    }
 }

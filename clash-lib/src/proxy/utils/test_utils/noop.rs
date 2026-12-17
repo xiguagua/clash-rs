@@ -4,11 +4,11 @@ use async_trait::async_trait;
 use hickory_proto::op;
 
 use crate::{
-    app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
-        dns::{ClashResolver, ResolverKind, ThreadSafeDNSResolver},
+    app::dns::{ClashResolver, ResolverKind, ThreadSafeDNSResolver},
+    proxy::{
+        ConnectedDatagram, ConnectedStream, ConnectorType, DialWithConnector,
+        OutboundHandler, OutboundType,
     },
-    proxy::{ConnectorType, DialWithConnector, OutboundHandler, OutboundType},
     session::Session,
 };
 
@@ -103,7 +103,7 @@ impl OutboundHandler for NoopOutboundHandler {
         &self,
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         Err(io::Error::other("noop"))
     }
 
@@ -111,7 +111,7 @@ impl OutboundHandler for NoopOutboundHandler {
         &self,
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         Err(io::Error::other("noop"))
     }
 

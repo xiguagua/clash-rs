@@ -2,23 +2,17 @@ mod datagram;
 
 use super::socks5::{client_handshake, socks_command};
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     common::errors::new_io_error,
     impl_default_connector,
     proxy::{
-        AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-        OutboundHandler, OutboundType, PlainProxyAPIResponse,
+        AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
+        PlainProxyAPIResponse,
         transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector, new_udp_socket},
+        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::Session,
+    session::{Session, SocksAddr},
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
@@ -41,7 +35,7 @@ pub struct HandlerOptions {
 pub struct Handler {
     opts: HandlerOptions,
 
-    connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
+    connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
 impl_default_connector!(Handler);
@@ -58,7 +52,7 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            connector: tokio::sync::RwLock::new(None),
+            connector: Default::default(),
         }
     }
 
@@ -90,7 +84,8 @@ impl Handler {
         s: AnyStream,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<Socks5Datagram> {
+        connector: &dyn RemoteConnector,
+    ) -> std::io::Result<ConnectedDatagram> {
         let mut s = if let Some(tls_client) = self.opts.tls_client.as_ref() {
             tls_client.wrap(s).await?
         } else {
@@ -109,9 +104,12 @@ impl Handler {
         let bind_ip = bind_addr
             .ip()
             .ok_or(new_io_error("missing IP in bind address"))?;
+        // An unspecified BND.ADDR is replaced by a fresh resolution of the
+        // server, which may differ from the address replies come from.
+        let relay_ip = (!bind_ip.is_unspecified()).then_some(bind_ip);
         let bind_ip = if bind_ip.is_unspecified() {
             trace!("bind address is unspecified, resolving server address");
-            let remote_addr = resolver
+            let remote_addr = proxy_server_resolver(&resolver)
                 .resolve(&self.opts.server, false)
                 .await
                 .map_err(|x| new_io_error(x.to_string().as_str()))?;
@@ -126,20 +124,22 @@ impl Handler {
         let bind_port = bind_addr.port();
         trace!("bind address resolved to {}:{}", bind_ip, bind_port);
 
-        let udp_socket = new_udp_socket(
-            None,
-            sess.iface.as_ref(),
-            #[cfg(target_os = "linux")]
-            sess.so_mark,
-            Some((bind_ip, bind_port).into()),
-        )
-        .await?;
+        let datagram = connector
+            .connect_datagram(
+                resolver,
+                SocksAddr::Ip((bind_ip, bind_port).into()),
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
+            .await?;
 
-        Ok(Socks5Datagram::new(
+        let d = Socks5Datagram::new(
             s,
             (bind_ip, bind_port).into(),
-            udp_socket,
-        ))
+            relay_ip,
+            datagram.io,
+        );
+        Ok(Connected::via(Box::new(d), self.name(), datagram.chain))
     }
 }
 
@@ -165,8 +165,8 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
-        let dialer = self.connector.read().await;
+    ) -> std::io::Result<ConnectedStream> {
+        let dialer = self.connector.get().cloned();
 
         if let Some(dialer) = dialer.as_ref() {
             debug!("{:?} is connecting via {:?}", self, dialer);
@@ -189,8 +189,8 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
-        let dialer = self.connector.read().await;
+    ) -> std::io::Result<ConnectedDatagram> {
+        let dialer = self.connector.get().cloned();
 
         if let Some(dialer) = dialer.as_ref() {
             debug!("{:?} is connecting via {:?}", self, dialer);
@@ -216,23 +216,20 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
-        let s = connector
+    ) -> std::io::Result<ConnectedStream> {
+        let Connected { io: s, chain, .. } = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
                 self.opts.port,
                 sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
                 sess.so_mark,
             )
             .await?;
 
         let s = self.inner_connect_stream(s, sess).await?;
 
-        let s = InstrumentedStreamWrapper::new(s);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::via(s, self.name(), chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -240,23 +237,19 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let s = connector
             .connect_stream(
                 resolver.clone(),
                 self.opts.server.as_str(),
                 self.opts.port,
                 sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
                 sess.so_mark,
             )
             .await?;
 
-        let d = self.inner_connect_datagram(s, sess, resolver).await?;
-
-        let d = InstrumentedDatagramWrapper::new(d);
-        d.append_to_chain(self.name()).await;
-        Ok(Box::new(d))
+        self.inner_connect_datagram(s.io, sess, resolver, connector)
+            .await
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -272,9 +265,6 @@ impl PlainProxyAPIResponse for Handler {
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
         if let Some(username) = self.opts.user.as_ref() {
             m.insert("username".to_owned(), Box::new(username.clone()) as _);
-        }
-        if let Some(password) = self.opts.password.as_ref() {
-            m.insert("password".to_owned(), Box::new(password.clone()) as _);
         }
         if self.opts.tls_client.is_some() {
             m.insert("tls".to_owned(), Box::new(true) as _);
@@ -430,197 +420,5 @@ mod tests {
             .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
             .await;
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
-    }
-}
-
-#[cfg(all(test, docker_test, throughput_test))]
-mod e2e {
-    use crate::{
-        proxy::utils::test_utils::{
-            config_helper,
-            consts::*,
-            docker_runner::{
-                DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
-            },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
-        },
-        tests::initialize,
-    };
-
-    const CONTAINER_PORT: u16 = 10002;
-    const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MB
-
-    const SOCKS5_NOAUTH_SERVER_CONFIG: &str = r#"{
-    "log": {"loglevel": "debug"},
-    "inbounds": [{
-        "port": 10002,
-        "listen": "0.0.0.0",
-        "protocol": "socks",
-        "settings": {"auth": "noauth", "udp": true, "ip": "0.0.0.0"}
-    }],
-    "outbounds": [{"protocol": "freedom"}]
-}"#;
-
-    async fn get_socks5_noauth_runner() -> anyhow::Result<DockerTestRunner> {
-        use std::io::Write;
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        tmp.write_all(SOCKS5_NOAUTH_SERVER_CONFIG.as_bytes())?;
-        let runner = DockerTestRunnerBuilder::new()
-            .image(IMAGE_SOCKS5)
-            .no_port()
-            .mounts(&[(tmp.path().to_str().unwrap(), "/etc/v2ray/config.json")])
-            .build()
-            .await?;
-        drop(tmp);
-        Ok(runner)
-    }
-
-    const SOCKS5_AUTH_SERVER_CONFIG: &str = r#"{
-    "log": {"loglevel": "debug"},
-    "inbounds": [{
-        "port": 10002,
-        "listen": "0.0.0.0",
-        "protocol": "socks",
-        "settings": {
-            "auth": "password",
-            "accounts": [{"user": "user", "pass": "password"}],
-            "udp": true,
-            "ip": "0.0.0.0"
-        }
-    }],
-    "outbounds": [{"protocol": "freedom"}]
-}"#;
-
-    async fn get_socks5_auth_runner() -> anyhow::Result<DockerTestRunner> {
-        use std::io::Write;
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        tmp.write_all(SOCKS5_AUTH_SERVER_CONFIG.as_bytes())?;
-        // Keep tmp alive until the container is built
-        let runner = DockerTestRunnerBuilder::new()
-            .image(IMAGE_SOCKS5)
-            .no_port()
-            .mounts(&[(tmp.path().to_str().unwrap(), "/etc/v2ray/config.json")])
-            .build()
-            .await?;
-        drop(tmp);
-        Ok(runner)
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_socks5_noauth() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_socks5_noauth_runner().await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("socks5 container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: socks5
-    server: {server}
-    port: {port}
-    udp: false
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "socks5-noauth",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_socks5_auth() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_socks5_auth_runner().await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("socks5 container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: socks5
-    server: {server}
-    port: {port}
-    username: user
-    password: password
-    udp: false
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "socks5-auth",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
     }
 }

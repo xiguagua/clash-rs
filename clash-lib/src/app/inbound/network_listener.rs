@@ -11,17 +11,21 @@ use crate::{
         mixed::MixedInbound,
         socks::inbound::SocksInbound,
         tunnel::TunnelInbound,
+        utils::AllowLan,
     },
 };
 
 #[cfg(all(target_os = "linux", feature = "redir"))]
 use crate::proxy::redir::RedirInbound;
-#[cfg(all(target_os = "linux", feature = "tproxy"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "tproxy"
+))]
 use crate::proxy::tproxy::TproxyInbound;
 
 use crate::Dispatcher;
 use futures::future::BoxFuture;
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, info_span, warn};
 
 #[cfg(feature = "shadowsocks")]
 use crate::proxy::shadowsocks::inbound::{InboundOptions, ShadowsocksInbound};
@@ -31,6 +35,7 @@ use crate::app::dns::ThreadSafeDNSResolver;
 
 pub(crate) fn build_network_listeners(
     inbound_opts: &InboundOpts,
+    allow_lan: &AllowLan,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     users_rx: Option<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
@@ -42,6 +47,7 @@ pub(crate) fn build_network_listeners(
 
     if let Some(handler) = build_handler(
         inbound_opts,
+        allow_lan,
         dispatcher,
         authenticator,
         users_rx,
@@ -70,9 +76,9 @@ pub(crate) fn build_network_listeners(
             let udp_listener = handler.clone();
             let name = name.clone();
             runners.push(Box::pin(async move {
-                info!("{} UDP listening at: {}:{}", name, addr, port,);
                 udp_listener
                     .listen_udp()
+                    .instrument(info_span!("udp_listener", inbound = %name))
                     .await
                     .inspect_err(|x| {
                         error!("handler {} udp listen failed: {x}", name);
@@ -93,6 +99,7 @@ pub(crate) fn build_network_listeners(
 
 fn build_handler(
     listener: &InboundOpts,
+    allow_lan: &AllowLan,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     #[allow(unused)] users_rx: Option<
@@ -101,10 +108,14 @@ fn build_handler(
     #[allow(unused)] dns_resolver: Option<ThreadSafeDNSResolver>,
 ) -> Option<Arc<dyn InboundHandlerTrait>> {
     let fw_mark = listener.common_opts().fw_mark;
+    let allow_lan = match listener.common_opts().allow_lan {
+        Some(own) => own.into(),
+        None => allow_lan.clone(),
+    };
     match listener {
         InboundOpts::Http { common_opts, .. } => Some(Arc::new(HttpInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
+            allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
@@ -112,31 +123,31 @@ fn build_handler(
 
         InboundOpts::Socks { common_opts, .. } => Some(Arc::new(SocksInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
+            allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
         ))),
         InboundOpts::Mixed { common_opts, .. } => Some(Arc::new(MixedInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
+            allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
         ))),
         #[cfg(feature = "tproxy")]
         InboundOpts::TProxy {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             common_opts,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             dns_hijack,
             ..
         } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 Some(Arc::new(TproxyInbound::new(
                     (common_opts.listen.0, common_opts.port).into(),
-                    common_opts.allow_lan,
+                    allow_lan,
                     dispatcher,
                     fw_mark,
                     dns_resolver,
@@ -144,7 +155,7 @@ fn build_handler(
                 )))
             }
 
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 warn!("tproxy is not supported on this platform");
                 None
@@ -160,7 +171,7 @@ fn build_handler(
             {
                 Some(Arc::new(RedirInbound::new(
                     (common_opts.listen.0, common_opts.port).into(),
-                    common_opts.allow_lan,
+                    allow_lan,
                     dispatcher,
                     fw_mark,
                 )))
@@ -175,6 +186,7 @@ fn build_handler(
             common_opts,
             network,
             target,
+            proxy,
         } => TunnelInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
             dispatcher,
@@ -185,7 +197,7 @@ fn build_handler(
         .inspect_err(|x| {
             warn!("tunnel inbound handler failed to create: {x}");
         })
-        .map(|x| Arc::new(x) as _)
+        .map(|x| Arc::new(x.with_proxy(proxy.clone())) as _)
         .ok(),
         #[cfg(feature = "shadowsocks")]
         InboundOpts::Shadowsocks {
@@ -205,7 +217,7 @@ fn build_handler(
                 password: password.clone(),
                 udp: *udp,
                 cipher: cipher.clone(),
-                allow_lan: common_opts.allow_lan,
+                allow_lan,
                 dispatcher,
                 authenticator,
                 fw_mark: common_opts.fw_mark,
@@ -228,7 +240,7 @@ fn build_handler(
                 certificate: certificate.clone(),
                 private_key: private_key.clone(),
                 fallback: fallback.clone(),
-                allow_lan: common_opts.allow_lan,
+                allow_lan,
                 dispatcher,
                 fw_mark: common_opts.fw_mark,
                 users_rx: rx,
@@ -254,7 +266,7 @@ fn build_handler(
                 password: password.clone(),
                 certificate: certificate.clone(),
                 private_key: private_key.clone(),
-                allow_lan: common_opts.allow_lan,
+                allow_lan,
                 dispatcher,
                 fw_mark: common_opts.fw_mark,
                 users_rx: rx,

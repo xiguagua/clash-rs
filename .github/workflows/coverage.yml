@@ -6,33 +6,28 @@ on:
     branches: ["master"]
   pull_request:
     branches: ["master"]
+  merge_group:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   compile:
-    name: Coverage
+    name: Coverage (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: ["macos-latest", "windows-latest", "ubuntu-latest"]
+        os: >-
+          ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+              && fromJSON('["ubuntu-latest"]') || fromJSON('["macos-15-intel", "windows-latest", "ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: true
 
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: coverage-${{ hashFiles('**/Cargo.toml') }}-${{ matrix.os }}
+      - uses: ./.github/actions/setup-sccache
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
@@ -42,7 +37,7 @@ jobs:
         with:
           tool: cross
           command: "llvm-cov"
-          args: --workspace --exclude clash-ffi -F "plus" --codecov --output-path codecov.json
+          args: --workspace -F "plus" --codecov --output-path codecov.json
         env:
           CROSS_CONTAINER_OPTS: "--network host"
           CLASH_DOCKER_TEST: ${{ startsWith(matrix.os, 'ubuntu') && 'true' || 'false' }}
@@ -50,8 +45,19 @@ jobs:
           RUST_LOG: ts_control=debug,ts_runtime=debug,tailscale=debug
 
       - name: Upload coverage to Codecov
+        if: github.event_name != 'merge_group'
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: codecov.json
           fail_ci_if_error: true
+
+  # Required by the master ruleset. `always()` matters: a skipped job counts
+  # as passed.
+  passed:
+    name: Coverage passed
+    if: always()
+    needs: [compile]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.compile.result }}" = success

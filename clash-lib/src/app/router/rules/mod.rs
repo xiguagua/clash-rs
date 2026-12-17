@@ -14,6 +14,7 @@ pub mod geodata;
 pub mod geoip;
 pub mod in_type;
 pub mod in_user;
+pub mod ip_asn;
 pub mod ipcidr;
 pub mod network;
 pub mod port;
@@ -34,6 +35,15 @@ pub trait RuleMatcher: Send + Sync + Unpin + Display {
     fn type_name(&self) -> &str;
 
     fn should_resolve_ip(&self) -> bool {
+        false
+    }
+
+    /// Matches the source address rather than the destination.
+    fn matches_source(&self) -> bool {
+        false
+    }
+
+    fn should_find_process(&self) -> bool {
         false
     }
 

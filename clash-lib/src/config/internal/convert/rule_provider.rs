@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    common::utils::md5_str,
+    Error,
     config::{
         config::{
             FileRuleProvider, HttpRuleProvider, InlineRuleProvider, RuleProviderDef,
@@ -12,25 +12,26 @@ use crate::{
 
 pub(super) fn convert(
     before: Option<HashMap<String, def::RuleProviderDef>>,
-) -> HashMap<String, RuleProviderDef> {
+) -> crate::Result<HashMap<String, RuleProviderDef>> {
     before
         .unwrap_or_default()
         .into_iter()
         .map(|(name, provider)| {
+            let missing_path = || {
+                Error::InvalidConfig(format!(
+                    "missing path for rule provider '{name}' after desugaring"
+                ))
+            };
             let converted = match provider {
                 def::RuleProviderDef::Http(h) => {
-                    let path = h.path.unwrap_or_else(|| {
-                        let key = &h.url;
-                        let md5 = md5_str(key.as_bytes());
-                        format!("rules/{md5}")
-                    });
                     RuleProviderDef::Http(HttpRuleProvider {
                         url: h.url,
                         interval: h.interval,
                         behavior: h.behavior,
-                        path,
+                        path: h.path.ok_or_else(missing_path)?,
                         format: h.format,
                         inline_rules: h.inline_rules,
+                        header: h.header,
                     })
                 }
                 def::RuleProviderDef::File(f) => {
@@ -43,18 +44,14 @@ pub(super) fn convert(
                     })
                 }
                 def::RuleProviderDef::Inline(i) => {
-                    let path = i.path.unwrap_or_else(|| {
-                        let md5 = md5_str(name.as_bytes());
-                        format!("rules/{md5}")
-                    });
                     RuleProviderDef::Inline(InlineRuleProvider {
-                        path,
+                        path: i.path.ok_or_else(missing_path)?,
                         behavior: i.behavior,
                         inline_rules: i.inline_rules,
                     })
                 }
             };
-            (name, converted)
+            Ok((name, converted))
         })
         .collect()
 }

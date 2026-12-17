@@ -1,9 +1,9 @@
 use crate::{
-    app::router::rules::geodata::str_matcher::{Matcher, try_new_matcher},
-    common::{
-        domain_trie::DomainSuffixTrie,
+    app::{
         geodata::geodata_proto::{Domain, domain::Type},
+        router::rules::geodata::str_matcher::{Matcher, try_new_matcher},
     },
+    common::domain_trie::DomainSuffixTrie,
 };
 use aho_corasick::AhoCorasick;
 use std::collections::HashSet;
@@ -50,10 +50,16 @@ impl SuccinctMatcherGroup {
         }
 
         let plain_ac = if !plain_patterns.is_empty() {
-            aho_corasick::AhoCorasickBuilder::new()
-                .ascii_case_insensitive(true)
-                .build(&plain_patterns)
-                .ok()
+            Some(
+                aho_corasick::AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(true)
+                    .build(&plain_patterns)
+                    .map_err(|e| {
+                        crate::Error::InvalidConfig(format!(
+                            "geosite matcher build failed: {e}"
+                        ))
+                    })?,
+            )
         } else {
             None
         };

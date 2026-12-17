@@ -1,7 +1,7 @@
 use tracing::warn;
 
 use super::RuleMatcher;
-use crate::{common::mmdb::MmdbLookup, session::Session};
+use crate::{app::mmdb::MmdbLookup, session::Session};
 
 #[derive(Clone)]
 pub struct GeoIP {
@@ -23,12 +23,8 @@ impl RuleMatcher for GeoIP {
 
         if let Some(ip) = ip {
             if let Some(mmdb) = &self.mmdb {
-                if let Some(ref country) = sess.country {
-                    return country == &self.country_code;
-                }
-                // Check if the IP matches the country code
                 mmdb.lookup_country(ip)
-                    .is_ok_and(|country| country.country_code == self.country_code)
+                    .is_ok_and(|country| country.matches(&self.country_code))
             } else {
                 warn!(
                     "GeoIP lookup failed: MMDB not available. Maybe config.mmdb is \
@@ -64,7 +60,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        common::mmdb::MockMmdbLookupTrait,
+        app::mmdb::MockMmdbLookupTrait,
         session::{Session, SocksAddr},
     };
 

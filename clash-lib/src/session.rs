@@ -1,4 +1,4 @@
-use crate::app::net::OutboundInterface;
+use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use erased_serde::Serialize as ESerialize;
@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-#[derive(Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum SocksAddr {
     Ip(SocketAddr),
     Domain(String, u16),
@@ -185,6 +185,19 @@ impl SocksAddr {
         }
     }
 
+    /// The encoded size of the address of type `atyp` at the start of `buf`.
+    /// `None` until enough is buffered to tell.
+    pub(crate) fn encoded_len(atyp: u8, buf: &[u8]) -> io::Result<Option<usize>> {
+        Ok(match atyp {
+            SocksAddrType::V4 => Some(1 + 4 + 2),
+            SocksAddrType::V6 => Some(1 + 16 + 2),
+            SocksAddrType::DOMAIN => buf
+                .get(1)
+                .map(|&domain_len| 1 + 1 + domain_len as usize + 2),
+            _ => return Err(invalid_atyp()),
+        })
+    }
+
     pub fn peek_read(buf: &[u8]) -> io::Result<Self> {
         let mut cur = io::Cursor::new(buf);
         Self::peek_cursor(&mut cur)
@@ -216,7 +229,7 @@ impl SocksAddr {
             }
             SocksAddrType::DOMAIN => {
                 let domain_len = cur.get_u8() as usize;
-                if cur.remaining() < domain_len {
+                if cur.remaining() < domain_len + 2 {
                     return Err(io::Error::other("invalid buf"));
                 }
                 let mut buf = vec![0u8; domain_len];
@@ -254,17 +267,6 @@ impl SocksAddr {
                 Ok(Self::Domain(domain, port))
             }
             _ => Err(invalid_atyp()),
-        }
-    }
-}
-
-impl Clone for SocksAddr {
-    fn clone(&self) -> Self {
-        match self {
-            SocksAddr::Ip(a) => Self::from(a.to_owned()),
-            SocksAddr::Domain(domain, port) => {
-                Self::try_from((domain.clone(), *port)).unwrap()
-            }
         }
     }
 }
@@ -347,11 +349,12 @@ impl TryFrom<&[u8]> for SocksAddr {
             }
 
             SocksAddrType::DOMAIN => {
-                if buf.is_empty() {
+                if buf.len() < 2 {
                     return Err(insuff_bytes());
                 }
                 let domain_len = buf[1] as usize;
-                if buf.len() < 1 + domain_len + 2 {
+                // ATYP + LEN + DST.ADDR + DST.PORT
+                if buf.len() < 1 + 1 + domain_len + 2 {
                     return Err(insuff_bytes());
                 }
                 let domain = String::from_utf8((buf[2..domain_len + 2]).to_vec())
@@ -467,7 +470,13 @@ impl Display for Network {
     }
 }
 
-#[derive(Serialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Clone, Serialize)]
 pub struct Session {
     /// The network type, representing either TCP or UDP.
     pub network: Network,
@@ -480,19 +489,23 @@ pub struct Session {
     /// The locally resolved IP address of the destination domain.
     pub resolved_ip: Option<IpAddr>,
     /// The packet mark SO_MARK
-    pub so_mark: Option<u32>,
+    pub so_mark: Option<SocketMark>,
     /// The bind interface
     pub iface: Option<OutboundInterface>,
     /// ISO 3166-1 alpha-2 country code from country mmdb. Only for display.
     pub country: Option<String>,
     /// ASN org name from ASN mmdb. Only for display.
     pub asn: Option<String>,
-    /// Traffic statistics for intelligent proxy selection
-    pub traffic_stats: Option<crate::app::remote_content_manager::TrafficStats>,
+    /// AS number from ASN mmdb, matched by `IP-ASN` rules.
+    #[serde(skip)]
+    pub asn_number: Option<u32>,
     /// Authenticated user name from SS2022 EIH (FAC user_id as string).
     /// Set by the Shadowsocks inbound before dispatch; used for per-user
     /// traffic attribution.
     pub inbound_user: Option<String>,
+    /// Set by the router when a rule needs it.
+    #[serde(skip)]
+    pub process: Option<std::sync::Arc<ProcessInfo>>,
 }
 
 impl Session {
@@ -520,12 +533,15 @@ impl Session {
         rv.insert("host".to_string(), Box::new(self.destination.host()) as _);
         rv.insert("asn".to_string(), Box::new(self.asn.clone()) as _);
         rv.insert("country".to_string(), Box::new(self.country.clone()) as _);
-        rv.insert(
-            "traffic_stats".to_string(),
-            Box::new(self.traffic_stats.clone()) as _,
-        );
         if let Some(ref user) = self.inbound_user {
             rv.insert("inboundUser".to_string(), Box::new(user.clone()) as _);
+        }
+        if let Some(process) = &self.process {
+            rv.insert("process".to_string(), Box::new(process.name.clone()) as _);
+            rv.insert(
+                "processPath".to_string(),
+                Box::new(process.path.clone()) as _,
+            );
         }
         rv
     }
@@ -543,8 +559,9 @@ impl Default for Session {
             iface: None,
             country: None,
             asn: None,
-            traffic_stats: None,
+            asn_number: None,
             inbound_user: None,
+            process: None,
         }
     }
 }
@@ -568,33 +585,22 @@ impl Display for Session {
 
 impl Debug for Session {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Session")
+        let mut debug = f.debug_struct("Session");
+        debug
             .field("network", &self.network)
             .field("source", &self.source)
             .field("destination", &self.destination)
             .field("packet_mark", &self.so_mark)
             .field("iface", &self.iface)
             .field("country", &self.country)
-            .field("asn", &self.asn)
-            .finish()
-    }
-}
-
-impl Clone for Session {
-    fn clone(&self) -> Self {
-        Self {
-            network: self.network,
-            typ: self.typ,
-            source: self.source,
-            destination: self.destination.clone(),
-            resolved_ip: self.resolved_ip,
-            so_mark: self.so_mark,
-            iface: self.iface.as_ref().cloned(),
-            country: self.country.clone(),
-            asn: self.asn.clone(),
-            traffic_stats: self.traffic_stats.clone(),
-            inbound_user: self.inbound_user.clone(),
+            .field("asn", &self.asn);
+        if let Some(process) = &self.process {
+            debug
+                .field("pid", &process.pid)
+                .field("process", &process.name)
+                .field("processPath", &process.path);
         }
+        debug.finish()
     }
 }
 
@@ -608,4 +614,42 @@ fn invalid_atyp() -> io::Error {
 
 fn insuff_bytes() -> io::Error {
     io::Error::other("insufficient bytes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peek_read_domain_missing_port_is_err() {
+        // ATYP=DOMAIN, LEN=3, "abc", no port
+        assert!(SocksAddr::peek_read(&[0x03, 3, b'a', b'b', b'c']).is_err());
+        // only one byte of port
+        assert!(SocksAddr::peek_read(&[0x03, 3, b'a', b'b', b'c', 0]).is_err());
+    }
+
+    #[test]
+    fn peek_read_domain_ok() {
+        let addr =
+            SocksAddr::peek_read(&[0x03, 3, b'a', b'b', b'c', 0, 80, 0xff]).unwrap();
+        assert_eq!(addr, SocksAddr::Domain("abc".to_owned(), 80));
+    }
+
+    #[test]
+    fn try_from_slice_domain_truncated_is_err() {
+        assert!(SocksAddr::try_from(&[0x03u8][..]).is_err());
+        assert!(SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c'][..]).is_err());
+        assert!(SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c', 0][..]).is_err());
+        let addr =
+            SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c', 0, 80][..]).unwrap();
+        assert_eq!(addr, SocksAddr::Domain("abc".to_owned(), 80));
+    }
+
+    #[test]
+    fn clone_long_domain_does_not_panic() {
+        // Clone used to re-validate through `try_from` and unwrap, which
+        // panicked for domains over 255 bytes.
+        let addr = SocksAddr::Domain("a".repeat(300), 443);
+        assert_eq!(addr.clone(), addr);
+    }
 }

@@ -1,53 +1,58 @@
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::sync::Arc;
 
-use axum::{Json, response::IntoResponse};
-use serde_json::Map;
+use axum::{Json, extract::State, response::IntoResponse};
+use serde_json::json;
 
-pub async fn handle() -> impl IntoResponse {
-    match std::env::current_exe() {
-        Ok(exec) => {
-            let mut map = Map::new();
-            map.insert("status".to_owned(), "ok".into());
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+use crate::app::{api::AppState, process};
 
-                #[cfg(unix)]
-                {
-                    use tracing::info;
+/// Neither endpoint may change an embedding host or promise a restart
+/// before the main loop can take responsibility for it.
+pub(super) fn refuse_process_change(
+    state: &AppState,
+) -> Option<axum::response::Response> {
+    if !state.process.standalone() {
+        return Some(
+            (
+                http::StatusCode::NOT_FOUND,
+                Json(json!({"message": "not available when clash-rs is embedded"})),
+            )
+                .into_response(),
+        );
+    }
+    let ready = state
+        .components
+        .read()
+        .is_ok_and(|components| components.is_ready());
+    (!ready).then(super::not_ready)
+}
 
-                    let err = std::process::Command::new(exec)
-                        .args(std::env::args().skip(1))
-                        .envs(std::env::vars())
-                        .exec();
-                    info!("process restarted: {}", err);
-                }
-                #[cfg(windows)]
-                {
-                    use tracing::error;
-
-                    match std::process::Command::new(exec)
-                        .args(std::env::args().skip(1))
-                        .envs(std::env::vars())
-                        .stdin(std::process::Stdio::inherit())
-                        .stdout(std::process::Stdio::inherit())
-                        .stderr(std::process::Stdio::inherit())
-                        .spawn()
-                    {
-                        Ok(_) => {
-                            // exit the current process
-                            std::process::exit(0);
-                        }
-                        Err(e) => {
-                            error!("Failed to restart: {}", e);
-                        }
-                    }
-                }
-            });
-            Json(map).into_response()
+pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Some(response) = refuse_process_change(&state) {
+        return response;
+    }
+    let control = &state.process;
+    // Held until the restart is scheduled, so that no upgrade starts in
+    // between.
+    let Some(_executable) = control.try_lock_executable() else {
+        return (http::StatusCode::CONFLICT, "an upgrade is in progress")
+            .into_response();
+    };
+    // Everything is stopped before starting it again, so refuse up front what
+    // would fail then.
+    match process::executable() {
+        Ok(exe) if exe.is_file() => {}
+        Ok(exe) => {
+            return (
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot restart: {} not found", exe.display()),
+            )
+                .into_response();
         }
         Err(e) => {
-            (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            return (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                .into_response();
         }
     }
+    control.schedule_restart();
+    Json(json!({"status": "ok"})).into_response()
 }

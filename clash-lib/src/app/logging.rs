@@ -10,16 +10,26 @@ use opentelemetry_semantic_conventions::{
     attribute::{DEPLOYMENT_ENVIRONMENT_NAME, SERVICE_VERSION},
 };
 use serde::Serialize;
-use std::{io::IsTerminal, sync::Once};
+#[cfg(not(target_os = "ios"))]
+use std::io::IsTerminal;
+use std::sync::OnceLock;
 use tokio::sync::broadcast::Sender;
-use tracing::level_filters::LevelFilter;
+use tracing::{
+    Level, dispatcher, event_enabled, level_filters::LevelFilter,
+    subscriber::NoSubscriber,
+};
 use tracing_log::LogTracer;
 #[cfg(feature = "telemetry")]
 use tracing_opentelemetry::OpenTelemetryLayer;
 #[cfg(target_os = "ios")]
 use tracing_oslog::OsLogger;
 use tracing_subscriber::{
-    EnvFilter, Layer, filter::filter_fn, fmt::time::LocalTime, prelude::*,
+    EnvFilter, Layer, Registry,
+    filter::{FilterExt, filter_fn},
+    fmt::time::LocalTime,
+    layer::{Context, Filter},
+    prelude::*,
+    reload,
 };
 
 impl From<LogLevel> for LevelFilter {
@@ -90,38 +100,78 @@ where
     }
 }
 
+type LogFilter = Box<dyn Layer<Registry> + Send + Sync>;
+
 struct LoggingGuard {
+    filter: reload::Handle<LogFilter, Registry>,
+    runtime_base: EnvFilter,
     _file_appender: Option<tracing_appender::non_blocking::WorkerGuard>,
     #[cfg(feature = "telemetry")]
-    _tracing_chrome: Option<tracing_chrome::FlushGuard>,
+    _tracing_chrome: Option<std::sync::Mutex<tracing_chrome::FlushGuard>>,
     #[cfg(feature = "telemetry")]
     _tracer_provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
 }
 
-static SETUP_LOGGING: Once = Once::new();
-static mut LOGGING_GUARD: Option<LoggingGuard> = None;
+static LOGGING: OnceLock<anyhow::Result<LoggingGuard>> = OnceLock::new();
 
+/// Embedders using `start` can install their own subscriber.
+pub(crate) fn manages_log_level() -> bool {
+    LOGGING.get().is_some_and(Result::is_ok)
+}
+
+pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
+    let guard = LOGGING
+        .get()
+        .ok_or_else(|| anyhow!("log filter is managed by the host"))?
+        .as_ref()
+        .map_err(|e| anyhow!("log filter unavailable: {e}"))?;
+    guard
+        .filter
+        .reload(runtime_log_filter(&guard.runtime_base, level)?)?;
+    Ok(())
+}
+
+/// Report the core target's threshold, including any startup RUST_LOG override.
+pub(crate) fn effective_log_level() -> LogLevel {
+    if event_enabled!(target: "clash_lib", Level::TRACE) {
+        LogLevel::Trace
+    } else if event_enabled!(target: "clash_lib", Level::DEBUG) {
+        LogLevel::Debug
+    } else if event_enabled!(target: "clash_lib", Level::INFO) {
+        LogLevel::Info
+    } else if event_enabled!(target: "clash_lib", Level::WARN) {
+        LogLevel::Warning
+    } else if event_enabled!(target: "clash_lib", Level::ERROR) {
+        LogLevel::Error
+    } else {
+        LogLevel::Silent
+    }
+}
+
+/// Installs the subscriber once per process. Later calls, e.g. when a host
+/// restarts the core, only apply `level`.
 pub fn setup_logging(
     level: LogLevel,
     collector: EventCollector,
     cwd: &str,
     log_file: Option<String>,
 ) {
-    unsafe {
-        SETUP_LOGGING.call_once(|| {
-            LogTracer::init().unwrap_or_else(|e| {
-                eprintln!(
-                    "Failed to init tracing-log: {e}, another env_logger might \
-                     have been initialized"
-                );
-            });
-            LOGGING_GUARD = setup_logging_inner(level, collector, cwd, log_file)
-                .unwrap_or_else(|e| {
-                    eprintln!("Failed to setup logging: {e}");
-                    None
-                });
-        });
+    if manages_log_level() {
+        if let Err(e) = set_log_level(level) {
+            eprintln!("Failed to set log level: {e}");
+        }
+        return;
     }
+    LOGGING.get_or_init(|| {
+        LogTracer::init().unwrap_or_else(|e| {
+            eprintln!(
+                "Failed to init tracing-log: {e}, another env_logger might have \
+                 been initialized"
+            );
+        });
+        setup_logging_inner(level, collector, cwd, log_file)
+            .inspect_err(|e| eprintln!("Failed to setup logging: {e}"))
+    });
 }
 
 fn setup_logging_inner(
@@ -129,19 +179,25 @@ fn setup_logging_inner(
     collector: EventCollector,
     cwd: &str,
     log_file: Option<String>,
-) -> anyhow::Result<Option<LoggingGuard>> {
+) -> anyhow::Result<LoggingGuard> {
+    // Checked first: dropping a rejected telemetry subscriber can deadlock.
+    if !dispatcher::get_default(|current| current.is::<NoSubscriber>()) {
+        return Err(anyhow!("a tracing subscriber is already installed"));
+    }
+
     let default_log_level = format!("warn,clash={level}");
-    let filter = EnvFilter::try_from_default_env()
-        .inspect(|f| {
-            eprintln!("using env log level: {f}");
-        })
-        .inspect_err(|_| {
-            if let Ok(log_level) = std::env::var("RUST_LOG") {
-                eprintln!("Failed to parse log level from environment: {log_level}");
+    let (filter, runtime_base) = match std::env::var(EnvFilter::DEFAULT_ENV) {
+        Ok(directives) => parse_log_filters(&directives)
+            .inspect(|(filter, _)| eprintln!("using env log level: {filter}"))
+            .or_else(|_| {
+                eprintln!(
+                    "Failed to parse log level from environment: {directives}"
+                );
                 eprintln!("Using default log level: {default_log_level}");
-            }
-        })
-        .unwrap_or(EnvFilter::new(default_log_level));
+                parse_log_filters(&default_log_level)
+            }),
+        Err(_) => parse_log_filters(&default_log_level),
+    }?;
 
     let (appender, guard) = if let Some(log_file) = log_file {
         let path_buf = std::path::PathBuf::from(&log_file);
@@ -151,8 +207,8 @@ fn setup_logging_inner(
             format!("{cwd}/{log_file}")
         };
         let writer = std::fs::File::options()
-            .append(true)
             .create(true)
+            .append(true)
             .open(log_path)?;
         const FILE_APPENDER_BUFFERED_LINES: usize = if cfg!(target_os = "ios") {
             1_024
@@ -226,20 +282,18 @@ fn setup_logging_inner(
     #[cfg(feature = "telemetry")]
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 
-    let subscriber = tracing_subscriber::registry();
-
-    // Collect and expose data about the Tokio runtime (tasks, threads,
-    // resources, etc.) — gated on tokio_unstable because console_subscriber
-    // panics at runtime if Tokio was compiled without --cfg tokio_unstable.
-    // When tests are run with RUSTFLAGS="--cfg docker_test", that env-var
-    // overrides .cargo/config.toml, so tokio_unstable is absent and the
-    // gate correctly excludes this code.
+    let (filter, filter_handle) = reload::Layer::new(global_filter(filter));
+    let subscriber = tracing_subscriber::registry().with(filter);
     #[cfg(all(feature = "telemetry", tokio_unstable))]
     let subscriber = subscriber.with(console_subscriber::spawn());
-    #[cfg(all(feature = "telemetry", tokio_unstable))]
-    let filter = filter
-        .add_directive("tokio=trace".parse().unwrap())
-        .add_directive("runtime=trace".parse().unwrap());
+    // Telemetry builds enable `tokio=trace,runtime=trace` globally for the
+    // console; there the output layers need their own filter to drop those
+    // events. Other builds exclude them in the global filter instead (see
+    // `global_filter`): a per-layer filter beside the global one stops
+    // tracing from caching "never" for disabled callsites, which makes every
+    // disabled per-packet span and tokio instrumentation event re-run the
+    // whole filter chain.
+    #[cfg(feature = "telemetry")]
     let exclude = filter_fn(|metadata| {
         !metadata.target().contains("tokio")
             && !metadata.target().contains("runtime")
@@ -258,8 +312,10 @@ fn setup_logging_inner(
             .with_line_number(true)
             .with_level(true)
             .with_writer(x)
-            .with_filter(exclude.clone())
     });
+    // iOS: stdout is discarded inside NetworkExtension and OsLogger below
+    // already covers it, so omit the redundant formatting layer.
+    #[cfg(not(target_os = "ios"))]
     let log_stdout_layer = tracing_subscriber::fmt::Layer::new()
         .with_timer(timer)
         .with_ansi(std::io::stdout().is_terminal())
@@ -269,48 +325,181 @@ fn setup_logging_inner(
         .with_line_number(true)
         .with_level(true)
         .with_thread_ids(cfg!(debug_assertions))
-        .with_writer(std::io::stdout)
-        .with_filter(exclude.clone());
-    // iOS: stdout is discarded inside NetworkExtension and OsLogger below
-    // already covers it, so disable the redundant formatting layer.
-    #[cfg(target_os = "ios")]
-    let log_stdout_layer = Some(log_stdout_layer).filter(|_| false);
+        .with_writer(std::io::stdout);
 
     let subscriber = {
         #[cfg(feature = "telemetry")]
         {
-            subscriber
-                .with(filter) // Global filter
+            let subscriber = subscriber
                 .with(tracing_chrome)
                 .with(OpenTelemetryLayer::new(tracer))
                 .with(collector.with_filter(exclude.clone()))
-                .with(log_to_file_layer)
-                .with(log_stdout_layer)
+                .with(log_to_file_layer.map(|l| l.with_filter(exclude.clone())));
+            #[cfg(not(target_os = "ios"))]
+            let subscriber = subscriber.with(log_stdout_layer.with_filter(exclude));
+            #[cfg(target_os = "ios")]
+            let subscriber = subscriber.with(
+                OsLogger::new("com.watfaq.clash", "default").with_filter(exclude),
+            );
+            subscriber
         }
         #[cfg(not(feature = "telemetry"))]
         {
+            let subscriber = subscriber.with(collector).with(log_to_file_layer);
+            #[cfg(not(target_os = "ios"))]
+            let subscriber = subscriber.with(log_stdout_layer);
+            #[cfg(target_os = "ios")]
+            let subscriber =
+                subscriber.with(OsLogger::new("com.watfaq.clash", "default"));
             subscriber
-                .with(filter) // Global filter
-                .with(collector.with_filter(exclude.clone()))
-                .with(log_to_file_layer)
-                .with(log_stdout_layer)
         }
     };
-
-    #[cfg(target_os = "ios")]
-    let subscriber = subscriber
-        .with(OsLogger::new("com.watfaq.clash", "default").with_filter(exclude));
 
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|x| anyhow!("setup logging error: {}", x))?;
 
-    Ok(Some(LoggingGuard {
+    Ok(LoggingGuard {
+        filter: filter_handle,
+        runtime_base,
         _file_appender: guard,
         #[cfg(feature = "telemetry")]
-        _tracing_chrome: tracing_chrome_g,
+        _tracing_chrome: tracing_chrome_g.map(std::sync::Mutex::new),
         #[cfg(feature = "telemetry")]
         _tracer_provider: Some(tracer_provider),
-    }))
+    })
+}
+
+fn is_core_target(target: &str) -> bool {
+    target == "clash_lib" || target.starts_with("clash_lib::")
+}
+
+fn runtime_log_filter(
+    base: &EnvFilter,
+    level: LogLevel,
+) -> anyhow::Result<LogFilter> {
+    let filter = base
+        .clone()
+        .add_directive(format!("clash={level}").parse()?)
+        .add_directive(format!("clash_lib={level}").parse()?);
+    let threshold = LevelFilter::from(level);
+    // A matching span can enable events above EnvFilter's target directive.
+    // Keep the span itself available for dependency events in the same scope.
+    let core_events = filter_fn(move |meta| {
+        !meta.is_event()
+            || !is_core_target(meta.target())
+            || *meta.level() <= threshold
+    });
+    Ok(global_filter(filter.and(core_events)))
+}
+
+/// Install `filter` as the global filter. Without telemetry, no output wants
+/// events whose target mentions `tokio` or `runtime` (Tokio's own
+/// instrumentation, and core targets such as `clash_lib::app::dns::runtime`),
+/// so they are dropped here rather than by per-layer filters on each output.
+fn global_filter<F>(filter: F) -> LogFilter
+where
+    F: Filter<Registry> + Send + Sync + 'static,
+{
+    #[cfg(not(feature = "telemetry"))]
+    let filter = filter.and(filter_fn(|meta| {
+        !meta.target().contains("tokio") && !meta.target().contains("runtime")
+    }));
+    GlobalFilter(filter).boxed()
+}
+
+/// Runs a [`Filter`] as a global filter layer.
+///
+/// Combining filters with [`Layer::and_then`] over a `Registry` turns a
+/// "never" from the inner filter into "sometimes" whenever the outer one
+/// says "always", so disabled callsites (e.g. quinn's per-packet spans) are
+/// re-evaluated on every hit. [`FilterExt::and`] keeps "never" from either
+/// side, and this adapter hands that interest to tracing unchanged, so the
+/// decision is cached.
+struct GlobalFilter<F>(F);
+
+impl<F> Layer<Registry> for GlobalFilter<F>
+where
+    F: Filter<Registry> + 'static,
+{
+    fn register_callsite(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        self.0.callsite_enabled(meta)
+    }
+
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        cx: Context<'_, Registry>,
+    ) -> bool {
+        self.0.enabled(meta, &cx)
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        cx: Context<'_, Registry>,
+    ) -> bool {
+        self.0.event_enabled(event, &cx)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.0.max_level_hint()
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        cx: Context<'_, Registry>,
+    ) {
+        self.0.on_new_span(attrs, id, cx)
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        cx: Context<'_, Registry>,
+    ) {
+        self.0.on_record(id, values, cx)
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, cx: Context<'_, Registry>) {
+        self.0.on_enter(id, cx)
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, cx: Context<'_, Registry>) {
+        self.0.on_exit(id, cx)
+    }
+
+    fn on_close(&self, id: tracing::span::Id, cx: Context<'_, Registry>) {
+        self.0.on_close(id, cx)
+    }
+}
+
+fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)> {
+    // The Tokio console needs both directives at startup and after a reload.
+    #[cfg(all(feature = "telemetry", tokio_unstable))]
+    let directives = format!("{directives},tokio=trace,runtime=trace");
+
+    // EnvFilter uses comma-separated directives. A target can be followed by
+    // a span selector ('['), a level ('='), or the end of the directive.
+    let retained = directives
+        .split(',')
+        .filter(|directive| {
+            let target = directive
+                .split_once(['[', '='])
+                .map_or(*directive, |(target, _)| target);
+            !is_core_target(target)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok((
+        EnvFilter::try_new(directives)?,
+        EnvFilter::try_new(retained)?,
+    ))
 }
 
 struct EventVisitor<'a>(&'a mut Vec<String>);
@@ -387,9 +576,98 @@ impl tracing::field::Visit for EventVisitor<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EventCollector, LogLevel};
+    use super::{EventCollector, LogLevel, parse_log_filters, runtime_log_filter};
     use tokio::sync::broadcast;
     use tracing_subscriber::{layer::SubscriberExt, registry};
+
+    #[test]
+    fn runtime_filter_keeps_unrelated_startup_directives() {
+        let retained =
+            "warn,hyper[request{active=true}]=trace,clash_lib_extra=debug";
+        let directives = format!(
+            "{retained},clash_lib,clash_lib[connect]=debug,\
+             clash_lib::app::dispatcher=trace"
+        );
+        let (startup, runtime_base) = parse_log_filters(&directives).unwrap();
+        let (expected, _) = parse_log_filters(retained).unwrap();
+        assert_ne!(startup.to_string(), expected.to_string());
+        assert_eq!(runtime_base.to_string(), expected.to_string());
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Info).unwrap();
+        tracing::subscriber::with_default(registry().with(filter), || {
+            use tracing::{Level, event_enabled};
+            assert!(!event_enabled!(target: "clash_lib_extra", Level::TRACE));
+            let _span =
+                tracing::debug_span!(target: "hyper", "request", active = true)
+                    .entered();
+            assert!(event_enabled!(target: "clash_lib_extra", Level::TRACE));
+            assert!(!event_enabled!(target: "clash_lib::app", Level::DEBUG));
+        });
+    }
+
+    #[cfg(not(feature = "telemetry"))]
+    #[test]
+    fn runtime_filter_drops_tokio_and_runtime_targets() {
+        let (_, runtime_base) = parse_log_filters("trace").unwrap();
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Debug).unwrap();
+        tracing::subscriber::with_default(registry().with(filter), || {
+            use tracing::{Level, event_enabled};
+            assert!(!event_enabled!(target: "tokio::task", Level::WARN));
+            assert!(!event_enabled!(target: "runtime::resource", Level::WARN));
+            assert!(!event_enabled!(
+                target: "clash_lib::app::dns::runtime",
+                Level::WARN
+            ));
+            assert!(event_enabled!(target: "clash_lib::app::dns", Level::WARN));
+            // Plugin host code, including what plugins log through it.
+            assert!(event_enabled!(
+                target: "clash_lib::proxy::plugin::engine",
+                Level::WARN
+            ));
+        });
+    }
+
+    /// Disabled callsites must get `Interest::never`, which tracing caches,
+    /// both from the startup filter and after a runtime level change.
+    #[test]
+    fn global_filter_caches_disabled_callsites() {
+        use tracing::{
+            Level, Metadata,
+            callsite::{Callsite, Identifier},
+            field::FieldSet,
+            metadata::Kind,
+            subscriber::Interest,
+        };
+        use tracing_subscriber::Layer;
+
+        struct PacketSpan;
+        static CALLSITE: PacketSpan = PacketSpan;
+        static META: Metadata<'static> = Metadata::new(
+            "packet",
+            "quinn_proto::connection",
+            Level::TRACE,
+            None,
+            None,
+            None,
+            FieldSet::new(&[], Identifier(&CALLSITE)),
+            Kind::SPAN,
+        );
+        impl Callsite for PacketSpan {
+            fn set_interest(&self, _: Interest) {}
+
+            fn metadata(&self) -> &Metadata<'_> {
+                &META
+            }
+        }
+
+        let (startup, runtime_base) = parse_log_filters("warn,clash=info").unwrap();
+        assert!(
+            super::global_filter(startup)
+                .register_callsite(&META)
+                .is_never()
+        );
+        let runtime = runtime_log_filter(&runtime_base, LogLevel::Debug).unwrap();
+        assert!(runtime.register_callsite(&META).is_never());
+    }
 
     #[test]
     fn collector_keeps_message_and_fields_inline() {

@@ -6,13 +6,10 @@
 
 use std::collections::HashMap;
 
-use crate::{app::remote_content_manager::TrafficStats, session::Session};
+use crate::common::utils::current_timestamp_secs;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    penalty::ProxyPenalty,
-    stats::{SiteStats, TrafficStatsCollector},
-};
+use super::{penalty::ProxyPenalty, stats::SiteStats};
 
 /// Serializable data for smart state persistence
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -26,14 +23,16 @@ pub struct SmartStateData {
 /// Centralized state manager for smart proxy group
 ///
 /// Coordinates all stateful components of the smart proxy group including
-/// penalties, site statistics, traffic monitoring, and preferences.
+/// penalties and site statistics.
 pub struct SmartState {
     /// Penalty tracking per proxy
     penalty: HashMap<String, ProxyPenalty>,
     /// Site-specific statistics per proxy
     pub site_stats: HashMap<String, HashMap<String, SiteStats>>, /* Proxy name -> Site -> Stats */
-    /// Real-time traffic statistics collector
-    traffic_collector: TrafficStatsCollector,
+    /// Site -> the proxy that last connected to it
+    last_used: HashMap<String, String>,
+    /// Unix second of the last [`Self::cleanup_stale_if_due`] run.
+    last_cleanup_secs: Option<u64>,
 }
 
 impl SmartState {
@@ -45,7 +44,8 @@ impl SmartState {
         Self {
             penalty: HashMap::new(),
             site_stats: HashMap::new(),
-            traffic_collector: TrafficStatsCollector::new(),
+            last_used: HashMap::new(),
+            last_cleanup_secs: None,
         }
     }
 
@@ -61,7 +61,8 @@ impl SmartState {
             Self {
                 penalty: imported_data.penalty,
                 site_stats: imported_data.site_stats,
-                traffic_collector: TrafficStatsCollector::new(),
+                last_used: HashMap::new(),
+                last_cleanup_secs: None,
             }
         } else {
             Self::new() // Use default constructor
@@ -128,6 +129,18 @@ impl SmartState {
             .and_then(|sites| sites.get(site))
     }
 
+    /// The proxy that last connected to `site`, unless it failed since
+    pub fn last_used_for(&self, site: &str) -> Option<&str> {
+        self.last_used.get(site).map(String::as_str)
+    }
+
+    /// Stop preferring `proxy_name` for `site`
+    pub fn forget_last_used(&mut self, proxy_name: &str, site: &str) {
+        if self.last_used_for(site) == Some(proxy_name) {
+            self.last_used.remove(site);
+        }
+    }
+
     /// Record a connection result for penalty and statistics tracking
     ///
     /// # Arguments
@@ -148,8 +161,11 @@ impl SmartState {
         let penalty = self.get_penalty_mut(proxy_name);
         if success {
             penalty.reward();
+            self.last_used
+                .insert(site.to_owned(), proxy_name.to_owned());
         } else {
             penalty.add_penalty();
+            self.forget_last_used(proxy_name, site);
         }
 
         // Update site statistics
@@ -163,63 +179,18 @@ impl SmartState {
         }
     }
 
-    /// Generate session ID from session information
-    ///
-    /// # Arguments
-    /// * `sess` - Session information
-    ///
-    /// # Returns
-    /// Unique session identifier string
-    pub fn generate_session_id(sess: &Session) -> String {
-        format!("{}:{}->{}", sess.network, sess.source, sess.destination)
+    /// [`Self::cleanup_stale`], at most once per whole Unix second. Penalty
+    /// decay counts whole seconds, so a second run within one changes nothing.
+    pub fn cleanup_stale_if_due(&mut self) {
+        self.cleanup_stale_if_due_at(current_timestamp_secs());
     }
 
-    /// Start tracking traffic for a session
-    ///
-    /// # Arguments
-    /// * `sess` - Session to start tracking
-    pub fn start_traffic_tracking(&mut self, sess: &Session) {
-        let session_id = Self::generate_session_id(sess);
-        self.traffic_collector.start_session(&session_id);
-    }
-
-    /// Record traffic data for a session
-    ///
-    /// # Arguments
-    /// * `sess` - Session information
-    /// * `uploaded` - Bytes uploaded
-    /// * `downloaded` - Bytes downloaded
-    #[allow(dead_code)]
-    pub fn record_traffic(
-        &mut self,
-        sess: &Session,
-        uploaded: u64,
-        downloaded: u64,
-    ) {
-        let session_id = Self::generate_session_id(sess);
-        self.traffic_collector
-            .record_transfer(&session_id, uploaded, downloaded);
-    }
-
-    /// Record a request event for a session
-    ///
-    /// # Arguments
-    /// * `sess` - Session information
-    pub fn record_request(&mut self, sess: &Session) {
-        let session_id = Self::generate_session_id(sess);
-        self.traffic_collector.record_request(&session_id);
-    }
-
-    /// Get traffic statistics for a session
-    ///
-    /// # Arguments
-    /// * `sess` - Session information
-    ///
-    /// # Returns
-    /// Traffic statistics if available
-    pub fn get_traffic_stats(&self, sess: &Session) -> Option<TrafficStats> {
-        let session_id = Self::generate_session_id(sess);
-        self.traffic_collector.get_stats(&session_id)
+    fn cleanup_stale_if_due_at(&mut self, now: u64) {
+        if self.last_cleanup_secs == Some(now) {
+            return;
+        }
+        self.last_cleanup_secs = Some(now);
+        self.cleanup_stale();
     }
 
     /// Clean up stale data to prevent memory leaks
@@ -232,9 +203,11 @@ impl SmartState {
             sites.retain(|_, site_stat| !site_stat.is_stale());
             !sites.is_empty() // Remove proxy entry if no sites left
         });
-
-        // Clean up old traffic data
-        self.traffic_collector.cleanup_old_sessions();
+        self.last_used.retain(|site, proxy| {
+            self.site_stats
+                .get(proxy)
+                .is_some_and(|sites| sites.contains_key(site))
+        });
 
         // Clean up penalties: decay and remove negligible ones
         let negligible_threshold = 0.01;
@@ -268,6 +241,46 @@ mod tests {
         let state = SmartState::new();
         assert!(state.penalty.is_empty());
         assert!(state.site_stats.is_empty());
+    }
+
+    #[test]
+    fn cleanup_runs_at_most_once_per_interval() {
+        let mut state = SmartState::new();
+        // A zero penalty is negligible, so a cleanup drops it.
+        state.get_penalty_mut("a");
+        state.cleanup_stale_if_due_at(100);
+        assert!(state.get_penalty("a").is_none());
+
+        state.get_penalty_mut("b");
+        state.cleanup_stale_if_due_at(100);
+        assert!(state.get_penalty("b").is_some());
+
+        state.cleanup_stale_if_due_at(101);
+        assert!(state.get_penalty("b").is_none());
+    }
+
+    /// A pick in a new whole second must decay penalties even if the last
+    /// cleanup was under a second ago, or a following `add_penalty` resets
+    /// the timestamp and the decay is lost.
+    #[test]
+    fn cleanup_decays_after_a_second_boundary() {
+        let mut state = SmartState::new();
+        let now = current_timestamp_secs();
+        state.penalty.insert(
+            "p".into(),
+            serde_json::from_value(
+                serde_json::json!({"value": 10.0, "last_update_secs": now - 1}),
+            )
+            .unwrap(),
+        );
+        // The previous cleanup ran in the previous second, possibly just
+        // before the boundary.
+        state.last_cleanup_secs = Some(now - 1);
+        state.cleanup_stale_if_due();
+        let decayed = state.get_penalty("p").unwrap().value();
+        assert!(decayed < 10.0, "decay skipped: {decayed}");
+        state.get_penalty_mut("p").add_penalty();
+        assert!(state.get_penalty("p").unwrap().value() < 21.0);
     }
 
     #[test]

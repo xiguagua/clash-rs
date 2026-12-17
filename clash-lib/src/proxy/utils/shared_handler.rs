@@ -5,14 +5,11 @@ use tokio::sync::RwLock;
 use tracing::warn;
 
 use crate::{
-    app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     config::internal::proxy::PROXY_DIRECT,
     proxy::{
-        AnyOutboundHandler, ConnectorType, DialWithConnector, OutboundHandler,
-        OutboundType, direct,
+        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, OutboundHandler, OutboundType, direct,
     },
     session::Session,
 };
@@ -100,7 +97,7 @@ impl OutboundHandler for SharedOutboundHandler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         self.get_inner().await.connect_stream(sess, resolver).await
     }
 
@@ -108,7 +105,7 @@ impl OutboundHandler for SharedOutboundHandler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         self.get_inner()
             .await
             .connect_datagram(sess, resolver)

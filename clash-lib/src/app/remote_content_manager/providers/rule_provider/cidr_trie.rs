@@ -34,10 +34,18 @@ impl CidrTrie {
         }
     }
 
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => self.v4.longest_match(v4).is_some(),
-            IpAddr::V6(v6) => self.v6.longest_match(v6).is_some(),
-        }
+    /// The smallest network that contains `ip`.
+    pub fn find(&self, ip: IpAddr) -> Option<ipnet::IpNet> {
+        let (addr, len): (IpAddr, _) = match ip {
+            IpAddr::V4(v4) => {
+                let (addr, len, _) = self.v4.longest_match(v4)?;
+                (addr.into(), len)
+            }
+            IpAddr::V6(v6) => {
+                let (addr, len, _) = self.v6.longest_match(v6)?;
+                (addr.into(), len)
+            }
+        };
+        ipnet::IpNet::new(addr, len as u8).ok()
     }
 }

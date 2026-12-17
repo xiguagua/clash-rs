@@ -1,16 +1,15 @@
+mod dial_failures;
 mod dispatcher_impl;
+pub(crate) mod relay;
+#[cfg(feature = "mcp")]
+pub(crate) use dispatcher_impl::reverse_lookup;
 mod statistics_manager;
-mod tracked;
+mod tracker;
 
+#[cfg(feature = "mcp")]
+pub use dial_failures::DialFailure;
 pub use dispatcher_impl::Dispatcher;
-pub use statistics_manager::{
-    ClosedFlowInfo, DEFAULT_CLOSED_FLOWS_CAP, Manager as StatisticsManager,
-    MemLimitMode, ProxyChain, TrackerInfo, set_closed_flows_cap,
-};
-pub use tracked::{
-    BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedDatagram,
-    InstrumentedDatagramWrapper, InstrumentedStream, InstrumentedStreamWrapper,
-};
-
-#[cfg(all(target_os = "linux", feature = "zero_copy"))]
-pub use tracked::TrackCopy;
+#[cfg(feature = "mcp")]
+pub use statistics_manager::ClosedFlowInfo;
+pub use statistics_manager::Manager as StatisticsManager;
+pub use tracker::Tracker;

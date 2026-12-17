@@ -1,0 +1,61 @@
+# Reduced build matrix for the merge queue.
+#
+# The full .github/target.toml matrix, including mips/musl/cross builds,
+# still runs on pushes to master and on release tags. The queue only needs the
+# platforms that catch most breakage. None of them use macOS runners, which are
+# capped at 5 concurrent jobs per account.
+
+[[target]]
+os = "ubuntu-latest"
+target = "x86_64-unknown-linux-gnu"
+release-name = "x86_64-unknown-linux-gnu"
+tool = "cross"
+# Cronet's archives carry SHT_CREL (LLVM compact relocations), which the image's
+# binutils 2.42 cannot read. x86_64-gnu already defaults to LLD since Rust 1.90,
+# but musl and aarch64 still use gcc + GNU ld, so ask rustc for the LLD backend:
+# it drives gcc's -fuse-ld=lld with its bundled ld.lld and crt still comes from gcc.
+rustflags = "-Z unstable-options -C linker-features=+lld --cfg tokio_unstable"
+extra-args = "--config=.github/docker-tests.toml -F plus,naive-static,naive-download"
+
+[[target]]
+os = "ubuntu-latest"
+target = "x86_64-unknown-linux-musl"
+release-name = "x86_64-unknown-linux-musl"
+tool = "cross"
+# Cronet's archives carry SHT_CREL (LLVM compact relocations), which the image's
+# binutils 2.42 cannot read. x86_64-gnu already defaults to LLD since Rust 1.90,
+# but musl and aarch64 still use gcc + GNU ld, so ask rustc for the LLD backend:
+# it drives gcc's -fuse-ld=lld with its bundled ld.lld and crt still comes from gcc.
+rustflags = "-Z unstable-options -C linker-features=+lld --cfg tokio_unstable"
+extra-args = "--config=.github/docker-tests.toml -F perf,naive-static,naive-download"
+
+[[target]]
+os = "ubuntu-latest"
+target = "aarch64-unknown-linux-gnu"
+release-name = "aarch64-unknown-linux-gnu"
+tool = "cross"
+# Cronet's archives carry SHT_CREL (LLVM compact relocations), which the image's
+# binutils 2.42 cannot read. x86_64-gnu already defaults to LLD since Rust 1.90,
+# but musl and aarch64 still use gcc + GNU ld, so ask rustc for the LLD backend:
+# it drives gcc's -fuse-ld=lld with its bundled ld.lld and crt still comes from gcc.
+rustflags = "-Z unstable-options -C linker-features=+lld --cfg tokio_unstable"
+extra-args = "--config=.github/docker-tests.toml -F plus,naive-static,naive-download"
+
+[[target]]
+os = "windows-latest"
+target = "x86_64-pc-windows-msvc"
+release-name = "x86_64-pc-windows-msvc"
+postfix = ".exe"
+extra-args = "-F plus,naive-static,naive-download"
+nasm = true
+
+# Runs in Darling instead of on a macOS runner. .github/darling/skip.txt lists
+# what Darling cannot test; Coverage tests on macOS on master and with ci:full.
+[[target]]
+os = "ubuntu-latest"
+target = "x86_64-apple-darwin"
+release-name = "x86_64-apple-darwin"
+tool = "cross"
+container-opts = "--init --cap-add SYS_ADMIN --cap-add SYS_PTRACE --security-opt seccomp=unconfined --security-opt apparmor=unconfined"
+extra-args = "-F plus,naive-static,naive-download"
+rustflags = "--cfg tokio_unstable -Z unstable-options -C linker-flavor=darwin-lld -C linker=rust-lld -C link-arg=-syslibroot -C link-arg=/opt/darling/libexec/darling -C link-arg=-framework -C link-arg=UniformTypeIdentifiers"

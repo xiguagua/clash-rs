@@ -4,6 +4,9 @@ use crate::config::internal::listener::InboundUser;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
 
+/// SHA256(password) → user name
+pub(super) type UserMap = HashMap<[u8; 32], String>;
+
 /// Build an O(1) password lookup map from the user list.
 ///
 /// Maps SHA256(password) → user name (`""` for single-user mode).
@@ -11,7 +14,7 @@ use std::{collections::HashMap, sync::Arc};
 pub fn build_user_map(
     users: &[InboundUser],
     fallback_password: &str,
-) -> Arc<HashMap<[u8; 32], String>> {
+) -> Arc<UserMap> {
     let mut map = HashMap::new();
     if users.is_empty() {
         let hash: [u8; 32] = Sha256::digest(fallback_password.as_bytes()).into();

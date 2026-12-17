@@ -4,7 +4,7 @@
 Rust implementation of the Clash proxy protocol. Supports SS2022 (Shadowsocks 2022), Trojan, VMess, VLESS, Hysteria2, TUIC, ShadowQUIC, AnyTLS, WireGuard, SSH, Tailscale, Tor, and more. Built on Tokio async runtime.
 
 ## Workspace Structure
-Six crates: `clash-bin` (binary), `clash-lib` (core), `clash-doc`, `clash-ffi` (mobile FFI), `clash-dns`, `clash-netstack`. Rust 2024 edition, resolver = "3".
+Five crates: `clash-bin` (binary), `clash-lib` (core), `clash-doc`, `clash-dns`, `clash-netstack`. Rust 2024 edition, resolver = "3".
 
 ## Workflow Rules
 - **Never commit directly to master** — always use a PR branch

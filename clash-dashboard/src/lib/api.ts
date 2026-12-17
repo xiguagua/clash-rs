@@ -3,8 +3,10 @@ import { getApiUrl, getSecret } from './settings';
 // Types
 export interface Version {
   version: string;
-  premium: boolean;
+  premium?: boolean;
   meta: boolean;
+  /** Short commit SHA; absent when the core was built without one. */
+  commit?: string;
 }
 
 export interface InboundEndpoint {
@@ -256,6 +258,21 @@ export const closeAllConnections = () => request<void>('/connections', { method:
 export const closeConnection = (id: string) =>
   request<void>(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
+// Caches
+export const flushFakeIpCache = () => request<void>('/cache/fakeip/flush', { method: 'POST' });
+export const flushDnsCache = () => request<void>('/cache/dns/flush', { method: 'POST' });
+
+// GeoData. 204 when updated; `{ updated: false }` when the core has no GeoData sources.
+export const updateGeoData = () =>
+  request<{ updated: false } | undefined>('/configs/geo', { method: 'POST' });
+
+/**
+ * A proxy is down once a finished check failed. Proxies still waiting for
+ * their first check also report `alive: false`, but have no history yet.
+ */
+export const isProxyDown = (proxy: Proxy | undefined) =>
+  proxy?.alive === false && (proxy.history?.length ?? 0) > 0;
+
 // DNS
 export const queryDNS = (name: string, type: string) =>
   request<DNSQueryResult>(`/dns/query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`);
@@ -265,6 +282,10 @@ export const getMemory = () => request<MemoryData>('/memory');
 
 // Restart
 export const restart = () => request<void>('/restart', { method: 'POST' });
+
+// Upgrade
+export const upgrade = () =>
+  request<{ status: string; version: string }>('/upgrade', { method: 'POST' });
 
 // WebSocket URL helper
 export function getWsUrl(path: string): string {

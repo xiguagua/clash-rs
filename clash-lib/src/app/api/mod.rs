@@ -3,12 +3,14 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast::Sender;
 
 use super::{dispatcher::StatisticsManager, logging::LogEvent};
-use crate::RuntimeComponents;
+use crate::{RuntimeComponents, app::process::ProcessControl};
 
 #[cfg(feature = "dashboard")]
 mod embedded_dashboard;
-mod handlers;
+pub(crate) mod handlers;
 mod ipc;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod middlewares;
 mod runner;
 mod tcp;
@@ -19,6 +21,7 @@ pub use runner::ApiRunner;
 pub struct AppState {
     pub log_source_tx: Sender<LogEvent>,
     pub components: Arc<RwLock<Arc<RuntimeComponents>>>,
+    pub(crate) process: Arc<ProcessControl>,
 }
 
 impl AppState {

@@ -1,11 +1,14 @@
+use std::time::Duration;
+
 use tracing::warn;
 
 use crate::{
+    common::tls_fingerprint::ClientFingerprint,
     config::internal::proxy::OutboundAnytls,
     proxy::{
         HandlerCommonOptions,
-        anytls::{Handler, HandlerOptions},
-        transport::{TlsClient, TransportLayer},
+        anytls::{Handler, HandlerOptions, PoolOptions},
+        transport::{TLSOptions, TlsClient, TransportLayer},
     },
 };
 
@@ -30,47 +33,43 @@ impl TryFrom<&OutboundAnytls> for Handler {
                 s.common_opts.server
             );
         }
-        if s.fingerprint.is_some() || s.client_fingerprint.is_some() {
-            warn!(
-                "anytls fingerprint fields are parsed but not applied yet for {}",
-                s.common_opts.name
-            );
-        }
-        if s.idle_session_check_interval.is_some()
-            || s.idle_session_timeout.is_some()
-            || s.min_idle_session.is_some()
-        {
-            warn!(
-                "anytls idle-session fields are parsed but not applied yet for {}",
-                s.common_opts.name
-            );
-        }
         Ok(Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
                 connector: s.common_opts.connect_via.clone(),
-                ..Default::default()
             },
             server: s.common_opts.server.to_owned(),
             port: s.common_opts.port,
             password: s.password.clone(),
             udp: s.udp.unwrap_or_default(),
             tls: {
-                let client = TlsClient::new(
+                let client = TlsClient::new(TLSOptions {
                     skip_cert_verify,
-                    s.sni
+                    sni: s.sni.as_ref().unwrap_or(&s.common_opts.server).clone(),
+                    alpn: s
+                        .alpn
                         .clone()
-                        .unwrap_or_else(|| s.common_opts.server.clone()),
-                    s.alpn
-                        .clone()
-                        .or(Some(DEFAULT_ALPN.map(str::to_owned).to_vec())),
-                    None,
-                    s.tls_cert.as_deref(),
-                    s.tls_key.as_deref(),
-                )?;
+                        .unwrap_or_else(|| DEFAULT_ALPN.map(str::to_owned).to_vec()),
+                    tls_cert: s.tls_cert.clone(),
+                    tls_key: s.tls_key.clone(),
+                    client_fingerprint: ClientFingerprint::from_config(
+                        s.client_fingerprint.as_deref(),
+                        &s.common_opts.name,
+                    ),
+                    fingerprint: s.fingerprint.clone(),
+                })?;
                 Some(TransportLayer::Tls(client))
             },
             transport: None,
+            pool: PoolOptions {
+                check_interval: s
+                    .idle_session_check_interval
+                    .map(Duration::from_secs),
+                idle_timeout: s.idle_session_timeout.map(Duration::from_secs),
+                min_idle: s
+                    .min_idle_session
+                    .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+            },
         }))
     }
 }

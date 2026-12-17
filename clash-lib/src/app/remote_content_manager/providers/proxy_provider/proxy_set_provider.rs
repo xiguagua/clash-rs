@@ -1,16 +1,4 @@
-use super::{ProxyProvider, dedup_proxies};
-#[cfg(feature = "shadowsocks")]
-use crate::proxy::shadowsocks;
-#[cfg(feature = "ssh")]
-use crate::proxy::ssh;
-#[cfg(feature = "tailscale")]
-use crate::proxy::tailscale;
-#[cfg(feature = "onion")]
-use crate::proxy::tor;
-#[cfg(feature = "tuic")]
-use crate::proxy::tuic;
-#[cfg(feature = "wireguard")]
-use crate::proxy::wg;
+use super::ProxyProvider;
 use crate::{
     Error,
     app::remote_content_manager::{
@@ -21,16 +9,10 @@ use crate::{
         },
     },
     common::errors::map_io_error,
-    config::internal::proxy::OutboundProxyProtocol,
+    config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths, yaml},
     proxy::{
-        AnyOutboundHandler, anytls,
-        direct::{self},
-        hysteria2, reject, socks, trojan,
-        utils::{
-            DirectConnector, OutboundHandlerRegistry, ProxyConnector,
-            RemoteConnector,
-        },
-        vless, vmess,
+        AnyOutboundHandler, Plugins, reject,
+        utils::{DialerConnector, OutboundHandlerRegistry},
     },
 };
 use async_trait::async_trait;
@@ -47,10 +29,6 @@ struct ProviderScheme {
     proxies: Option<Vec<HashMap<String, Value>>>,
 }
 
-struct Inner {
-    proxies: Arc<[AnyOutboundHandler]>,
-}
-
 type ProxyUpdater = Box<
     dyn Fn(Vec<AnyOutboundHandler>) -> BoxFuture<'static, ()>
         + Send
@@ -64,16 +42,25 @@ type ProxyParser = Box<
 pub struct ProxySetProvider {
     fetcher: Fetcher<ProxyUpdater, ProxyParser>,
     hc: Arc<HealthCheck>,
-    inner: Arc<tokio::sync::RwLock<Inner>>,
+    inner: Arc<tokio::sync::RwLock<Vec<AnyOutboundHandler>>>,
 }
 
 impl ProxySetProvider {
+    /// Create a proxy-set provider.
+    ///
+    /// `cwd` is the directory used to resolve relative paths in provider
+    /// contents (currently Tailscale's `state-dir`). Pass `None` to leave
+    /// such paths unresolved, as tests do. The parameter remains in the
+    /// signature when the `tailscale` feature is disabled so that call sites
+    /// stay feature-independent.
     pub fn new(
         name: String,
         interval: Duration,
         vehicle: ThreadSafeProviderVehicle,
         hc: HealthCheck,
         registry: Option<OutboundHandlerRegistry>,
+        cwd: Option<std::path::PathBuf>,
+        plugins: Plugins,
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
@@ -85,68 +72,45 @@ impl ProxySetProvider {
             });
         }
 
-        let inner =
-            Arc::new(tokio::sync::RwLock::new(Inner { proxies: [].into() }));
+        let inner = Arc::new(tokio::sync::RwLock::new(Vec::new()));
 
         let inner_clone = inner.clone();
 
         let n = name.clone();
         let hc_updater = hc.clone();
+        // Weak: the registry holds the groups that hold this provider, so a
+        // strong reference would keep the whole old config alive after a
+        // reload.
+        let registry = registry.as_ref().map(Arc::downgrade).unwrap_or_default();
         let updater: ProxyUpdater = Box::new(
             move |input: Vec<AnyOutboundHandler>| -> BoxFuture<'static, ()> {
                 let hc = hc_updater.clone();
                 let n = n.clone();
-                let inner: Arc<tokio::sync::RwLock<Inner>> = inner_clone.clone();
+                let inner = inner_clone.clone();
                 let registry = registry.clone();
                 Box::pin(async move {
-                    if let Some(ref registry) = registry {
-                        let reg = registry.read().await;
-                        let mut connectors: HashMap<
-                            String,
-                            Arc<dyn RemoteConnector>,
-                        > = HashMap::new();
-                        for handler in &input {
-                            if let Some(connector_name) = handler.support_dialer() {
-                                let outbound =
-                                    reg.get(connector_name).cloned().or_else(|| {
-                                        input
-                                            .iter()
-                                            .find(|p| p.name() == connector_name)
-                                            .cloned()
-                                    });
-                                if let Some(outbound) = outbound {
-                                    let connector = connectors
-                                        .entry(connector_name.to_string())
-                                        .or_insert_with(|| {
-                                            Arc::new(ProxyConnector::new(
-                                                outbound,
-                                                Box::new(DirectConnector::new()),
-                                            ))
-                                        });
-                                    handler
-                                        .register_connector(connector.clone())
-                                        .await;
-                                } else {
-                                    warn!(
-                                        provider = n.as_str(),
-                                        "connector '{connector_name}' for proxy \
-                                         '{}' not found",
-                                        handler.name()
-                                    );
-                                }
-                            }
-                        }
+                    for handler in &input {
+                        DialerConnector::register(
+                            handler,
+                            registry.clone(),
+                            Arc::downgrade(&inner),
+                        )
+                        .await;
                     }
-                    {
-                        let mut inner = inner.write().await;
-                        debug!("updating {} proxies for: {}", n, input.len());
-                        inner.proxies = dedup_proxies(input.clone());
-                    }
+                    debug!("updating {} proxies for: {}", n, input.len());
+                    // Both lists change together, even if this is cancelled.
+                    let mut proxies = inner.write().await;
+                    hc.update(input.clone()).await;
+                    *proxies = input;
+                    drop(proxies);
                     hc.bump_route_epoch();
-                    hc.update(input).await;
-                    tokio::spawn(async move {
-                        hc.check(false).await;
-                    });
+                    if hc.auto() {
+                        tokio::spawn(async move {
+                            hc.cancel_token()
+                                .run_until_cancelled(hc.check(false))
+                                .await;
+                        });
+                    }
                 })
             },
         );
@@ -154,119 +118,91 @@ impl ProxySetProvider {
         let n = name.clone();
         let parser: ProxyParser = Box::new(
             move |input: &[u8]| -> anyhow::Result<Vec<AnyOutboundHandler>> {
-                let scheme: ProviderScheme =
-                    serde_yaml::from_slice(input).map_err(|x| {
+                let scheme: ProviderScheme = yaml::parse(input)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|value| Ok(serde_yaml::from_value(value)?))
+                    .map_err(|x| {
                         Error::InvalidConfig(format!(
                             "proxy provider parse error {n}: {x}"
                         ))
                     })?;
-                let proxies = scheme.proxies;
-                match proxies {
-                    Some(proxies) => {
-                        let proxies = proxies
-                            .into_iter()
-                            .filter_map(|x| {
-                                match OutboundProxyProtocol::try_from(x) {
-                                    Ok(p) => Some(p),
-                                    Err(e) => {
-                                        warn!(
-                                            provider = n.as_str(),
-                                            "skipping proxy due to parse error: {e}"
-                                        );
-                                        None
-                                    }
-                                }
-                            })
-                            .map(|x| match x {
-                                OutboundProxyProtocol::Direct(d) => {
-                                    Ok(Arc::new(direct::Handler::new(&d.name)) as _)
-                                }
-                                OutboundProxyProtocol::Reject(r) => {
-                                    Ok(Arc::new(reject::Handler::new(&r.name)) as _)
-                                }
-                                #[cfg(feature = "shadowsocks")]
-                                OutboundProxyProtocol::Ss(s) => {
-                                    let h: shadowsocks::outbound::Handler =
-                                        s.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Socks5(s) => {
-                                    let h: socks::outbound::Handler =
-                                        s.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Anytls(anytls) => {
-                                    let h: anytls::Handler = anytls.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Trojan(tr) => {
-                                    let h: trojan::Handler = tr.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Vmess(vm) => {
-                                    let h: vmess::Handler = vm.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Vless(vl) => {
-                                    let h: vless::Handler = vl.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Hysteria2(h) => {
-                                    let h: hysteria2::Handler = h.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "ssh")]
-                                OutboundProxyProtocol::Ssh(s) => {
-                                    let h: ssh::Handler = s.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "wireguard")]
-                                OutboundProxyProtocol::Wireguard(wg) => {
-                                    let h: wg::Handler = wg.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "onion")]
-                                OutboundProxyProtocol::Tor(tor) => {
-                                    let h: tor::Handler = tor.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "tuic")]
-                                OutboundProxyProtocol::Tuic(tuic) => {
-                                    let h: tuic::Handler = tuic.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "shadowquic")]
-                                OutboundProxyProtocol::ShadowQuic(sq) => {
-                                    let h: crate::proxy::shadowquic::Handler =
-                                        sq.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "tailscale")]
-                                OutboundProxyProtocol::Tailscale(tscfg) => {
-                                    let h: tailscale::Handler = tscfg.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                            })
-                            .collect::<Result<Vec<_>, crate::Error>>();
-                        match proxies {
-                            Ok(proxies) => Ok(proxies),
+                let proxies = scheme.proxies.ok_or_else(|| {
+                    Error::InvalidConfig(format!("{n}: proxies is empty"))
+                })?;
+                let policy = SafePaths::current();
+                let listed = !proxies.is_empty();
+                let mut usable = false;
+                let mut error = None;
+                let handlers: Vec<_> = proxies
+                    .into_iter()
+                    .filter_map(|x| match OutboundProxyProtocol::try_from(x) {
+                        #[cfg(feature = "plugin")]
+                        Ok(OutboundProxyProtocol::Plugin(p))
+                            if !plugins.contains(&p.plugin) =>
+                        {
+                            warn!(
+                                provider = n.as_str(),
+                                "skipping proxy {} with unknown type `{}`",
+                                p.name,
+                                p.plugin
+                            );
+                            None
+                        }
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            warn!(
+                                provider = n.as_str(),
+                                "skipping proxy due to parse error: {e}"
+                            );
+                            None
+                        }
+                    })
+                    .map(|mut x| {
+                        let name = x.name().to_owned();
+                        let build = || {
+                            if let Some(root) = policy {
+                                root.outbound(&mut x)?;
+                            }
+                            #[cfg(feature = "naive")]
+                            if let OutboundProxyProtocol::Naive(config) = &x {
+                                config.validate_provider_options()?;
+                            }
+                            x.into_handler(cwd.as_deref(), &plugins)
+                        };
+                        match build() {
+                            Ok(handler) => {
+                                usable = true;
+                                handler
+                            }
+                            // Without it, a group that selected this proxy
+                            // would use another member, such as DIRECT.
                             Err(e) => {
                                 warn!(
                                     provider = n.as_str(),
-                                    "proxy provider failed to construct handler: \
-                                     {e}"
+                                    "proxy {name} rejects all traffic: {e}"
                                 );
-                                Err(e.into())
+                                error = Some(e);
+                                Arc::new(reject::Handler::new(&name))
                             }
                         }
-                    }
-                    _ => Err(Error::InvalidConfig(format!("{n}: proxies is empty"))
-                        .into()),
+                    })
+                    .collect();
+                // Keep the previous proxies if none of the new ones work.
+                if !usable && listed {
+                    return Err(error
+                        .unwrap_or_else(|| {
+                            Error::InvalidConfig(format!("{n}: no usable proxy"))
+                        })
+                        .into());
                 }
+                Ok(handlers)
             },
         );
 
-        let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater));
+        // Polling stops with the health check's token, i.e. also when a reload
+        // stops this configuration's ProxyHealth.
+        let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater))
+            .with_cancel_token(hc.cancel_token());
         Ok(Self { fetcher, hc, inner })
     }
 }
@@ -286,37 +222,12 @@ impl Provider for ProxySetProvider {
     }
 
     async fn initialize(&self) -> std::io::Result<()> {
-        let ele = self.fetcher.initial().await.map_err(map_io_error)?;
-        debug!("{} initialized with {} proxies", self.name(), ele.len());
-        if let Some(updater) = self.fetcher.on_update.as_ref() {
-            updater(ele).await;
-        }
-        // Auto-watch local file providers. Best-effort: watcher setup can fail
-        // (inotify limits, unsupported filesystems), so log and keep serving
-        // the loaded proxies instead of failing init. No-op for
-        // non-file vehicles.
-        if let Err(e) = self.fetcher.start_watch().await {
-            warn!(
-                "proxy provider '{}': live file watching unavailable, falling back \
-                 to interval polling: {}",
-                self.name(),
-                e
-            );
-        }
-        Ok(())
+        self.fetcher.start().await.map_err(map_io_error)
     }
 
     async fn update(&self) -> std::io::Result<()> {
-        let (ele, same) = self.fetcher.update().await.map_err(map_io_error)?;
-        debug!(
-            "{} updated with {} proxies, same? {}",
-            self.name(),
-            ele.len(),
-            same
-        );
-        if !same && let Some(updater) = self.fetcher.on_update.as_ref() {
-            updater(ele).await;
-        }
+        let changed = self.fetcher.update().await.map_err(map_io_error)?;
+        debug!("{} updated, changed? {}", self.name(), changed);
         Ok(())
     }
 
@@ -342,11 +253,7 @@ impl Provider for ProxySetProvider {
 #[async_trait]
 impl ProxyProvider for ProxySetProvider {
     async fn proxies(&self) -> Vec<AnyOutboundHandler> {
-        self.inner.read().await.proxies.to_vec()
-    }
-
-    async fn proxies_arc(&self) -> Arc<[AnyOutboundHandler]> {
-        self.inner.read().await.proxies.clone()
+        self.inner.read().await.clone()
     }
 
     async fn touch(&self) {
@@ -364,6 +271,7 @@ impl ProxyProvider for ProxySetProvider {
 
 #[cfg(test)]
 mod tests {
+    use crate::proxy::OutboundType;
     use std::{sync::Arc, time::Duration};
 
     use tokio::time::sleep;
@@ -371,7 +279,7 @@ mod tests {
     use crate::app::{
         dns::MockClashResolver,
         remote_content_manager::{
-            ProxyManager,
+            ProxyHealth,
             healthcheck::HealthCheck,
             providers::{
                 MockProviderVehicle, Provider, ProviderVehicleType,
@@ -381,6 +289,137 @@ mod tests {
             },
         },
     };
+
+    #[cfg(feature = "naive")]
+    #[tokio::test]
+    async fn naive_provider_rejects_local_paths_and_accepts_inline_ca() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("provider.yaml");
+        let pem = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+            .unwrap()
+            .cert
+            .pem();
+        std::fs::write(dir.path().join("ca.pem"), &pem).unwrap();
+        let payload = |field: &str, value: &str| {
+            let mut proxy = json!({
+                "type": "naive", "name": "test", "server": "localhost",
+                "port": 443, "username": "user", "password": "test"
+            });
+            proxy[field] = json!(value);
+            serde_json::to_vec(&json!({ "proxies": [proxy] })).unwrap()
+        };
+
+        let cached = payload("ca-cert", &pem);
+        std::fs::write(&cache, &cached).unwrap();
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle
+            .expect_path()
+            .return_const(cache.to_str().unwrap().to_owned());
+        vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+        for (field, value) in [
+            ("cronet-lib-path", "custom-library"),
+            ("ca-cert", "ca.pem"),
+            ("ca-cert", "-----BEGIN CERTIFICATE-----"),
+        ] {
+            let content = payload(field, value);
+            vehicle
+                .expect_read()
+                .once()
+                .return_once(move || Ok(content));
+        }
+        let hc = HealthCheck::new(
+            vec![],
+            "http://localhost".into(),
+            0,
+            true,
+            ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
+        );
+        let provider = ProxySetProvider::new(
+            "test".into(),
+            Duration::ZERO,
+            Arc::new(vehicle),
+            hc,
+            None,
+            Some(dir.path().into()),
+            Default::default(),
+        )
+        .unwrap();
+
+        let proxies = provider.fetcher.initial().await.unwrap();
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0].name(), "test");
+        for message in ["cronet-lib-path", "inline PEM", "ca-cert"] {
+            let error = provider.update().await.unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(std::fs::read(&cache).unwrap(), cached);
+        }
+    }
+
+    /// WebSocket without its options cannot be built.
+    #[tokio::test]
+    async fn an_invalid_proxy_rejects_and_keeps_the_valid_ones() -> anyhow::Result<()>
+    {
+        let good = "{name: good, type: socks5, server: a.test, port: 1}";
+        let bad = "{name: bad, type: trojan, server: a.test, port: 1, password: p, \
+                   network: ws}";
+        let dir = tempfile::tempdir()?;
+        let unreadable = "{name: unreadable, type: trojan}";
+        for (proxies, expected) in [
+            (
+                format!("[{bad}, {good}]"),
+                Some(vec![("bad".to_owned(), true), ("good".to_owned(), false)]),
+            ),
+            (format!("[{bad}]"), None),
+            (format!("[{unreadable}]"), None),
+            ("[]".to_owned(), Some(vec![])),
+            (
+                format!("[&base {good}, {{name: merged, port: 2, <<: *base}}]"),
+                Some(vec![
+                    ("good".to_owned(), false),
+                    ("merged".to_owned(), false),
+                ]),
+            ),
+        ] {
+            let file = dir.path().join("provider.yaml");
+            std::fs::write(&file, format!("proxies: {proxies}"))?;
+            let mut vehicle = MockProviderVehicle::new();
+            vehicle
+                .expect_path()
+                .return_const(file.to_string_lossy().into_owned());
+            vehicle.expect_typ().return_const(ProviderVehicleType::File);
+            let content = std::fs::read(&file)?;
+            vehicle.expect_read().returning(move || Ok(content.clone()));
+            let hc = HealthCheck::new(
+                vec![],
+                "http://localhost".into(),
+                0,
+                true,
+                ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
+            );
+            let provider = ProxySetProvider::new(
+                "test".into(),
+                Duration::ZERO,
+                Arc::new(vehicle),
+                hc,
+                None,
+                None,
+                Default::default(),
+            )?;
+            let loaded = provider.fetcher.initial().await.ok().map(|proxies| {
+                proxies
+                    .iter()
+                    .map(|p| {
+                        let rejects = matches!(p.proto(), OutboundType::Reject);
+                        (p.name().to_owned(), rejects)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(loaded, expected);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_proxy_set_provider() {
@@ -409,7 +448,7 @@ proxies:
 
         let mock_resolver = MockClashResolver::new();
 
-        let latency_manager = ProxyManager::new(Arc::new(mock_resolver), None);
+        let latency_manager = ProxyHealth::for_test(Arc::new(mock_resolver));
         let hc = HealthCheck::new(
             vec![],
             "http://www.google.com".to_owned(),
@@ -424,6 +463,8 @@ proxies:
             vehicle,
             hc,
             None,
+            None,
+            Default::default(),
         )
         .unwrap();
 

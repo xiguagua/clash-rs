@@ -1,62 +1,65 @@
 use std::{io, sync::Arc};
 
 use async_trait::async_trait;
-use futures::stream::{self, StreamExt};
 use tracing::debug;
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
-    },
+    app::dns::ThreadSafeDNSResolver,
     common::errors::new_io_error,
     proxy::{
-        AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
-        OutboundHandler, OutboundType,
-        group::GroupProxyAPIResponse,
+        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, OutboundHandler, OutboundType,
+        group::{Group, GroupProxyAPIResponse},
         utils::{
-            DirectConnector, ProxyConnector, RemoteConnector,
-            provider_helper::get_proxies_from_providers,
+            ProxyConnector, RemoteConnector, provider_helper::any_provider_empty,
         },
     },
     session::Session,
 };
 
-#[derive(Default)]
-pub struct HandlerOptions {
-    pub common_opts: HandlerCommonOptions,
-    pub name: String,
-}
-
 pub struct Handler {
-    opts: HandlerOptions,
-    providers: Vec<ArcProxyProvider>,
+    group: Group,
 }
 
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Relay")
-            .field("name", &self.opts.name)
+            .field("name", &self.group.name)
             .finish()
     }
 }
 
 impl Handler {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(
-        opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
-    ) -> AnyOutboundHandler {
-        Arc::new(Self { opts, providers })
+    pub fn new(group: Group) -> AnyOutboundHandler {
+        Arc::new(Self { group })
     }
 
     async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, touch).await
+        // Never shorten the chain because a provider has not loaded yet.
+        if any_provider_empty(&self.group.providers).await {
+            return vec![];
+        }
+        self.group.proxies(touch).await
+    }
+
+    /// The last proxy of the chain, and the connector that reaches it through
+    /// the others. A single proxy needs no connector.
+    async fn last_hop(
+        &self,
+        sess: &Session,
+    ) -> io::Result<(AnyOutboundHandler, Option<Box<dyn RemoteConnector>>)> {
+        let mut proxies = self.get_proxies(true).await;
+        let last = proxies
+            .pop()
+            .ok_or_else(|| new_io_error("no proxy available"))?;
+        let mut connector: Option<Box<dyn RemoteConnector>> = None;
+        for proxy in proxies {
+            debug!("relay `{}` via proxy `{}`", self.name(), proxy.name());
+            connector = Some(Box::new(ProxyConnector::new(proxy, connector, sess)));
+        }
+        debug!("relay `{}` via proxy `{}`", self.name(), last.name());
+        Ok((last, connector))
     }
 }
 
@@ -65,7 +68,7 @@ impl DialWithConnector for Handler {}
 #[async_trait]
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
-        self.opts.name.as_str()
+        &self.group.name
     }
 
     fn proto(&self) -> OutboundType {
@@ -73,106 +76,86 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        for proxy in self.get_proxies(false).await {
-            match proxy.support_connector().await {
-                ConnectorType::All => return true,
-                ConnectorType::None | ConnectorType::Tcp => (),
+        let proxies = self.get_proxies(false).await;
+        // From the last hop back. Most protocols carry UDP inside a TCP stream,
+        // so the hops before them only have to carry TCP.
+        let mut datagrams = true;
+        for (hop, proxy) in proxies.iter().enumerate().rev() {
+            let mut active = proxy.clone();
+            while let Some(group) = active.try_as_group_handler() {
+                match group.get_active_proxy().await {
+                    Some(next) => active = next,
+                    // Load balancing may pick any member.
+                    None => {
+                        let members = group.get_proxies().await;
+                        if members.is_empty() {
+                            return false;
+                        }
+                        for member in members.iter().filter(|_| hop > 0) {
+                            if matches!(
+                                member.support_connector().await,
+                                ConnectorType::None
+                            ) {
+                                return false;
+                            }
+                        }
+                        break;
+                    }
+                }
             }
-            if !proxy.support_udp().await {
+            let connects = match active.support_connector().await {
+                // The first hop connects on its own.
+                _ if hop == 0 => true,
+                ConnectorType::None => false,
+                _ => match proxy.support_connector().await {
+                    ConnectorType::All => true,
+                    ConnectorType::Tcp => !datagrams,
+                    ConnectorType::None => false,
+                },
+            };
+            if !connects || (datagrams && !proxy.support_udp().await) {
                 return false;
             }
+            datagrams &= matches!(
+                active.proto(),
+                OutboundType::Direct
+                    | OutboundType::Shadowsocks
+                    | OutboundType::Socks5
+            );
         }
-        true
+        !proxies.is_empty()
     }
 
     async fn connect_stream(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
-        let proxies: Vec<AnyOutboundHandler> =
-            stream::iter(self.get_proxies(true).await).collect().await;
-
-        match proxies.len() {
-            0 => Err(new_io_error("no proxy available")),
-            1 => {
-                let proxy = proxies[0].clone();
-                debug!("tcp relay `{}` via proxy `{}`", self.name(), proxy.name());
-                proxy.connect_stream(sess, resolver).await
-            }
-            _ => {
-                let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(DirectConnector::new());
-                let (proxies, last) = proxies.split_at(proxies.len() - 1);
-                for proxy in proxies {
-                    debug!(
-                        "tcp relay `{}` via proxy `{}`",
-                        self.name(),
-                        proxy.name()
-                    );
-                    connector =
-                        Box::new(ProxyConnector::new(proxy.clone(), connector));
-                }
-
-                debug!("relay `{}` via proxy `{}`", self.name(), last[0].name());
-                let s = last[0]
-                    .connect_stream_with_connector(
-                        sess,
-                        resolver,
-                        connector.as_ref(),
-                    )
-                    .await?;
-
-                let chained = InstrumentedStreamWrapper::new(s);
-                chained.append_to_chain(self.name()).await;
-                Ok(Box::new(chained))
-            }
-        }
+    ) -> io::Result<ConnectedStream> {
+        let (last, connector) = self.last_hop(sess).await?;
+        let Some(connector) = connector else {
+            let stream = last.connect_stream(sess, resolver).await?;
+            return Ok(stream.through(self.name()));
+        };
+        Ok(last
+            .connect_stream_with_connector(sess, resolver, connector.as_ref())
+            .await?
+            .through(self.name()))
     }
 
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
-        let proxies: Vec<AnyOutboundHandler> =
-            stream::iter(self.get_proxies(true).await).collect().await;
-
-        match proxies.len() {
-            0 => Err(new_io_error("no proxy available")),
-            1 => {
-                let proxy = proxies[0].clone();
-                debug!("udp relay `{}` via proxy `{}`", self.name(), proxy.name());
-                proxy.connect_datagram(sess, resolver).await
-            }
-            _ => {
-                let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(DirectConnector::new());
-                let (proxies, last) = proxies.split_at(proxies.len() - 1);
-                for proxy in proxies {
-                    debug!(
-                        "udp relay `{}` via proxy `{}`",
-                        self.name(),
-                        proxy.name()
-                    );
-                    connector =
-                        Box::new(ProxyConnector::new(proxy.clone(), connector));
-                }
-
-                debug!("relay `{}` via proxy `{}`", self.name(), last[0].name());
-                let d = last[0]
-                    .connect_datagram_with_connector(
-                        sess,
-                        resolver,
-                        connector.as_ref(),
-                    )
-                    .await?;
-
-                let chained = InstrumentedDatagramWrapper::new(d);
-                chained.append_to_chain(self.name()).await;
-                Ok(Box::new(chained))
-            }
-        }
+    ) -> io::Result<ConnectedDatagram> {
+        let (last, connector) = self.last_hop(sess).await?;
+        let Some(connector) = connector else {
+            let datagram = last.connect_datagram(sess, resolver).await?;
+            return Ok(datagram.through(self.name()));
+        };
+        Ok(last
+            .connect_datagram_with_connector(sess, resolver, connector.as_ref())
+            .await?
+            .through(self.name()))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -186,6 +169,10 @@ impl OutboundHandler for Handler {
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
+    fn group(&self) -> &Group {
+        &self.group
+    }
+
     async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
         Handler::get_proxies(self, false).await
     }
@@ -193,13 +180,133 @@ impl GroupProxyAPIResponse for Handler {
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
         None
     }
+}
 
-    fn get_latency_test_url(&self) -> Option<String> {
-        self.opts.common_opts.url.clone()
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use crate::{
+        config::internal::proxy::{
+            OutboundHysteria2, OutboundSocks5, OutboundTrojan,
+        },
+        proxy::{
+            mocks::MockDummyProxyProvider,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        },
+    };
+
+    #[tokio::test]
+    async fn udp_support_depends_on_the_hops_that_carry_datagrams()
+    -> anyhow::Result<()> {
+        use crate::{
+            app::remote_content_manager::ProxyHealth,
+            proxy::{direct, group::loadbalance, hysteria2, socks, trojan},
+        };
+
+        fn hop(name: &str) -> anyhow::Result<AnyOutboundHandler> {
+            let options =
+                format!("name: {name}, server: a.test, port: 1, udp: true");
+            Ok(match name {
+                "direct" => Arc::new(direct::Handler::new("direct")),
+                "socks" => {
+                    let config: OutboundSocks5 =
+                        serde_yaml::from_str(&format!("{{{options}}}"))?;
+                    Arc::new(socks::outbound::Handler::try_from(config)?)
+                }
+                "trojan" => {
+                    let config: OutboundTrojan = serde_yaml::from_str(&format!(
+                        "{{{options}, password: p}}"
+                    ))?;
+                    Arc::new(trojan::Handler::try_from(config)?)
+                }
+                "hysteria2" => {
+                    let config: OutboundHysteria2 = serde_yaml::from_str(&format!(
+                        "{{{options}, password: p, skip-cert-verify: true}}"
+                    ))?;
+                    Arc::new(hysteria2::Handler::try_from(config)?)
+                }
+                "balance" | "balance hysteria2" => {
+                    let members = name
+                        .split(' ')
+                        .skip(1)
+                        .map(hop)
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let mut provider = MockDummyProxyProvider::new();
+                    provider.expect_proxies().returning(move || members.clone());
+                    Arc::new(loadbalance::Handler::new(
+                        Group {
+                            name: name.into(),
+                            providers: vec![Arc::new(provider)],
+                            ..Default::default()
+                        },
+                        Default::default(),
+                        ProxyHealth::for_test(Arc::new(NoopResolver)),
+                    ))
+                }
+                _ => Arc::new(NoopOutboundHandler { name: name.into() }),
+            })
+        }
+        for (hops, expected) in [
+            (vec![], false),
+            (vec!["direct"], true),
+            (vec!["no-udp"], false),
+            // Trojan only dials TCP through the hop before it, SOCKS5 and
+            // DIRECT also send datagrams through it.
+            (vec!["direct", "trojan"], true),
+            (vec!["direct", "socks"], true),
+            (vec!["trojan", "direct"], true),
+            (vec!["no-udp", "direct"], false),
+            (vec!["no-udp", "direct", "trojan"], true),
+            (vec!["no-udp", "trojan"], true),
+            (vec!["no-udp", "socks"], false),
+            (vec!["trojan", "socks"], true),
+            (vec!["trojan", "no-udp"], false),
+            // Hysteria2 can't connect through another hop, but works first.
+            (vec!["hysteria2", "socks"], true),
+            (vec!["socks", "hysteria2"], false),
+            (vec!["hysteria2"], true),
+            (vec!["balance", "trojan"], false),
+            (vec!["balance hysteria2", "trojan"], true),
+            (vec!["direct", "balance hysteria2", "trojan"], false),
+        ] {
+            let proxies = hops
+                .iter()
+                .map(|name| hop(name))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut provider = MockDummyProxyProvider::new();
+            provider.expect_proxies().returning(move || proxies.clone());
+            let relay = Handler::new(Group {
+                providers: vec![Arc::new(provider)],
+                ..Default::default()
+            });
+            assert_eq!(relay.support_udp().await, expected, "{hops:?}");
+        }
+        Ok(())
     }
 
-    fn icon(&self) -> Option<String> {
-        self.opts.common_opts.icon.clone()
+    /// With one hop's provider still empty, the remaining hops must not be
+    /// used on their own.
+    #[tokio::test]
+    async fn unloaded_provider_does_not_shorten_the_chain() {
+        let mut loaded = MockDummyProxyProvider::new();
+        loaded.expect_touch().returning(|| ());
+        loaded
+            .expect_proxies()
+            .returning(|| vec![Arc::new(NoopOutboundHandler { name: "a".into() })]);
+        let mut empty = MockDummyProxyProvider::new();
+        empty.expect_touch().returning(|| ());
+        empty.expect_proxies().returning(Vec::new);
+
+        let handler = Handler::new(Group {
+            providers: vec![Arc::new(loaded), Arc::new(empty)],
+            ..Default::default()
+        });
+        let error = handler
+            .connect_stream(&Session::default(), Arc::new(NoopResolver))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "no proxy available");
     }
 }
 
@@ -270,7 +377,10 @@ mod tests {
             .expect_proxies()
             .returning(move || vec![ss_handler.clone()]);
 
-        let handler = Handler::new(Default::default(), vec![Arc::new(provider)]);
+        let handler = Handler::new(Group {
+            providers: vec![Arc::new(provider)],
+            ..Default::default()
+        });
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 
@@ -306,7 +416,10 @@ mod tests {
             .expect_proxies()
             .returning(move || vec![ss_handler.clone(), ss_handler.clone()]);
 
-        let handler = Handler::new(Default::default(), vec![Arc::new(provider)]);
+        let handler = Handler::new(Group {
+            providers: vec![Arc::new(provider)],
+            ..Default::default()
+        });
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 }

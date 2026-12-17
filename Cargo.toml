@@ -12,11 +12,11 @@ members = [
 
 
 [workspace.package]
-version = "0.10.10"
-repository = "https://github.com/Watfaq/clash-rs.git"
+version = "0.13.0"
+repository = "https://github.com/oxi-proxy/clash-rs.git"
 edition = "2024"
-authors = ["https://github.com/Watfaq/clash-rs/graphs/contributors"]
-homepage = "https://github.com/watfaq/clash-rs"
+authors = ["https://github.com/oxi-proxy/clash-rs/graphs/contributors"]
+homepage = "https://github.com/oxi-proxy/clash-rs"
 
 [profile.release]
 opt-level = "z"
@@ -39,12 +39,15 @@ codegen-units = 256
 
 [workspace.lints.rust]
 warnings = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docker_test)', 'cfg(throughput_test)', 'cfg(tokio_unstable)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docker_test)', 'cfg(tokio_unstable)'] }
 
 [workspace.lints.clippy]
 redundant_clone = "deny"
 needless_collect = "deny"
 
 [patch.crates-io]
-rustls = { git = "https://github.com/Watfaq/rustls.git", branch = "watfaq/0.23.45" }
-tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "watfaq/0.26.4" }
+rustls = { git = "https://github.com/oxi-proxy/rustls.git", branch = "watfaq/0.23.46" }
+tokio-rustls = { git = "https://github.com/oxi-proxy/tokio-rustls.git", branch = "watfaq/0.26.4" }
+# Until https://github.com/yaml/libyaml-rs/pull/1 is released.
+libyaml-rs = { git = "https://github.com/oxi-proxy/libyaml-rs.git", branch = "flow-plain-scalar-colon" }
+

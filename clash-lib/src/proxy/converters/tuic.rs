@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tuic_core::quinn::VarInt;
+use wind_quinn::VarInt;
 
 use crate::{
     config::internal::proxy::OutboundTuic,
@@ -37,7 +37,6 @@ impl TryFrom<&OutboundTuic> for Handler {
             server: s.common_opts.server.to_owned(),
             common_opts: HandlerCommonOptions {
                 connector: s.common_opts.connect_via.clone(),
-                ..Default::default()
             },
             port: s.common_opts.port,
             uuid: s.uuid.to_owned(),

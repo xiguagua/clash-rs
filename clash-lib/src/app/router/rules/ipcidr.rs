@@ -39,8 +39,14 @@ impl RuleMatcher for IpCidr {
         self.target.as_str()
     }
 
+    fn matches_source(&self) -> bool {
+        self.match_src
+    }
+
     fn should_resolve_ip(&self) -> bool {
-        !self.no_resolve
+        // SRC-IP-CIDR matches the source address and never needs the
+        // destination resolved
+        !self.match_src && !self.no_resolve
     }
 
     fn payload(&self) -> String {

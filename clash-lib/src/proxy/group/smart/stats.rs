@@ -1,23 +1,14 @@
 //! Statistics and preference tracking for smart proxy group
 //!
 //! This module provides comprehensive statistics tracking and site preference
-//! management, leveraging session traffic stats from the existing
-//! infrastructure.
+//! management.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    time::{Duration, Instant},
-};
-
-use crate::{
-    app::remote_content_manager::TrafficStats, common::utils::current_timestamp_secs,
-};
+use crate::common::utils::current_timestamp_secs;
 use serde::{Deserialize, Serialize};
 
 /// Unified site statistics and preference tracking
 ///
-/// Combines performance metrics and site preference functionality,
-/// utilizing traffic statistics from session data when available.
+/// Combines performance metrics and site preference functionality.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SiteStats {
     /// History of connection delays (milliseconds) - Public for bincode
@@ -53,8 +44,6 @@ impl SiteStats {
     }
 
     /// Add a new connection result with optional session data
-    ///
-    /// Enhanced to utilize traffic statistics from session when available
     pub fn add_result(&mut self, delay: f64, success: bool) {
         // Update delay history (only for successful connections)
         if success {
@@ -160,201 +149,6 @@ impl Default for SiteStats {
     }
 }
 
-/// Traffic statistics collector for real-time monitoring
-///
-/// Tracks traffic patterns, throughput, and connection characteristics
-/// to support traffic-aware proxy selection decisions.
-pub struct TrafficStatsCollector {
-    /// Connection start time for duration calculation
-    connection_start: HashMap<String, Instant>,
-    /// Accumulated bytes per session (uploaded, downloaded)
-    session_bytes: HashMap<String, (u64, u64)>,
-    /// Request frequency tracking
-    request_counts: HashMap<String, VecDeque<Instant>>,
-    /// Throughput samples for bandwidth analysis
-    throughput_samples: HashMap<String, VecDeque<(Instant, f64)>>,
-}
-
-impl TrafficStatsCollector {
-    /// Create a new traffic statistics collector
-    ///
-    /// # Returns
-    /// New TrafficStatsCollector instance
-    pub fn new() -> Self {
-        Self {
-            connection_start: HashMap::new(),
-            session_bytes: HashMap::new(),
-            request_counts: HashMap::new(),
-            throughput_samples: HashMap::new(),
-        }
-    }
-
-    /// Start tracking a new session
-    ///
-    /// Initializes tracking data structures for a new connection session.
-    /// Only initializes on first encounter — re-entering an existing session
-    /// (e.g. during adaptive retry) preserves accumulated data.
-    ///
-    /// # Arguments
-    /// * `session_id` - Unique identifier for the session
-    pub fn start_session(&mut self, session_id: &str) {
-        if self.connection_start.contains_key(session_id) {
-            return; // Already tracking this session, preserve existing data
-        }
-        self.connection_start
-            .insert(session_id.to_string(), Instant::now());
-        self.session_bytes.insert(session_id.to_string(), (0, 0));
-        self.request_counts
-            .insert(session_id.to_string(), VecDeque::new());
-        self.throughput_samples
-            .insert(session_id.to_string(), VecDeque::new());
-    }
-
-    /// Record data transfer for a session
-    ///
-    /// Updates byte counters and calculates current throughput.
-    ///
-    /// # Arguments
-    /// * `session_id` - Session identifier
-    /// * `uploaded` - Bytes uploaded in this transfer
-    /// * `downloaded` - Bytes downloaded in this transfer
-    #[allow(dead_code)]
-    pub fn record_transfer(
-        &mut self,
-        session_id: &str,
-        uploaded: u64,
-        downloaded: u64,
-    ) {
-        if let Some((up, down)) = self.session_bytes.get_mut(session_id) {
-            *up += uploaded;
-            *down += downloaded;
-
-            // Calculate and record current throughput
-            if let Some(start_time) = self.connection_start.get(session_id) {
-                let elapsed = start_time.elapsed().as_secs_f64();
-                if elapsed > 0.0 {
-                    let current_throughput =
-                        (uploaded + downloaded) as f64 / elapsed;
-                    if let Some(samples) =
-                        self.throughput_samples.get_mut(session_id)
-                    {
-                        samples.push_back((Instant::now(), current_throughput));
-                        // Keep only last 10 samples
-                        if samples.len() > 10 {
-                            samples.pop_front();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Record a request event for frequency calculation
-    ///
-    /// Tracks individual requests to calculate request frequency patterns.
-    ///
-    /// # Arguments
-    /// * `session_id` - Session identifier
-    pub fn record_request(&mut self, session_id: &str) {
-        if let Some(requests) = self.request_counts.get_mut(session_id) {
-            requests.push_back(Instant::now());
-            // Keep only requests from last 60 seconds
-            let cutoff = Instant::now() - Duration::from_secs(60);
-            while let Some(&front_time) = requests.front() {
-                if front_time < cutoff {
-                    requests.pop_front();
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Generate traffic statistics for a session
-    ///
-    /// Compiles comprehensive traffic statistics including throughput,
-    /// request frequency, and traffic characteristics.
-    ///
-    /// # Arguments
-    /// * `session_id` - Session identifier
-    ///
-    /// # Returns
-    /// `Some(TrafficStats)` if session exists, `None` otherwise
-    pub fn get_stats(&self, session_id: &str) -> Option<TrafficStats> {
-        let start_time = self.connection_start.get(session_id)?;
-        let (uploaded, downloaded) = self.session_bytes.get(session_id)?;
-        let connection_duration = start_time.elapsed();
-
-        // Calculate average throughput
-        let total_bytes = uploaded + downloaded;
-        let average_throughput = if connection_duration.as_secs_f64() > 0.0 {
-            total_bytes as f64 / connection_duration.as_secs_f64()
-        } else {
-            0.0
-        };
-
-        // Calculate peak throughput
-        let peak_throughput = self
-            .throughput_samples
-            .get(session_id)
-            .map(|samples| {
-                samples
-                    .iter()
-                    .map(|(_, throughput)| *throughput)
-                    .fold(0.0, f64::max)
-            })
-            .unwrap_or(0.0);
-
-        // Calculate request frequency (requests per second)
-        let request_frequency = self
-            .request_counts
-            .get(session_id)
-            .map(|requests| requests.len() as f64 / 60.0) // requests per minute -> per second
-            .unwrap_or(0.0);
-
-        // Determine if traffic is bidirectional
-        let is_bidirectional = if total_bytes > 0 {
-            let upload_ratio = *uploaded as f64 / total_bytes as f64;
-            upload_ratio > 0.1 && upload_ratio < 0.9 // Neither extremely upload nor download heavy
-        } else {
-            false
-        };
-
-        Some(TrafficStats {
-            bytes_uploaded: *uploaded,
-            bytes_downloaded: *downloaded,
-            connection_duration,
-            average_throughput,
-            peak_throughput,
-            request_frequency,
-            is_bidirectional,
-        })
-    }
-
-    /// Clean up old sessions to prevent memory leaks
-    ///
-    /// Removes session data older than 5 minutes to prevent
-    /// unbounded memory growth.
-    pub fn cleanup_old_sessions(&mut self) {
-        let cutoff = Instant::now() - Duration::from_secs(300); // 5 minutes
-
-        self.connection_start
-            .retain(|_, start_time| *start_time > cutoff);
-        self.session_bytes
-            .retain(|session_id, _| self.connection_start.contains_key(session_id));
-        self.request_counts
-            .retain(|session_id, _| self.connection_start.contains_key(session_id));
-        self.throughput_samples
-            .retain(|session_id, _| self.connection_start.contains_key(session_id));
-    }
-}
-
-impl Default for TrafficStatsCollector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,21 +193,5 @@ mod tests {
         stats.add_result(100.0, true); // low delay
 
         assert_eq!(stats.get_trend(), 1); // Improving
-    }
-
-    #[test]
-    fn test_traffic_collector() {
-        let mut collector = TrafficStatsCollector::new();
-
-        collector.start_session("test-session");
-        collector.record_transfer("test-session", 1000, 2000);
-        collector.record_request("test-session");
-
-        let stats = collector.get_stats("test-session");
-        assert!(stats.is_some());
-
-        let stats = stats.unwrap();
-        assert_eq!(stats.bytes_uploaded, 1000);
-        assert_eq!(stats.bytes_downloaded, 2000);
     }
 }

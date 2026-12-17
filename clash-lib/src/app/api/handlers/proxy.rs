@@ -13,7 +13,7 @@ use axum::{
     routing::get,
 };
 
-use http::{HeaderMap, StatusCode, header};
+use http::{StatusCode, header};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -92,7 +92,7 @@ async fn find_proxy_by_name(
     }
 }
 
-async fn get_proxy(
+pub(super) async fn get_proxy(
     Extension(outbound_manager): Extension<ThreadSafeOutboundManager>,
     Extension(proxy): Extension<AnyOutboundHandler>,
 ) -> impl IntoResponse {
@@ -148,42 +148,49 @@ async fn get_proxy_delay(
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(q): Query<DelayRequest>,
 ) -> impl IntoResponse {
+    if proxy.try_as_group_handler().is_none() {
+        return test_delay(&outbound_manager, proxy, &q).await;
+    }
     let timeout = Duration::from_millis(q.timeout.into());
     let name = proxy.name().to_owned();
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONNECTION, "close".parse().unwrap());
+    let result = group_url_test(&outbound_manager, proxy, &q.url, timeout).await;
+    delay_response(&name, result)
+}
 
-    let (actual, overall) = if proxy.try_as_group_handler().is_some() {
-        match group_url_test(&outbound_manager, proxy, &q.url, timeout).await {
-            Ok(latency) => latency,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    headers,
-                    format!("get delay for {name} failed with error: {err}"),
-                )
-                    .into_response();
-            }
-        }
-    } else {
-        let result = outbound_manager
-            .url_test(&vec![proxy], &q.url, timeout, true)
-            .await;
-        match result.first().expect("there must be at least one proxy") {
-            Ok(latency) => *latency,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    headers,
-                    format!("get delay for {name} failed with error: {err}"),
-                )
-                    .into_response();
-            }
-        }
-    };
+/// Tests one proxy against the requested URL. A group is tested as a whole.
+pub(super) async fn test_delay(
+    outbound_manager: &ThreadSafeOutboundManager,
+    proxy: AnyOutboundHandler,
+    q: &DelayRequest,
+) -> Response {
+    let timeout = Duration::from_millis(q.timeout.into());
+    let name = proxy.name().to_owned();
+    let result = outbound_manager
+        .url_test(&vec![proxy], &q.url, timeout, true)
+        .await
+        .pop()
+        .unwrap_or_else(|| Err(std::io::Error::other("no result")));
+    delay_response(&name, result)
+}
 
-    let mut r = HashMap::new();
-    r.insert("delay".to_owned(), actual.as_millis());
-    r.insert("overall".to_owned(), overall.as_millis());
-    (headers, axum::response::Json(r)).into_response()
+fn delay_response(
+    name: &str,
+    result: std::io::Result<(Duration, Duration)>,
+) -> Response {
+    let headers = [(header::CONNECTION, "close")];
+    match result {
+        Ok((actual, overall)) => {
+            let delays = HashMap::from([
+                ("delay", actual.as_millis()),
+                ("overall", overall.as_millis()),
+            ]);
+            (headers, Json(delays)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            headers,
+            format!("get delay for {name} failed with error: {err}"),
+        )
+            .into_response(),
+    }
 }

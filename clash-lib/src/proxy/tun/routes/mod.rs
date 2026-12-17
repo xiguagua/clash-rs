@@ -1,32 +1,19 @@
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows::add_route;
-#[cfg(windows)]
-pub use windows::maybe_routes_clean_up;
+//! TUN routes. Each platform module provides the same functions:
+//!
+//! - `add_route`: send one destination range to the TUN;
+//! - `maybe_routes_clean_up`: undo what the TUN set up.
+//!
+//! Linux and FreeBSD also provide `setup_policy_routing`, which sends all
+//! traffic to the TUN while our own still reaches the network.
 
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-use macos::add_route;
-#[cfg(target_os = "macos")]
-pub use macos::maybe_routes_clean_up;
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux::add_route;
-#[cfg(target_os = "linux")]
-pub use linux::maybe_routes_clean_up;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
-#[cfg(target_os = "freebsd")]
-use freebsd::add_route;
-#[cfg(target_os = "freebsd")]
-pub use freebsd::ensure_tun_device;
-#[cfg(target_os = "freebsd")]
-pub use freebsd::maybe_routes_clean_up;
-
+#[cfg(any(target_os = "freebsd", test))]
+mod freebsd_route_msg;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(not(any(
     windows,
     target_os = "macos",
@@ -34,20 +21,29 @@ pub use freebsd::maybe_routes_clean_up;
     target_os = "freebsd"
 )))]
 mod other;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "freebsd")]
+use self::freebsd as platform;
+#[cfg(target_os = "linux")]
+use self::linux as platform;
+#[cfg(target_os = "macos")]
+use self::macos as platform;
 #[cfg(not(any(
     windows,
     target_os = "macos",
     target_os = "linux",
     target_os = "freebsd"
 )))]
-use other::add_route;
-#[cfg(not(any(
-    windows,
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "freebsd"
-)))]
-pub use other::maybe_routes_clean_up;
+use self::other as platform;
+#[cfg(windows)]
+use self::windows as platform;
+
+#[cfg(target_os = "freebsd")]
+pub use freebsd::{destroy_tun_device, ensure_tun_device};
+use platform::add_route;
+pub use platform::maybe_routes_clean_up;
 
 use tracing::warn;
 
@@ -55,106 +51,259 @@ use crate::config::internal::config::TunConfig;
 
 use crate::app::net::get_interface_by_name;
 
+fn tun_interface(
+    tun_name: &str,
+) -> std::io::Result<crate::app::net::OutboundInterface> {
+    get_interface_by_name(tun_name).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("tun interface {} not found", tun_name),
+        )
+    })
+}
+
+/// Windows: an adapter that already existed keeps its own DNS settings, so a
+/// profile that manages them has to configure it without touching routes.
+#[cfg(windows)]
+pub(super) fn configure_existing_dns(
+    cfg: &TunConfig,
+    name: &str,
+) -> std::io::Result<()> {
+    if cfg.dns_mode.is_some() {
+        let iface = tun_interface(name)?;
+        if windows::existing_dns_is_reachable(cfg, |ip| {
+            windows::routes_to_interface(ip, iface.index)
+        }) {
+            windows::configure_dns(cfg, &iface)?;
+        } else {
+            warn!(
+                "keeping DNS on existing TUN {name}: configured DNS servers are \
+                 not routed through the adapter"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Routes that send all traffic to the TUN while leaving the system's
+/// default route in place: the two halves of each family.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "freebsd"))))]
+fn all_traffic_routes(v6: bool) -> Vec<ipnet::IpNet> {
+    let mut routes = vec!["0.0.0.0/1", "128.0.0.0/1"];
+    if v6 {
+        routes.extend(["::/1", "8000::/1"]);
+    }
+    routes.into_iter().map(|r| r.parse().unwrap()).collect()
+}
+
+/// `routes` without 0.0.0.0/8 and ::/8, except the NAT64 prefixes (RFC 6052,
+/// RFC 8215) in ::/8. macOS finds the default route for sockets bound to an
+/// interface by looking up the unspecified address, which must not lead to
+/// the TUN.
+#[cfg(any(test, target_os = "macos"))]
+fn spare_unspecified(routes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
+    use ipnet::IpNet;
+
+    fn subtract(net: IpNet, hole: &IpNet, out: &mut Vec<IpNet>) {
+        if hole.contains(&net) {
+            return;
+        }
+        if !net.contains(hole) {
+            out.push(net);
+            return;
+        }
+        for subnet in net.subnets(net.prefix_len() + 1).unwrap() {
+            subtract(subnet, hole, out);
+        }
+    }
+
+    let holes: [IpNet; 2] = ["0.0.0.0/8".parse().unwrap(), "::/8".parse().unwrap()];
+    let mut spared = routes.to_vec();
+    for hole in &holes {
+        let mut out = Vec::new();
+        for net in spared {
+            subtract(net, hole, &mut out);
+        }
+        spared = out;
+    }
+    for nat64 in ["64:ff9b::/96", "64:ff9b:1::/48"] {
+        let nat64: IpNet = nat64.parse().unwrap();
+        if routes.iter().any(|r| r.contains(&nat64)) {
+            spared.push(nat64);
+        }
+    }
+    spared
+}
+
+/// Linux and FreeBSD send all traffic to the TUN by policy routing, keeping
+/// our own traffic out with a socket mark or a separate FIB.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn add_routes(
+    cfg: &TunConfig,
+    tun_iface: &crate::app::net::OutboundInterface,
+) -> std::io::Result<()> {
+    if cfg.route_all {
+        return platform::setup_policy_routing(cfg, tun_iface);
+    }
+    #[cfg(target_os = "freebsd")]
+    freebsd::check_route_table(cfg)?;
+    for r in &distinct(cfg.routes.clone()) {
+        add_route(tun_iface, r)?;
+    }
+    // FreeBSD has no socket marks: our own DIRECT traffic to the listed
+    // destinations must take the bypass FIB.
+    #[cfg(target_os = "freebsd")]
+    freebsd::setup_partial_fib(cfg, tun_iface)?;
+    Ok(())
+}
+
+/// Elsewhere all traffic goes through the two halves of each family, which
+/// leaves the system's default route in place. The TUN may not list its IPv6
+/// address yet, so the configuration decides.
+///
+/// macOS spares the unspecified address: sockets bound to the outbound
+/// interface with nothing scoped to it fall back to the default route, which
+/// XNU finds by looking that address up.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn add_routes(
+    cfg: &TunConfig,
+    tun_iface: &crate::app::net::OutboundInterface,
+) -> std::io::Result<()> {
+    let routes = if cfg.route_all {
+        all_traffic_routes(cfg.gateway_v6.is_some())
+    } else {
+        cfg.routes.clone()
+    };
+    #[cfg(target_os = "macos")]
+    let routes = spare_unspecified(&routes);
+    for r in &distinct(routes) {
+        add_route(tun_iface, r)?;
+    }
+    Ok(())
+}
+
+/// `routes` without repeats: adding a route twice fails.
+fn distinct(mut routes: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
+    routes.sort();
+    routes.dedup();
+    routes
+}
+
 #[allow(dead_code)]
 pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> {
-    if cfg.route_all || !cfg.routes.is_empty() {
-        #[cfg(target_os = "linux")]
-        linux::check_ip_command_installed()?;
-
-        let tun_iface = get_interface_by_name(tun_name).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("tun interface {} not found", tun_name),
-            )
-        })?;
+    if cfg.route_all
+        || !cfg.routes.is_empty()
+        || (cfg!(windows) && cfg.dns_mode.is_some())
+    {
+        let tun_iface = tun_interface(tun_name)?;
 
         if cfg.route_all {
             warn!(
                 "route_all is enabled, all traffic will be routed through the tun \
                  interface"
             );
-
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-            {
-                use ipnet::IpNet;
-
-                use std::net::Ipv4Addr;
-
-                let mut default_routes = vec![
-                    IpNet::new(std::net::IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1)
-                        .unwrap(),
-                    IpNet::new(std::net::IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1)
-                        .unwrap(),
-                ];
-
-                if tun_iface.addr_v6.is_some() {
-                    // Add default IPv6 route
-                    default_routes.append(&mut vec![
-                        IpNet::new(
-                            std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-                                0, 0, 0, 0, 0, 0, 0, 0,
-                            )),
-                            1,
-                        )
-                        .unwrap(),
-                        IpNet::new(
-                            std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-                                0x8000, 0, 0, 0, 0, 0, 0, 0,
-                            )),
-                            1,
-                        )
-                        .unwrap(),
-                    ]);
-                }
-
-                for r in default_routes {
-                    add_route(&tun_iface, &r)?;
-                }
-
-                #[cfg(target_os = "windows")]
-                {
-                    // Set DNS server or DNS hijack won't work
-                    // We can't set name server to clash DNS listener address
-                    // because it may not be on standard port 53
-                    // Windows only support DNS server on port 53
-                    if cfg.dns_hijack {
-                        warn!(
-                            "DNS hijack is enabled, setting fake DNS servers for \
-                             the tun interface"
-                        );
-                        let name_server = vec!["1.1.1.1".parse().unwrap()];
-                        let _ = windows::set_dns_v4(&tun_iface, &name_server)
-                            .map_err(|e| {
-                                tracing::error!("failed to set dns due to:{}", e)
-                            });
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    macos::maybe_add_default_route()?;
-                }
-            }
-            #[cfg(target_os = "linux")]
-            {
-                linux::setup_policy_routing(cfg, &tun_iface)?;
-            }
-            #[cfg(target_os = "freebsd")]
-            {
-                freebsd::setup_policy_routing(cfg, &tun_iface)?;
-            }
-        } else {
-            for r in &cfg.routes {
-                add_route(&tun_iface, r)?;
-            }
-            // Even in partial mode we must push the clash process onto the
-            // bypass FIB so its own DIRECT outbounds don't loop back into the
-            // tun for the per-listed destinations (FreeBSD has no fwmark).
-            #[cfg(target_os = "freebsd")]
-            {
-                freebsd::setup_partial_fib(cfg, &tun_iface)?;
-            }
         }
+        add_routes(cfg, &tun_iface)?;
+
+        #[cfg(windows)]
+        windows::configure_dns(cfg, &tun_iface)?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::{all_traffic_routes, distinct, spare_unspecified};
+
+    fn covered(routes: &[ipnet::IpNet], ip: &str) -> bool {
+        let ip: IpAddr = ip.parse().unwrap();
+        routes.iter().any(|r| r.contains(&ip))
+    }
+
+    #[test]
+    fn repeated_routes_are_added_once() {
+        let routes: Vec<ipnet::IpNet> = ["10.0.0.0/8", "192.0.2.0/24", "10.0.0.0/8"]
+            .map(|r| r.parse().unwrap())
+            .to_vec();
+        assert_eq!(distinct(routes).len(), 2);
+    }
+
+    #[test]
+    fn halves_cover_everything() {
+        let routes = all_traffic_routes(true);
+        assert_eq!(routes.len(), 4);
+        for ip in ["0.0.0.0", "127.0.0.1", "255.255.255.255", "::", "ffff::1"] {
+            assert!(covered(&routes, ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn sparing_the_unspecified_address_covers_the_rest() {
+        let routes = spare_unspecified(&all_traffic_routes(true));
+        assert_eq!(routes.len(), 18);
+        for ip in ["0.0.0.0", "0.255.255.255", "::", "::1", "::ffff:1.2.3.4"] {
+            assert!(!covered(&routes, ip), "{ip}");
+        }
+        for ip in [
+            "1.0.0.0",
+            "1.1.1.1",
+            "127.0.0.1",
+            "223.5.5.5",
+            "255.255.255.255",
+            "100::",
+            "2001:db8::1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::1",
+            "fe80::1",
+            "ffff::1",
+        ] {
+            assert!(covered(&routes, ip), "{ip}");
+        }
+        // Without gaps: the IPv4 ranges add up to all but 0.0.0.0/8.
+        let v4: u64 = routes
+            .iter()
+            .filter(|r| matches!(r, ipnet::IpNet::V4(_)))
+            .map(|r| 1u64 << (32 - r.prefix_len()))
+            .sum();
+        assert_eq!(v4, (1u64 << 32) - (1u64 << 24));
+        assert!(
+            spare_unspecified(&all_traffic_routes(false))
+                .iter()
+                .all(|r| r.addr().is_ipv4())
+        );
+    }
+
+    #[test]
+    fn partial_routes_spare_the_unspecified_address_too() {
+        let routes: Vec<ipnet::IpNet> = [
+            "0.0.0.0/5",
+            "0.0.0.0/8",
+            "0.1.0.0/16",
+            "192.168.0.0/16",
+            "::/3",
+        ]
+        .map(|r| r.parse().unwrap())
+        .to_vec();
+        let spared = spare_unspecified(&routes);
+        for ip in ["0.0.0.0", "0.1.2.3", "::"] {
+            assert!(!covered(&spared, ip), "{ip}");
+        }
+        for ip in [
+            "1.2.3.4",
+            "7.255.255.255",
+            "192.168.1.1",
+            "1000::1",
+            "64:ff9b::1",
+        ] {
+            assert!(covered(&spared, ip), "{ip}");
+        }
+        // Routes clear of both ranges stay as they are.
+        assert!(spared.contains(&"192.168.0.0/16".parse().unwrap()));
+        // NAT64 only where a route covered it.
+        let v4_only = spare_unspecified(&routes[..4]);
+        assert!(!covered(&v4_only, "64:ff9b::1"));
+    }
 }

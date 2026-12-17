@@ -2,14 +2,9 @@ use std::sync::Arc;
 
 use axum::{Json, extract::State, response::IntoResponse};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::app::api::AppState;
-
-#[derive(Deserialize)]
-pub struct GetMemoryQuery {
-    pub interval: Option<u64>,
-}
+use crate::app::{api::AppState, dispatcher::StatisticsManager};
 
 #[derive(Serialize)]
 pub struct GetMemoryResponse {
@@ -17,11 +12,15 @@ pub struct GetMemoryResponse {
     pub oslimit: usize,
 }
 
+impl GetMemoryResponse {
+    pub fn new(mgr: &StatisticsManager) -> Self {
+        Self {
+            inuse: mgr.memory_usage(),
+            oslimit: usize::try_from(mgr.memory_limit()).unwrap_or(usize::MAX),
+        }
+    }
+}
+
 pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mgr = state.statistics_manager();
-    let snapshot = GetMemoryResponse {
-        inuse: mgr.memory_usage(),
-        oslimit: usize::try_from(mgr.memory_limit()).unwrap_or(usize::MAX),
-    };
-    Json(snapshot).into_response()
+    Json(GetMemoryResponse::new(&state.statistics_manager()))
 }

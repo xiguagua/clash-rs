@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use rand::{RngExt, distr::Distribution};
 use std::{io, ptr::copy_nonoverlapping, sync::Arc};
-use stream::{ProxyTlsStream, VerifiedStream};
+use stream::{HandshakeCodec, verified_stream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use utils::Hmac;
@@ -12,7 +12,11 @@ mod utils;
 
 use super::Transport;
 use crate::{
-    common::{errors::map_io_error, tls::GLOBAL_ROOT_STORE},
+    common::{
+        errors::map_io_error,
+        io::chunked::{ChunkedReads, ChunkedStream},
+        tls::GLOBAL_ROOT_STORE,
+    },
     proxy::AnyStream,
 };
 use prelude::*;
@@ -36,7 +40,10 @@ impl Client {
         &self,
         stream: AnyStream,
     ) -> std::io::Result<AnyStream> {
-        let proxy_stream = ProxyTlsStream::new(stream, &self.password);
+        let proxy_stream = ChunkedReads(ChunkedStream::new(
+            stream,
+            HandshakeCodec::new(&self.password),
+        ));
 
         // handshake
         let hamc_handshake = Hmac::new(&self.password, (&[], &[]));
@@ -55,11 +62,10 @@ impl Client {
             .await?;
 
         // check if is authorized
-        let authorized = tls.get_mut().0.authorized();
-        let maybe_server_random_and_hamc = tls
-            .get_mut()
-            .0
-            .state()
+        let codec = tls.get_mut().0.0.codec();
+        let authorized = codec.authorized;
+        let maybe_server_random_and_hamc = codec
+            .certs
             .as_ref()
             .map(|s| (s.server_random, s.hmac.to_owned()));
 
@@ -71,7 +77,7 @@ impl Client {
                  supported, perform fake request"
             );
 
-            tls.get_mut().0.fake_request = true;
+            tls.get_mut().0.0.set_passthrough();
             fake_request(tls).await?;
 
             return Err(io::Error::other(
@@ -96,12 +102,9 @@ impl Client {
             Hmac::new(&self.password, (&server_random, "S".as_bytes()));
 
         // now the shadow tls stream is connected, we can use it to send data
-        let verified_stream = VerifiedStream::new(
-            tls.into_inner().0.raw,
-            hmac_client,
-            hmac_server,
-            Some(hmac_nop),
-        );
+        let (raw, leftover) = tls.into_inner().0.0.into_parts();
+        let verified_stream =
+            verified_stream(raw, leftover, hmac_client, hmac_server, Some(hmac_nop));
 
         Ok(Box::new(verified_stream))
     }

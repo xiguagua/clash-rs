@@ -4,7 +4,7 @@
 # It is NOT a working configuration — many values are examples/placeholders.
 # See the other config files in this directory for real working examples.
 #
-# clash-rs repository: https://github.com/watfaq/clash-rs
+# clash-rs repository: https://github.com/oxi-proxy/clash-rs
 
 # ── Inbound Ports ─────────────────────────────────────────────────────────────
 # Simple port bindings for the most common inbound types.
@@ -16,6 +16,8 @@ mixed-port: 7892        # Combined HTTP + SOCKS5 port
 
 # redir-port: 7893      # Linux transparent proxy — redirect mode (requires root)
 # tproxy-port: 7894     # Linux transparent proxy — tproxy mode (requires root)
+                        # As a LAN gateway it needs allow-lan: true; with
+                        # allow-lan off only this host's own traffic is accepted.
 
 # HTTP and SOCKS5 inbound authentication (applies to port/socks-port/mixed-port)
 # authentication:
@@ -29,7 +31,7 @@ allow-lan: false        # Accept connections from other LAN hosts
 #   "*" or "0.0.0.0"   — all IPv4 interfaces
 #   "::"               — all IPv6 interfaces
 #   "127.0.0.1"        — loopback only (default)
-# Setting a non-loopback address automatically enables allow-lan.
+# Other hosts also need allow-lan: true.
 bind-address: "127.0.0.1"
 
 # ── Run Mode ──────────────────────────────────────────────────────────────────
@@ -43,7 +45,12 @@ mode: rule
 log-level: info
 
 # ── IPv6 ──────────────────────────────────────────────────────────────────────
-ipv6: false             # When false, AAAA DNS queries return empty answers
+ipv6: false             # Enable IPv6 globally
+
+# TCP keepalive on new inbound and outbound sockets. Defaults to disabled on
+# Android and iOS and enabled elsewhere. Uncomment to enable on mobile.
+# This does not change TUN stack timers or protocol-specific heartbeats.
+# disable-keep-alive: false
 
 # ── External Controller (REST API) ────────────────────────────────────────────
 external-controller: 127.0.0.1:9090
@@ -62,12 +69,16 @@ external-ui: public
 # API authentication secret (strongly recommended when not on 127.0.0.1)
 # secret: "change-me"
 
-# CORS allowed origins for the REST API
-# cors-allow-origins:
-#   - "https://my-dashboard.example.com"
+# CORS policy for the REST API
+# external-controller-cors:
+#   allow-origins:
+#     - "https://my-dashboard.example.com"
+#   allow-private-network: true
 
 # ── Outbound Interface ────────────────────────────────────────────────────────
-# Bind outbound connections to a specific network interface (not yet implemented)
+# With TUN enabled, select the outbound interface by name or local IP address.
+# Omit for automatic selection. interface-name is an alias for interface.
+# On FreeBSD, omit this setting so TUN uses the system's default route.
 # interface: en0
 
 # fwmark for outbound packets on Linux — use in iptables to avoid routing loops
@@ -81,7 +92,11 @@ asn-mmdb: Country-asn.mmdb   # ASN database (optional)
 # asn-mmdb-download-url: "https://github.com/Loyalsoldier/geoip/releases/download/.../Country-asn.mmdb"
 
 geosite: geosite.dat    # GeoSite database for GEOSITE rules (optional)
-# geosite-download-url: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/.../geosite.dat"
+# Initial downloads and updates try these mirrors in order for the latest
+# GeoSite database. A single URL is also accepted.
+# geosite-download-url:
+#   - "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat"
+#   - "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 
 # ── Profile ───────────────────────────────────────────────────────────────────
 profile:
@@ -104,7 +119,7 @@ experimental:
 dns:
   enable: true
 
-  ipv6: false             # When false, AAAA queries return empty results
+  ipv6: false             # Enable IPv6 in the DNS resolver
 
   # DNS listen address — simple UDP-only form:
   #   listen: 127.0.0.1:53
@@ -134,8 +149,13 @@ dns:
   #   redir-host — return a loopback IP; deprecated, prefer fake-ip
   enhanced-mode: fake-ip
 
-  # CIDR for the fake-IP pool (must not overlap with real routes)
+  # Choose pools that do not overlap real routes. With IPv6 DNS enabled,
+  # uncomment the second range to return synthetic AAAA records as well.
   fake-ip-range: 198.18.0.1/16
+  # fake-ip-range6: fdfe:dcba:9876::1/64
+  # An empty range gives mapped domains an empty answer for that family.
+  # For IPv6-only fake IPs, set fake-ip-range to "", configure fake-ip-range6,
+  # and enable both ipv6 and dns.ipv6.
 
   # Domains that bypass fake-IP — always resolved to their real IPs
   fake-ip-filter:
@@ -181,7 +201,8 @@ dns:
     - tls://8.8.8.8:853
     - https://8.8.4.4/dns-query
 
-  # Controls when the fallback answer is preferred over the primary answer
+  # Controls when the fallback answer is preferred over the primary answer.
+  # Only applies to A and AAAA queries; see nameserver-policy for other types.
   fallback-filter:
     geoip: true           # Prefer fallback when IP's country != geoip-code
     geoip-code: CN
@@ -190,6 +211,16 @@ dns:
     domain:               # Always use fallback for these domains
       - "+.google.com"
       - "+.facebook.com"
+    # Alternatively, `rules` replaces all of the fields above. The target is
+    # nameserver or fallback, the first match applies and MATCH must be last.
+    # RULE-SET takes a domain or ipcidr rule provider, shared with routing.
+    # A domain rule only queries its target; list domain rules first.
+    # rules:
+    #   - DOMAIN-SUFFIX,google.com,fallback
+    #   - IP-CIDR,240.0.0.0/4,fallback
+    #   - RULE-SET,private_ip,nameserver
+    #   - RULE-SET,cn_ip,nameserver      # or GEOIP,CN,nameserver
+    #   - MATCH,fallback
 
   # Route specific domain lookups to specific nameservers.
   # Same fragment parameters (proxy=, interface=) apply to values here too.
@@ -221,7 +252,10 @@ tun:
   gateway: "198.18.0.1/24"         # TUN IPv4 address and prefix
   gateway-v6: "fd00:fac::1/64"     # TUN IPv6 address (enables IPv6 in TUN)
 
+  auto-route: false                 # Use the native route-all and routes settings
   route-all: true                   # Install a default route through the TUN
+  # auto-redirect: false             # Enabling this with an active TUN is unsupported on Linux.
+  # exclude-interface: [eth0]        # Accepted on Windows for shared profiles. Has no effect on Windows routes.
 
   # Additional static routes through the TUN (used when route-all is false)
   routes:
@@ -234,8 +268,13 @@ tun:
   route-table: 2468                 # Policy routing table (Linux only)
 
   # Intercept DNS queries and redirect them to the Clash DNS server.
-  # true = hijack all DNS, false = no hijack
-  # List form = hijack only specific addresses:
+  # With DNS enabled, shared TUN profiles default to any:53 (TCP and UDP).
+  # With DNS disabled, shared profiles forward queries through the TUN.
+  # On Windows, dns-mode sets adapter DNS: '' selects automatically, native
+  # and hijack use addresses inside the TUN subnet, and disabled clears DNS.
+  # dns-mode: ''
+  # true hijacks UDP/53, false disables hijacking.
+  # A list matches TCP and UDP DNS destinations, including any:<port>.
   dns-hijack: true
   # dns-hijack:
   #   - 1.1.1.1:53
@@ -249,7 +288,7 @@ listeners:
     type: http
     listen: 127.0.0.1
     port: 7890
-    # allow-lan: false              # Accept connections beyond loopback (overrides global allow-lan)
+    # allow-lan: false              # Accept connections from other hosts (overrides global allow-lan)
     # fw-mark: 0                    # fwmark for accepted packets on Linux (CAP_NET_ADMIN)
 
   - name: socks-in                  # SOCKS5 proxy
@@ -270,6 +309,7 @@ listeners:
   #   listen: 0.0.0.0
   #   port: 7893
   #   udp: true
+  #   allow-lan: true               # LAN gateway: allow-lan applies to tproxy too
 
   # Linux redir (requires CAP_NET_ADMIN):
   # - name: redir-in
@@ -289,6 +329,7 @@ listeners:
     type: shadowsocks
     listen: 0.0.0.0
     port: 8388
+    allow-lan: true                 # servers need it to accept remote clients
     cipher: 2022-blake3-aes-256-gcm
     password: "base64-encoded-32-byte-key-here="
     udp: true
@@ -308,6 +349,7 @@ listeners:
     type: anytls
     listen: 0.0.0.0
     port: 8443
+    allow-lan: true                 # servers need it to accept remote clients
     udp: true
     password: "your-password-here"          # single-user shorthand
     # certificate: /path/to/cert.pem        # or "-----BEGIN CERTIFICATE-----\n…"
@@ -728,6 +770,7 @@ proxy-groups:
       - vmess-tcp
       - DIRECT
     url: "http://www.gstatic.com/generate_204"
+    interval: 300                   # seconds between latency tests (0 = off)
     lazy: true
     max-retries: 3                  # max connection retries before marking failed
     site-stickiness: 0.8            # 0.0-1.0; higher = same proxy per site more often
@@ -806,8 +849,9 @@ rules:
 
   # ── Network / process rules ──────────────────────────────────────────────────
   - NETWORK,UDP,Manual                           # TCP or UDP
-  - PROCESS-NAME,curl,DIRECT                     # process name (requires TUN on most OSes)
-  - PROCESS-PATH,/usr/bin/curl,DIRECT            # full process path
+  - PROCESS-NAME,curl,DIRECT                     # exact local process name (e.g. curl.exe on Windows)
+  # Replace legacy PROCESS-PATH name fragments with a full path or use PROCESS-NAME.
+  - PROCESS-PATH,/usr/bin/curl,DIRECT            # full executable path (exact match)
 
   # ── Rule-set rules ───────────────────────────────────────────────────────────
   - RULE-SET,local-domain-rules,DIRECT           # apply a rule-provider

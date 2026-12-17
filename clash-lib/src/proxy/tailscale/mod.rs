@@ -1,26 +1,26 @@
 mod datagram;
 
-use datagram::TailscaleDatagramOutbound;
-
 use std::{
-    collections::HashMap, fmt::Debug, io, net::IpAddr, path::PathBuf, sync::Arc,
+    collections::HashMap,
+    fmt::Debug,
+    io,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
 use tailscale::config::{BadFormatBehavior, load_key_file};
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     common::errors::map_io_error,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::{Session, SocksAddr},
 };
 
@@ -31,6 +31,57 @@ use super::{
 
 const TAILSCALE_CLIENT_NAME: &str = "clash-rs";
 const TAILSCALE_STATE_FILE_NAME: &str = "tailscale_state.json";
+/// Upper bound on waiting for the first netmap when looking up a peer name.
+const PEER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Resolve `host` against the tailnet's peers, standing in for MagicDNS.
+///
+/// tailscale-rs has no MagicDNS resolver at 100.100.100.100, and the regular
+/// DNS resolver doesn't know tailnet names, so peer hostnames (`nas`) and
+/// FQDNs (`nas.tailnet.ts.net`) are looked up in the netmap instead. Other
+/// names are skipped, since the lookup waits for the first netmap. Returns
+/// `None` for names that aren't tailnet peers, so the caller can fall back to
+/// the regular resolver.
+pub(crate) async fn resolve_peer(
+    device: &::tailscale::Device,
+    host: &str,
+) -> Option<IpAddr> {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if !is_tailnet_name(&name) {
+        return None;
+    }
+    match tokio::time::timeout(PEER_LOOKUP_TIMEOUT, device.peer_by_name(&name)).await
+    {
+        Ok(Ok(Some(node))) => {
+            let v4 = node.tailnet_address.ipv4.addr();
+            let v6 = node.tailnet_address.ipv6.addr();
+            if !v4.is_unspecified() {
+                Some(IpAddr::V4(v4))
+            } else if !v6.is_unspecified() {
+                Some(IpAddr::V6(v6))
+            } else {
+                None
+            }
+        }
+        Ok(Ok(None)) => None,
+        Ok(Err(e)) => {
+            tracing::warn!("tailscale peer lookup for {name} failed: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("tailscale peer lookup for {name} timed out");
+            None
+        }
+    }
+}
+
+/// Whether a normalized (lowercase, no trailing dot) name can be a tailnet
+/// peer: a bare hostname or a MagicDNS FQDN under `.ts.net`.
+fn is_tailnet_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(':')
+        && (!name.contains('.') || name.ends_with(".ts.net"))
+}
 
 #[derive(Clone)]
 pub struct HandlerOptions {
@@ -45,7 +96,31 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
-    device: Mutex<Option<Arc<::tailscale::Device>>>,
+    device: OnceCell<Arc<::tailscale::Device>>,
+    /// Runtime state for the API.
+    status: Arc<StatusState>,
+}
+
+/// What the API reports about the device.
+#[derive(Default)]
+struct StatusState {
+    /// Set while `get_device` creates the device.
+    starting: AtomicBool,
+    /// Why the last attempt to create the device failed.
+    last_error: std::sync::Mutex<Option<String>>,
+    /// The last answer from the device, refreshed in the background.
+    cached: std::sync::Mutex<Option<serde_json::Value>>,
+    /// The in-flight refresh, aborted when the handler is dropped (e.g. a
+    /// config reload) so a probe still waiting on an unreachable control
+    /// server doesn't keep the old device alive.
+    probe: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    /// When the last refresh started; refreshes are at most `REFRESH_INTERVAL`
+    /// apart however often the API is polled.
+    last_refresh: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Whether a background refresh is in flight. At most one is: the
+    /// tailscale-rs queries wait for the control server and keep a reply slot
+    /// until it answers, so they are never abandoned on a timeout.
+    refreshing: AtomicBool,
 }
 
 impl Debug for Handler {
@@ -60,7 +135,8 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            device: Mutex::new(None),
+            device: OnceCell::new(),
+            status: Arc::default(),
         }
     }
 
@@ -72,11 +148,29 @@ impl Handler {
     /// held in memory only; the device will register a fresh node on every
     /// startup unless `ephemeral: true` is also set.
     async fn get_device(&self) -> io::Result<Arc<::tailscale::Device>> {
-        let mut guard = self.device.lock().await;
-        if let Some(device) = guard.as_ref() {
-            return Ok(Arc::clone(device));
-        }
+        // Cleared once the device or the error is visible, so a reader never
+        // sees "not starting" without it, and also if this future is dropped.
+        let mut starting = None;
+        self.device
+            .get_or_try_init(|| async {
+                let flag = ClearOnDrop::set(&self.status.starting);
+                match self.create_device().await {
+                    Ok(device) => {
+                        starting = Some(flag);
+                        Ok(device)
+                    }
+                    Err(e) => {
+                        *self.status.last_error.lock().unwrap() =
+                            Some(redact_urls(&e.to_string()));
+                        Err(e)
+                    }
+                }
+            })
+            .await
+            .cloned()
+    }
 
+    async fn create_device(&self) -> io::Result<Arc<::tailscale::Device>> {
         let key_state = if self.opts.ephemeral {
             Default::default()
         } else if let Some(state_dir) = self.opts.state_dir.as_ref() {
@@ -106,6 +200,9 @@ impl Handler {
 
         let mut config = ::tailscale::Config {
             key_state,
+            // Ephemeral nodes are automatically removed from the tailnet
+            // when the device disconnects; mirror the outbound option.
+            ephemeral: self.opts.ephemeral,
             ..Default::default()
         };
         config.client_name = Some(
@@ -126,13 +223,13 @@ impl Handler {
         // tailscale-rs requires this env var as an acknowledgement that the
         // crate is experimental.  Set it on behalf of the user so they don't
         // need to configure it themselves.
-        // SAFETY: single-threaded point inside a Mutex-guarded lazy-init block;
+        // SAFETY: single-threaded point inside the OnceCell's lazy init;
         // no other thread is reading or writing this variable concurrently.
         unsafe {
             std::env::set_var("TS_RS_EXPERIMENT", "this_is_unstable_software");
         }
 
-        let device = Arc::new(
+        Ok(Arc::new(
             ::tailscale::Device::new(&config, self.opts.auth_key.clone())
                 .await
                 .map_err(|e| {
@@ -140,9 +237,15 @@ impl Handler {
                         "failed to initialize tailscale-rs device: {e}"
                     ))
                 })?,
-        );
-        *guard = Some(Arc::clone(&device));
-        Ok(device)
+        ))
+    }
+}
+
+impl Drop for Handler {
+    fn drop(&mut self) {
+        if let Some(probe) = self.status.probe.lock().unwrap().take() {
+            probe.abort();
+        }
     }
 }
 
@@ -166,16 +269,19 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
+        let device = self.get_device().await?;
         let remote_ip = match &sess.destination {
             SocksAddr::Ip(addr) => addr.ip(),
-            SocksAddr::Domain(host, _) => resolver
-                .resolve(host, false)
-                .await
-                .map_err(map_io_error)?
-                .ok_or_else(|| io::Error::other("no dns result"))?,
+            SocksAddr::Domain(host, _) => match resolve_peer(&device, host).await {
+                Some(ip) => ip,
+                None => resolver
+                    .resolve(host, false)
+                    .await
+                    .map_err(map_io_error)?
+                    .ok_or_else(|| io::Error::other("no dns result"))?,
+            },
         };
-        let device = self.get_device().await?;
         let s = device
             .tcp_connect((remote_ip, sess.destination.port()).into())
             .await
@@ -187,20 +293,18 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
-        let s = InstrumentedStreamWrapper::new(s);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(s), self.name()))
     }
 
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let device = self.get_device().await?;
         let local_ip: IpAddr = match &sess.destination {
-            // Strict: IP literal family must match — fail fast rather than binding
-            // wrong family
+            // Strict: IP literal family must match — fail fast rather than
+            // binding wrong family
             SocksAddr::Ip(addr) if addr.is_ipv6() => {
                 device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
                     io::Error::other(format!(
@@ -237,10 +341,8 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
-        let d = TailscaleDatagramOutbound::new(udp, resolver);
-        let d = InstrumentedDatagramWrapper::new(d);
-        d.append_to_chain(self.name()).await;
-        Ok(Box::new(d))
+        let d = datagram::new_datagram(udp, device, resolver);
+        Ok(Connected::new(Box::new(d), self.name()))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -280,8 +382,203 @@ impl PlainProxyAPIResponse for Handler {
             "auth-key-set".to_owned(),
             Box::new(self.opts.auth_key.is_some()) as _,
         );
+        // Cached runtime state: reading it never waits on the tailnet.
+        m.insert("status".to_owned(), Box::new(self.status()) as _);
         m
     }
+}
+
+impl Handler {
+    /// Runtime state for the API. Answers immediately and never starts the
+    /// device (that happens on the first connection):
+    /// - `idle`: not started yet, no connection has used this outbound;
+    /// - `starting`: the device is being created;
+    /// - `error`: creating it failed (`error` says why);
+    /// - `connecting`: created, but the control server hasn't answered yet;
+    /// - `needs-login`: the node isn't logged in: without a usable auth key it
+    ///   would need an interactive login (whose URL is not exposed, as whoever
+    ///   opens it adopts the node into their tailnet), or `reason:
+    ///   auth-key-rejected` when the control server refused the auth key;
+    /// - `running`: logged in, with the node's tailnet identity.
+    ///
+    /// The device's answer is cached and refreshed in the background, so
+    /// `/proxies` never waits on the tailnet.
+    fn status(&self) -> serde_json::Value {
+        // Read `starting` first: it is cleared after the device is published,
+        // so seeing it false guarantees the device (or error) is visible.
+        let starting = self.status.starting.load(Ordering::Acquire);
+        let Some(device) = self.device.get() else {
+            if starting {
+                return serde_json::json!({ "state": "starting" });
+            }
+            if let Some(error) = self.status.last_error.lock().unwrap().clone() {
+                return serde_json::json!({ "state": "error", "error": error });
+            }
+            return serde_json::json!({ "state": "idle" });
+        };
+
+        self.refresh(device.clone());
+        self.status
+            .cached
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({ "state": "connecting" }))
+    }
+}
+
+/// Clears an `AtomicBool` when dropped, so a flag set for the length of some
+/// work is cleared however the work ends (completion, error, cancellation or
+/// panic).
+struct ClearOnDrop<'a>(&'a AtomicBool);
+
+impl<'a> ClearOnDrop<'a> {
+    fn set(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Minimum time between status refreshes.
+const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Handler {
+    /// Starts a background refresh of the cached status, unless one is in
+    /// flight, the last one started under `REFRESH_INTERVAL` ago, or there is
+    /// no runtime to run it on.
+    fn refresh(&self, device: Arc<::tailscale::Device>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut last = self.status.last_refresh.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < REFRESH_INTERVAL) {
+                return;
+            }
+            if self.status.refreshing.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let state = Arc::clone(&self.status);
+        let task = runtime.spawn(async move {
+            // Cleared however the task ends, including when it is aborted.
+            let _refreshing = ClearOnDropArc(Arc::clone(&state));
+            let previous = state.cached.lock().unwrap().clone();
+            let status = probe(&device, previous.as_ref()).await;
+            // Log a failure once when it starts, not on every refresh.
+            if status["state"] == "error"
+                && previous.as_ref().map(|c| &c["state"]) != Some(&status["state"])
+            {
+                tracing::warn!("tailscale status: control server error");
+            }
+            *state.cached.lock().unwrap() = Some(status);
+        });
+        *self.status.probe.lock().unwrap() = Some(task.abort_handle());
+    }
+}
+
+/// Clears `StatusState::refreshing` when the refresh task ends.
+struct ClearOnDropArc(Arc<StatusState>);
+
+impl Drop for ClearOnDropArc {
+    fn drop(&mut self) {
+        self.0.refreshing.store(false, Ordering::Release);
+    }
+}
+
+/// Replaces URLs in an error message: tailscale-rs errors can carry the
+/// interactive login URL, which must not reach the API.
+fn redact_urls(message: &str) -> String {
+    static URL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"https?://\S+").unwrap());
+    URL.replace_all(message, "<url>").into_owned()
+}
+
+/// Asks the device for its login state and, once logged in, its node. Waits
+/// as long as the control server takes; the caller runs one at a time.
+async fn probe(
+    device: &::tailscale::Device,
+    previous: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    match device.is_authorized().await {
+        Ok(::tailscale::AuthState::Authorized) => match device.self_node().await {
+            Ok(node) => node_status(
+                &node.hostname,
+                node.tailnet.as_deref(),
+                node.tailnet_address.ipv4.addr(),
+                node.tailnet_address.ipv6.addr(),
+                node.node_key_expiry,
+                node.derp_region.map(|r| r.to_string()),
+            ),
+            // Keep the identity from the last answer rather than dropping it.
+            Err(e) => {
+                tracing::debug!("tailscale status: self node unavailable: {e}");
+                match previous {
+                    Some(p) if p["state"] == "running" => p.clone(),
+                    _ => serde_json::json!({ "state": "running" }),
+                }
+            }
+        },
+        Ok(::tailscale::AuthState::NotAuthorized(url)) => {
+            // Logged for the operator when the state starts (it is a
+            // credential, so not on every refresh); never returned by the API.
+            if previous.map(|p| &p["state"])
+                != Some(&serde_json::json!("needs-login"))
+            {
+                tracing::info!("tailscale: node needs login, visit {url}");
+            }
+            serde_json::json!({ "state": "needs-login" })
+        }
+        Err(::tailscale::Error::AuthKeyRejected) => serde_json::json!({
+            "state": "needs-login",
+            "reason": "auth-key-rejected",
+        }),
+        // Control-server errors can carry the login URL, so they are not
+        // returned; the refresh logs once that the control server failed.
+        Err(e) => {
+            tracing::debug!("tailscale status: control server error: {e}");
+            serde_json::json!({ "state": "error", "error": "control server error" })
+        }
+    }
+}
+
+/// The `running` status for a node. Unspecified addresses are left out, and so
+/// is a key expiry at or before the Unix epoch: the control server sends the
+/// zero time ("0001-01-01") for keys that never expire.
+fn node_status(
+    hostname: &str,
+    tailnet: Option<&str>,
+    ipv4: std::net::Ipv4Addr,
+    ipv6: std::net::Ipv6Addr,
+    key_expiry: Option<chrono::DateTime<chrono::Utc>>,
+    derp_region: Option<String>,
+) -> serde_json::Value {
+    let mut status = serde_json::Map::new();
+    status.insert("state".into(), "running".into());
+    status.insert("hostname".into(), hostname.into());
+    if let Some(tailnet) = tailnet {
+        status.insert("tailnet".into(), tailnet.into());
+    }
+    if !ipv4.is_unspecified() {
+        status.insert("ipv4".into(), ipv4.to_string().into());
+    }
+    if !ipv6.is_unspecified() {
+        status.insert("ipv6".into(), ipv6.to_string().into());
+    }
+    if let Some(expiry) = key_expiry.filter(|e| e.timestamp() > 0) {
+        status.insert("key-expiry".into(), expiry.to_rfc3339().into());
+    }
+    if let Some(region) = derp_region {
+        status.insert("derp-region".into(), region.into());
+    }
+    serde_json::Value::Object(status)
 }
 
 impl crate::proxy::ProxyStream for ::tailscale::netstack::TcpStream {}
@@ -321,6 +618,123 @@ mod tests {
         q.extend_from_slice(&1u16.to_be_bytes());
         q.extend_from_slice(&1u16.to_be_bytes());
         q
+    }
+
+    #[test]
+    fn tailnet_names_are_hostnames_or_ts_net() {
+        assert!(super::is_tailnet_name("nas"));
+        assert!(super::is_tailnet_name("nas.tail1234.ts.net"));
+        assert!(!super::is_tailnet_name("example.com"));
+        assert!(!super::is_tailnet_name("ts.net.example.com"));
+        assert!(!super::is_tailnet_name(""));
+        assert!(!super::is_tailnet_name("::1"));
+    }
+
+    fn handler() -> Handler {
+        Handler::new(HandlerOptions {
+            name: "ts".to_owned(),
+            state_dir: None,
+            auth_key: None,
+            hostname: None,
+            control_url: None,
+            client_name: None,
+            ephemeral: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn status_is_idle_before_the_device_starts() {
+        let h = handler();
+        // Reading the status must not start the device.
+        assert_eq!(h.status(), serde_json::json!({ "state": "idle" }));
+        assert!(h.device.get().is_none());
+
+        let map = h.as_map().await;
+        let status =
+            serde_json::to_value(map.get("status").unwrap().as_ref()).unwrap();
+        assert_eq!(status["state"], "idle");
+    }
+
+    #[tokio::test]
+    async fn status_is_starting_only_while_the_device_is_created() {
+        let h = handler();
+        h.status
+            .starting
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(h.status(), serde_json::json!({ "state": "starting" }));
+    }
+
+    #[test]
+    fn starting_flag_clears_when_creation_is_cancelled() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        {
+            let _starting = super::ClearOnDrop::set(&flag);
+            assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+            // Dropping the get_device future here, mid-creation, drops the
+            // guard.
+        }
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn error_messages_never_carry_urls() {
+        assert_eq!(
+            super::redact_urls(
+                "not authorized: visit https://login.tailscale.com/a/abc123 to log \
+                 in"
+            ),
+            "not authorized: visit <url> to log in"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_reports_why_the_device_failed_to_start() {
+        let h = handler();
+        *h.status.last_error.lock().unwrap() = Some("bad key file".to_owned());
+        assert_eq!(
+            h.status(),
+            serde_json::json!({ "state": "error", "error": "bad key file" })
+        );
+    }
+
+    #[test]
+    fn node_status_maps_identity_and_drops_zero_values() {
+        let expiry = chrono::DateTime::parse_from_rfc3339("2027-05-09T04:52:18Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let status = super::node_status(
+            "phone",
+            Some("tail1234.ts.net"),
+            "100.64.0.1".parse().unwrap(),
+            std::net::Ipv6Addr::UNSPECIFIED,
+            Some(expiry),
+            Some("12".to_owned()),
+        );
+        assert_eq!(
+            status,
+            serde_json::json!({
+                "state": "running",
+                "hostname": "phone",
+                "tailnet": "tail1234.ts.net",
+                "ipv4": "100.64.0.1",
+                "key-expiry": "2027-05-09T04:52:18+00:00",
+                "derp-region": "12",
+            })
+        );
+
+        // Keys that never expire come with the zero time.
+        let never = chrono::DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let status = super::node_status(
+            "phone",
+            None,
+            "100.64.0.1".parse().unwrap(),
+            std::net::Ipv6Addr::UNSPECIFIED,
+            Some(never),
+            None,
+        );
+        assert!(status.get("key-expiry").is_none());
     }
 
     #[tokio::test]
@@ -449,7 +863,7 @@ mod tests {
 
         assert!(n > 0, "expected non-empty tcp response over tailscale");
 
-        // UDP via TailscaleDatagramOutbound: exercise connect_datagram and the
+        // UDP via the tailscale datagram: exercise connect_datagram and the
         // Sink/Stream wrappers by sending a real DNS query to the homelab.
         let resolver =
             std::sync::Arc::new(crate::proxy::utils::test_utils::noop::NoopResolver);
@@ -463,7 +877,8 @@ mod tests {
         )
         .await
         .expect("timed out creating tailscale datagram outbound")
-        .expect("connect_datagram over tailscale failed");
+        .expect("connect_datagram over tailscale failed")
+        .io;
 
         let query = build_dns_query("login.tailscale.com", DNS_TEST_TXID);
         let pkt = UdpPacket {

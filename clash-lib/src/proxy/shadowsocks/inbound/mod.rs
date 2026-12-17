@@ -1,3 +1,4 @@
+use crate::common::socket_mark::SocketMark;
 mod datagram;
 
 use crate::{
@@ -5,12 +6,10 @@ use crate::{
     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
     config::internal::listener::InboundUser,
     proxy::{
+        datagram::PacketDatagram,
         inbound::InboundHandlerTrait,
-        shadowsocks::{inbound::datagram::InboundShadowsocksDatagram, map_cipher},
-        utils::{
-            ToCanonical, apply_tcp_options, new_udp_socket,
-            try_create_dualstack_tcplistener,
-        },
+        shadowsocks::{inbound::datagram::ShadowsocksInboundIo, map_cipher},
+        utils::{AllowLan, SourceFilter, TcpAcceptor, new_udp_socket},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -21,8 +20,11 @@ use shadowsocks::{
     context::Context,
     relay::{Address, tcprelay::proxy_stream::server::ProxyServerStream},
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tracing::{debug, info, warn};
+
+// Lenient: some clients send the header only with the first payload.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Shadowsocks-encrypted server stream, not a raw socket: inherits the `None`
 // capability default.
@@ -34,22 +36,20 @@ pub struct ShadowsocksInbound {
     password: String,
     udp: bool,
     cipher: String,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     #[allow(unused)]
     authenticator: ThreadSafeAuthenticator,
-    fw_mark: Option<u32>,
+    fw_mark: Option<SocketMark>,
     /// Watch receiver for the user list. The manager pushes updated user lists
     /// here without restarting the listener; TCP picks them up between accepts
     /// and UDP restarts its socket gracefully.
     users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
-
-    udp_closer: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<u8>>>>,
 }
 
 impl Drop for ShadowsocksInbound {
     fn drop(&mut self) {
-        warn!("Shadowsocks inbound listener on {} stopped", self.addr);
+        info!("Shadowsocks inbound listener on {} stopped", self.addr);
     }
 }
 
@@ -58,10 +58,10 @@ pub struct InboundOptions {
     pub password: String,
     pub udp: bool,
     pub cipher: String,
-    pub allow_lan: bool,
+    pub allow_lan: AllowLan,
     pub dispatcher: Arc<Dispatcher>,
     pub authenticator: ThreadSafeAuthenticator,
-    pub fw_mark: Option<u32>,
+    pub fw_mark: Option<SocketMark>,
     /// Watch receiver for the live user list. Pass the receiver half of a
     /// `tokio::sync::watch::channel(initial_users)` created by the caller.
     pub users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
@@ -79,7 +79,6 @@ impl ShadowsocksInbound {
             authenticator: opts.authenticator,
             fw_mark: opts.fw_mark,
             users_rx: opts.users_rx,
-            udp_closer: Default::default(),
         }
     }
 
@@ -134,10 +133,8 @@ impl InboundHandlerTrait for ShadowsocksInbound {
         let method = map_cipher(&self.cipher)?;
         let server_key_bytes: Arc<Vec<u8>> = Arc::new(config.key().to_vec());
 
-        let raw_listener = try_create_dualstack_tcplistener(self.addr)?;
-        // Extract once so the accept loop body never calls local_addr() with ?.
-        let local_addr = raw_listener.local_addr()?;
-        let local_ip = local_addr.ip();
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "shadowsocks")?;
 
         let mut users_rx = self.users_rx.clone();
         let mut user_manager =
@@ -145,28 +142,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
 
         loop {
             tokio::select! {
-                result = raw_listener.accept() => {
-                    let (stream, src_addr) = match result {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!("Failed to accept Shadowsocks TCP connection: {}", e);
-                            continue;
-                        }
-                    };
-
-                    let src_addr = src_addr.to_canonical();
-
-                    if !self.allow_lan
-                        && !local_ip.is_unspecified()
-                        && src_addr.ip() != local_ip
-                    {
-                        warn!(
-                            "Connection from {} is not allowed. Listening at {}",
-                            src_addr, local_addr
-                        );
-                        continue;
-                    }
-
+                (stream, src_addr) = acceptor.accept() => {
                     // Spawn immediately so the accept loop is never blocked by
                     // per-connection I/O (handshake). A stalling client
                     // only affects its own task.
@@ -186,9 +162,21 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                                 mgr.clone(),
                             );
 
-                        let Ok(target) = socket.handshake().await else {
-                            warn!("Failed to perform Shadowsocks handshake");
-                            return;
+                        let target = match tokio::time::timeout(
+                            HANDSHAKE_TIMEOUT,
+                            socket.handshake(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(target)) => target,
+                            Ok(Err(e)) => {
+                                warn!("Shadowsocks handshake from {src_addr} failed: {e}");
+                                return;
+                            }
+                            Err(_) => {
+                                debug!("Shadowsocks handshake from {src_addr} timed out");
+                                return;
+                            }
                         };
 
                         // Resolve the authenticated user name from the key
@@ -200,11 +188,6 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                         });
 
                         debug!("Shadowsocks TCP connection target: {:?}", target);
-
-                        if apply_tcp_options(socket.get_ref()).is_err() {
-                            warn!("Failed to apply TCP options to Shadowsocks socket");
-                            return;
-                        }
 
                         let sess = Session {
                             network: Network::Tcp,
@@ -239,81 +222,127 @@ impl InboundHandlerTrait for ShadowsocksInbound {
     }
 
     async fn listen_udp(&self) -> std::io::Result<()> {
-        let mut users_rx = self.users_rx.clone();
+        supervise_udp(self.users_rx.clone(), self.addr, |users| {
+            self.start_udp(users)
+        })
+        .await
+    }
+}
 
-        loop {
-            // Create UDP socket with the current user list.
-            let context =
-                Context::new_shared(shadowsocks::config::ServerType::Server);
-            let mut config = self.build_server_config()?;
+impl ShadowsocksInbound {
+    /// Binds the UDP socket for `users` and hands it to the dispatcher.
+    async fn start_udp(
+        &self,
+        users: Vec<InboundUser>,
+    ) -> std::io::Result<tokio::sync::oneshot::Sender<u8>> {
+        let context = Context::new_shared(shadowsocks::config::ServerType::Server);
+        let mut config = self.build_server_config()?;
+        if let Some(mgr) = build_user_manager(&users, self.addr) {
+            config.set_user_manager(
+                Arc::try_unwrap(mgr).unwrap_or_else(|arc| (*arc).clone()),
+            );
+        }
 
-            {
-                let users = users_rx.borrow_and_update();
-                if let Some(mgr) = build_user_manager(&users, self.addr) {
-                    config.set_user_manager(
-                        Arc::try_unwrap(mgr).unwrap_or_else(|arc| (*arc).clone()),
-                    );
+        let socket =
+            new_udp_socket(Some(self.addr), None, self.fw_mark, None).await?;
+        info!(
+            "Shadowsocks UDP listening at: {}",
+            socket.local_addr().unwrap_or(self.addr)
+        );
+
+        let proxy_socket: ProxySocket<shadowsocks::net::UdpSocket> =
+            ProxySocket::from_socket(
+                shadowsocks::relay::udprelay::proxy_socket::UdpSocketType::Server,
+                context,
+                &config,
+                socket.into(),
+            );
+        let wrapped_socket =
+            Box::new(PacketDatagram::new(ShadowsocksInboundIo::new(
+                proxy_socket,
+                SourceFilter::new(self.allow_lan.clone()),
+            )));
+        let sess = Session {
+            network: Network::Udp,
+            typ: Type::Shadowsocks,
+            source: self.addr,
+            so_mark: self.fw_mark,
+            iface: None,
+            ..Default::default()
+        };
+        Ok(self
+            .dispatcher
+            .dispatch_datagram(sess, wrapped_socket)
+            .await)
+    }
+}
+
+/// Delay before rebinding a UDP listener whose session ended on its own.
+const UDP_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Keeps one UDP session running: restarts it with the new users when the
+/// list changes, and rebinds when it ends on its own (a socket error), since
+/// every client shares it. Only the first bind's error is returned.
+async fn supervise_udp<F, Fut>(
+    mut users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
+    addr: SocketAddr,
+    mut start: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(Vec<InboundUser>) -> Fut,
+    Fut: Future<Output = std::io::Result<tokio::sync::oneshot::Sender<u8>>>,
+{
+    let mut first = true;
+    loop {
+        let users = users_rx.borrow_and_update().clone();
+        let mut closer = match start(users).await {
+            Ok(c) => c,
+            Err(e) if first => return Err(e),
+            Err(e) => {
+                warn!("shadowsocks inbound {addr}: UDP rebind failed: {e}");
+                if !restart_delay(&users_rx).await {
+                    return Ok(());
                 }
+                continue;
             }
+        };
+        first = false;
 
-            let socket = new_udp_socket(
-                Some(self.addr),
-                None,
-                #[cfg(target_os = "linux")]
-                self.fw_mark,
-                None,
-            )
-            .await?;
-
-            let proxy_socket: ProxySocket<shadowsocks::net::UdpSocket> =
-                ProxySocket::from_socket(
-                    shadowsocks::relay::udprelay::proxy_socket::UdpSocketType::Server,
-                    context,
-                    &config,
-                    socket.into(),
+        tokio::select! {
+            changed = users_rx.changed() => {
+                if changed.is_err() {
+                    // Sender dropped: the listener is shutting down.
+                    return Ok(());
+                }
+                info!(
+                    "shadowsocks inbound {addr}: user list changed, restarting UDP \
+                     socket"
                 );
-
-            let dispatcher = self.dispatcher.clone();
-            let wrapped_socket =
-                Box::new(InboundShadowsocksDatagram::new(proxy_socket));
-            let sess = Session {
-                network: Network::Udp,
-                typ: Type::Shadowsocks,
-                source: self.addr,
-                so_mark: self.fw_mark,
-                iface: None,
-                ..Default::default()
-            };
-
-            let closer = dispatcher.dispatch_datagram(sess, wrapped_socket).await;
-            {
-                let mut g = self.udp_closer.lock().await;
-                *g = Some(closer);
+                let _ = closer.send(0);
+                // Brief yield so the dispatcher can drop the old socket.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-
-            // Block until the user list changes; then close the UDP socket and
-            // loop to rebind with the new users.
-            match users_rx.changed().await {
-                Ok(()) => {
-                    info!(
-                        "shadowsocks inbound {}: user list changed, restarting UDP \
-                         socket",
-                        self.addr
-                    );
-                    if let Some(c) = self.udp_closer.lock().await.take() {
-                        let _ = c.send(0);
-                    }
-                    // Brief yield so the dispatcher can drop the old socket.
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(_) => {
-                    // Sender dropped — listener is shutting down.
-                    break;
+            () = closer.closed() => {
+                warn!("shadowsocks inbound {addr}: UDP session ended, rebinding");
+                if !restart_delay(&users_rx).await {
+                    return Ok(());
                 }
             }
         }
+    }
+}
 
-        Ok(())
+/// Waits out the rebind delay. False once the user-list sender is dropped,
+/// i.e. the listener is shutting down.
+async fn restart_delay(
+    users_rx: &tokio::sync::watch::Receiver<Vec<InboundUser>>,
+) -> bool {
+    // A clone, so changes seen here are still picked up by the rebind.
+    let mut rx = users_rx.clone();
+    let closed = async { while rx.changed().await.is_ok() {} };
+    tokio::select! {
+        () = tokio::time::sleep(UDP_RESTART_DELAY) => true,
+        () = closed => false,
     }
 }
 
@@ -374,5 +403,85 @@ mod tests {
         ];
         // Invalid entry is skipped; valid entry is loaded — must not panic.
         assert!(build_user_manager(&users, addr()).is_some());
+    }
+
+    /// A shared UDP listener whose session ends (e.g. on a dead socket) must
+    /// rebind rather than stay down.
+    #[tokio::test(start_paused = true)]
+    async fn udp_session_end_rebinds() {
+        let (users_tx, users_rx) = tokio::sync::watch::channel(Vec::new());
+        let (sessions_tx, mut sessions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = starts.clone();
+        let task = tokio::spawn(supervise_udp(users_rx, addr(), move |_| {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let sessions_tx = sessions_tx.clone();
+            async move {
+                // Second start fails once to exercise the retry.
+                if n == 1 {
+                    return Err(std::io::Error::other("bind failed"));
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                sessions_tx.send(rx).unwrap();
+                Ok(tx)
+            }
+        }));
+
+        // Session ends on its own: the supervisor rebinds.
+        drop(sessions_rx.recv().await.unwrap());
+        let mut session = sessions_rx.recv().await.unwrap();
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // A user list change closes the running session and starts another.
+        users_tx.send(Vec::new()).unwrap();
+        assert_eq!((&mut session).await, Ok(0));
+        let _session = sessions_rx.recv().await.unwrap();
+
+        drop(users_tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_first_bind_error_is_returned() {
+        let (_users_tx, users_rx) = tokio::sync::watch::channel(Vec::new());
+        let res = supervise_udp(users_rx, addr(), |_| async {
+            Err::<tokio::sync::oneshot::Sender<u8>, _>(std::io::Error::other(
+                "bind failed",
+            ))
+        })
+        .await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_rebind_retries_stop_on_shutdown() {
+        let (users_tx, users_rx) = tokio::sync::watch::channel(Vec::new());
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let mut first = Some(first_tx);
+        let task = tokio::spawn(supervise_udp(users_rx, addr(), move |_| {
+            let first = first.take();
+            async move {
+                match first {
+                    Some(tx) => {
+                        let (closer, session) = tokio::sync::oneshot::channel();
+                        tx.send(session).unwrap();
+                        Ok(closer)
+                    }
+                    None => Err(std::io::Error::other("bind failed")),
+                }
+            }
+        }));
+
+        // The session ends and every rebind then fails.
+        drop(first_rx.await.unwrap());
+        tokio::time::sleep(UDP_RESTART_DELAY * 5).await;
+        assert!(!task.is_finished());
+
+        drop(users_tx);
+        tokio::time::timeout(UDP_RESTART_DELAY / 10, task)
+            .await
+            .expect("shutdown must not wait out the rebind delay")
+            .unwrap()
+            .unwrap();
     }
 }

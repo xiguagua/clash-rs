@@ -4,8 +4,7 @@ use http::{HeaderMap, header};
 use serde::Deserialize;
 
 use crate::{
-    app::outbound::manager::ThreadSafeOutboundManager,
-    proxy::{AnyOutboundHandler, OutboundType},
+    app::outbound::manager::ThreadSafeOutboundManager, proxy::AnyOutboundHandler,
 };
 
 /// Shared query-string parameters for all latency-test endpoints.
@@ -15,11 +14,20 @@ pub struct DelayRequest {
     pub timeout: u16,
 }
 
-/// Run `url_test` over a group's members (or the group itself for `Relay`),
-/// and if the group has a latency test URL, use it as the test URL; otherwise,
-/// use the provided fallback URL.
-/// Returns the latency of the (possibly newly selected) active proxy if found,
-/// otherwise the lowest latency among reachable members.
+fn resolve_latency_test_url<'a>(
+    group_url: Option<&'a str>,
+    fallback_url: &'a str,
+) -> &'a str {
+    group_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or(fallback_url)
+}
+
+/// Run `url_test` over a group proxy and all its members, and if the group has
+/// a non-empty latency test URL, use it as the test URL; otherwise, use the
+/// provided fallback URL.
+/// Returns the latency of the group active proxy if found, otherwise the
+/// latency of the group itself.
 pub async fn group_url_test(
     outbound_manager: &ThreadSafeOutboundManager,
     proxy: AnyOutboundHandler,
@@ -29,86 +37,82 @@ pub async fn group_url_test(
     let group = proxy.try_as_group_handler().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "proxy is not a group")
     })?;
-    let latency_test_url = group.get_latency_test_url();
-    let test_url = latency_test_url.as_deref().unwrap_or(fallback_url);
     let members = group.get_proxies().await;
-
-    // Relay chains its members together, so only probing the relay handler
-    // itself measures the actual chain latency.
-    if matches!(proxy.proto(), OutboundType::Relay) {
-        let targets = [vec![proxy.clone()], members].concat();
-        let results = outbound_manager
-            .url_test(&targets, test_url, timeout, true)
-            .await;
-        return match results
-            .first()
-            .ok_or_else(|| io::Error::other("no proxies in group"))?
-        {
-            Ok(latency) => Ok(*latency),
-            Err(err) => Err(io::Error::other(err.to_string())),
-        };
-    }
-
-    if members.is_empty() {
-        return Err(io::Error::other("no proxies in group"));
-    }
-
-    // 先对所有成员执行测速, 更新 proxy_manager 中的延迟数据;
-    // 不把 group 自身拼进测速列表, 避免对当前活跃节点重复测速一次。
-    // force_fastest 必须在 url_test 完成后才调用, 否则测速期间并发的
-    // connect_stream 调用会消费 force_switch 标志, 但此时延迟数据还是旧的,
-    // 导致切换到旧数据中的"最快"节点而非刚测出的最快节点。
-    let results = outbound_manager
-        .url_test(&members, test_url, timeout, true)
-        .await;
-
-    // 测速已完成, 延迟数据已更新到 proxy_manager, 现在设置 force_switch,
-    // 随后立刻调用 get_active_proxy() 触发切到本次测出的最快节点并返回其延迟。
-    group.force_fastest();
-
-    let active_idx = group
-        .get_active_proxy()
-        .await
+    let active_proxy = group.get_active_proxy().await;
+    let active_idx = active_proxy
+        .as_ref()
         .and_then(|active| members.iter().position(|p| p.name() == active.name()));
 
-    let selected: std::io::Result<(Duration, Duration)> = if let Some(idx) =
-        active_idx
-    {
-        match results.get(idx) {
-            Some(Ok(latency)) => Ok(*latency),
-            Some(Err(err)) => Err(io::Error::other(err.to_string())),
-            None => Err(io::Error::other("missing latency result for active proxy")),
-        }
-    } else if let Some(best) = results
-        .iter()
-        .filter_map(|r| r.as_ref().ok().copied())
-        .min_by_key(|(actual, _)| *actual)
-    {
-        // Groups without a single active proxy (e.g. LoadBalance, Smart).
-        Ok(best)
-    } else if let Some(Err(err)) = results.first() {
-        Err(io::Error::other(err.to_string()))
-    } else {
-        Err(io::Error::other("no proxies in group"))
-    };
+    let proxy_for_test = proxy.clone();
 
-    // 将最终选中节点的测速结果同步写入 group 自身的 alive/history,
-    // 保证 GET /proxies 中 group 的状态与延迟历史仍然准确。
-    outbound_manager
-        .report_group_delay(proxy.name(), &selected)
+    // Before `force_fastest`: a concurrent `connect_stream` uses up its flag,
+    // and would switch to the fastest node of the old delays.
+    let results = outbound_manager
+        .url_test(
+            &[vec![proxy_for_test], members].concat(),
+            resolve_latency_test_url(
+                group.group().test_url.as_deref(),
+                fallback_url,
+            ),
+            timeout,
+            true,
+        )
         .await;
 
-    selected
+    // The next `fastest()` ignores the tolerance and takes the lowest delay.
+    group.force_fastest();
+
+    // if found active proxy, return the latency of the active proxy, otherwise
+    // return the latency of the first proxy (which is the latency of the
+    // group).
+    let result = if let Some(idx) = active_idx {
+        results
+            .get(idx + 1)
+            .or_else(|| results.first())
+            .ok_or_else(|| {
+                io::Error::other("missing latency result for active proxy")
+            })?
+    } else {
+        results
+            .first()
+            .ok_or_else(|| io::Error::other("no proxies in group"))?
+    };
+
+    match result {
+        Ok(latency) => Ok(*latency),
+        Err(err) => Err(io::Error::other(err.to_string())),
+    }
 }
 
 pub fn is_request_websocket(header: &HeaderMap) -> bool {
     header
-        .get(header::CONNECTION)
-        .and_then(|x| x.to_str().ok().map(|x| x.to_ascii_lowercase()))
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|x| x.to_str().ok())
         // Firefox sends "Connection: keep-alive, Upgrade"
-        .is_some_and(|x| x.contains(&"upgrade".to_ascii_lowercase()))
+        .any(|x| x.to_ascii_lowercase().contains("upgrade"))
         && header
             .get(header::UPGRADE)
             .and_then(|x| x.to_str().ok().map(|x| x.to_ascii_lowercase()))
             == Some("websocket".to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_latency_test_url;
+
+    #[test]
+    fn empty_or_whitespace_group_url_falls_back_to_request_url() {
+        let fallback = "https://www.gstatic.com/generate_204";
+        assert_eq!(resolve_latency_test_url(None, fallback), fallback);
+        assert_eq!(resolve_latency_test_url(Some(""), fallback), fallback);
+        assert_eq!(resolve_latency_test_url(Some("   "), fallback), fallback);
+        assert_eq!(
+            resolve_latency_test_url(
+                Some("http://cp.cloudflare.com/generate_204"),
+                fallback,
+            ),
+            "http://cp.cloudflare.com/generate_204"
+        );
+    }
 }

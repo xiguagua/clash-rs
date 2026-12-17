@@ -12,6 +12,17 @@ fn main() -> anyhow::Result<()> {
     // instead of repeating the long target predicate.
     println!("cargo::rustc-check-cfg=cfg(qemu_emulated)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    // Android VpnService builds without TPROXY use the system's socket marks.
+    // Only the privileged Android backend opts into setting SO_MARK itself.
+    // OpenHarmony apps lack the permission to.
+    println!("cargo::rustc-check-cfg=cfg(socket_mark)");
+    if (target_os == "linux" && target_env != "ohos")
+        || (target_os == "android"
+            && std::env::var_os("CARGO_FEATURE_TPROXY").is_some())
+    {
+        println!("cargo::rustc-cfg=socket_mark");
+    }
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if target_os == "linux" && target_arch != "x86_64" && target_arch != "x86" {
         println!("cargo::rustc-cfg=qemu_emulated");
@@ -19,13 +30,11 @@ fn main() -> anyhow::Result<()> {
 
     build_dashboard()?;
 
-    println!("cargo:rerun-if-changed=src/common/geodata/geodata.proto");
+    println!("cargo:rerun-if-changed=src/app/geodata/geodata.proto");
 
     // Use protox (pure Rust) instead of system protobuf-compiler
-    let file_descriptors = protox::compile(
-        ["src/common/geodata/geodata.proto"],
-        ["src/common/geodata"],
-    )?;
+    let file_descriptors =
+        protox::compile(["src/app/geodata/geodata.proto"], ["src/app/geodata"])?;
 
     prost_build::compile_fds(file_descriptors)?;
 
@@ -37,21 +46,38 @@ fn main() -> anyhow::Result<()> {
     let git_ref = std::env::var_os("CLASH_GIT_REF")
         .or_else(|| std::env::var_os("GITHUB_REF"))
         .and_then(|v| v.into_string().ok());
-    let git_sha = std::env::var_os("CLASH_GIT_SHA")
-        .or_else(|| std::env::var_os("GITHUB_SHA"))
-        .and_then(|v| v.into_string().ok());
+    // An empty variable counts as unset.
+    let git_sha = ["CLASH_GIT_SHA", "GITHUB_SHA"]
+        .into_iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .find(|sha| !sha.is_empty());
+
+    let short_sha = git_sha
+        .as_deref()
+        .map(|sha| sha.get(..7).unwrap_or(sha).to_owned())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=CLASH_GIT_SHA_SHORT={short_sha}");
 
     let version = if let Some(ref git_ref_val) = git_ref
         && git_ref_val == "refs/heads/master"
-        && let Some(ref sha) = git_sha
+        && !short_sha.is_empty()
     {
-        let short_sha = &sha[..7.min(sha.len())];
         // Nightly release below
         format!("{}-alpha+sha.{short_sha}", env!("CARGO_PKG_VERSION"))
     } else {
         env!("CARGO_PKG_VERSION").into()
     };
     println!("cargo:rustc-env=CLASH_VERSION_OVERRIDE={version}");
+
+    // Suffix of the matching release binary, see `.github/target.toml`.
+    let mut release_target = std::env::var("TARGET")?;
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env != "musl")
+        && std::env::var("CARGO_CFG_TARGET_FEATURE")
+            .is_ok_and(|features| features.split(',').any(|f| f == "crt-static"))
+    {
+        release_target.push_str("-static-crt");
+    }
+    println!("cargo:rustc-env=CLASH_RELEASE_TARGET={release_target}");
 
     Ok(())
 }

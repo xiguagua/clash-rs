@@ -1,3 +1,4 @@
+use crate::common::socket_mark::SocketMark;
 mod datagram;
 mod stream;
 
@@ -6,7 +7,7 @@ use crate::{
     common::auth::ThreadSafeAuthenticator,
     proxy::{
         inbound::InboundHandlerTrait,
-        utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
+        utils::{AllowLan, TcpAcceptor},
     },
     session::{Network, Session, Type},
 };
@@ -14,32 +15,32 @@ use crate::{
 use async_trait::async_trait;
 use std::{net::SocketAddr, sync::Arc};
 pub use stream::handle_tcp;
-use tracing::warn;
+use tracing::info;
 
 use crate::common::errors::new_io_error;
-pub use datagram::Socks5UDPCodec;
+pub use datagram::{decode_datagram, encode_datagram};
 
 pub struct SocksInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
-    fw_mark: Option<u32>,
+    fw_mark: Option<SocketMark>,
 }
 
 impl Drop for SocksInbound {
     fn drop(&mut self) {
-        warn!("SOCKS5 inbound listener on {} stopped", self.addr);
+        info!("SOCKS5 inbound listener on {} stopped", self.addr);
     }
 }
 
 impl SocksInbound {
     pub fn new(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: AllowLan,
         dispatcher: Arc<Dispatcher>,
         authenticator: ThreadSafeAuthenticator,
-        fw_mark: Option<u32>,
+        fw_mark: Option<SocketMark>,
     ) -> Self {
         Self {
             addr,
@@ -62,41 +63,11 @@ impl InboundHandlerTrait for SocksInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "socks")?;
 
         loop {
-            let (socket, _) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("socks accept failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let src_addr = match socket.peer_addr() {
-                Ok(a) => a.to_canonical(),
-                Err(e) => {
-                    warn!("socks peer_addr failed: {e}");
-                    continue;
-                }
-            };
-            if !self.allow_lan {
-                let local_ip = match socket.local_addr() {
-                    Ok(a) => a.ip().to_canonical(),
-                    Err(e) => {
-                        warn!("socks local_addr failed: {e}");
-                        continue;
-                    }
-                };
-                if src_addr.ip() != local_ip {
-                    warn!("Connection from {} is not allowed", src_addr);
-                    continue;
-                }
-            }
-            if let Err(e) = apply_tcp_options(&socket) {
-                warn!("socks apply_tcp_options failed: {e}");
-                continue;
-            }
+            let (socket, src_addr) = acceptor.accept().await;
 
             let mut sess = Session {
                 network: Network::Tcp,

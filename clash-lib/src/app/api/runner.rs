@@ -1,6 +1,6 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use axum::{
@@ -8,21 +8,18 @@ use axum::{
     response::Redirect,
     routing::{get, post},
 };
+use futures::future::OptionFuture;
 use http::{Method, header};
-use tokio::sync::{Mutex, broadcast::Sender};
-use tower::ServiceBuilder;
-use tower_http::{
-    cors::{AllowOrigin, Any, CorsLayer},
-    services::ServeDir,
-    trace::TraceLayer,
-};
-use tracing::{debug, error, info, warn};
+use tokio::sync::broadcast::Sender;
+use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
+use tracing::{debug, error, info};
 
 use crate::{
     GlobalState, RuntimeComponents,
     app::{
         api::{AppState, handlers, ipc, middlewares, websocket},
         logging::LogEvent,
+        process::ProcessControl,
     },
     config::config::Controller,
     runner::Runner,
@@ -32,19 +29,21 @@ pub struct ApiRunner {
     controller_cfg: Controller,
     log_source: Sender<LogEvent>,
     components: Arc<RwLock<Arc<RuntimeComponents>>>,
-    global_state: Arc<Mutex<GlobalState>>,
+    global_state: Arc<GlobalState>,
+    process: Arc<ProcessControl>,
     cwd: String,
 
     cancellation_token: tokio_util::sync::CancellationToken,
-    task_handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl ApiRunner {
-    pub fn new(
+    pub(crate) fn new(
         controller_cfg: Controller,
         log_source: Sender<LogEvent>,
         components: Arc<RwLock<Arc<RuntimeComponents>>>,
-        global_state: Arc<Mutex<GlobalState>>,
+        global_state: Arc<GlobalState>,
+        process: Arc<ProcessControl>,
         cwd: String,
         cancellation_token: Option<tokio_util::sync::CancellationToken>,
     ) -> Self {
@@ -53,14 +52,18 @@ impl ApiRunner {
             log_source,
             components,
             global_state,
+            process,
             cwd,
             cancellation_token: cancellation_token.unwrap_or_default(),
-            task_handle: StdMutex::new(None),
+            task_handle: Mutex::new(None),
         }
     }
+}
 
-    pub fn update_components(&self, new_components: Arc<RuntimeComponents>) {
-        *self.components.write().unwrap() = new_components;
+impl Drop for ApiRunner {
+    fn drop(&mut self) {
+        // An embedding host can drop the startup future before it can join us.
+        self.cancellation_token.cancel();
     }
 }
 
@@ -74,54 +77,69 @@ impl Runner for ApiRunner {
         let ipc_addr = controller_cfg.external_controller_ipc;
         let tcp_addr = controller_cfg.external_controller;
 
-        let origins: AllowOrigin =
-            if let Some(origins) = &controller_cfg.cors_allow_origins {
-                let has_wildcard = origins.iter().any(|origin| origin.trim() == "*");
-                if has_wildcard {
-                    if origins.iter().any(|origin| origin.trim() != "*") {
-                        warn!(
-                            "CORS origin '*' enables all origins; ignoring \
-                             additional configured origins"
-                        );
-                    }
-                    Any.into()
-                } else {
-                    origins
-                        .iter()
-                        .filter_map(|v| match v.parse() {
-                            Ok(origin) => Some(origin),
-                            Err(e) => {
-                                warn!("ignored invalid CORS origin '{}': {}", v, e);
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .into()
-                }
-            } else {
-                Any.into()
-            };
+        let has_secret = controller_cfg
+            .secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let origin_policy = Arc::new(middlewares::origin::OriginPolicy::new(
+            controller_cfg.cors_allow_origins.as_deref(),
+            has_secret,
+        ));
 
+        #[cfg(feature = "mcp")]
+        let mcp_cors = CorsLayer::new()
+            .allow_methods([Method::GET, Method::POST, Method::DELETE])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::HeaderName::from_static("mcp-protocol-version"),
+                header::HeaderName::from_static("mcp-method"),
+                header::HeaderName::from_static("mcp-name"),
+            ])
+            .allow_private_network(controller_cfg.cors_allow_private_network)
+            .allow_origin(origin_policy.cors_allow_origin());
         let cors = CorsLayer::new()
-            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ])
             .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
-            .allow_private_network(true)
-            .allow_origin(origins);
+            .allow_private_network(controller_cfg.cors_allow_private_network)
+            .allow_origin(origin_policy.cors_allow_origin());
 
         let app_state = Arc::new(AppState {
             log_source_tx: self.log_source.clone(),
             components: components.clone(),
+            process: self.process.clone(),
         });
         let cancellation_token = self.cancellation_token.clone();
+        #[cfg(feature = "mcp")]
+        let mcp_state = controller_cfg.mcp.then(|| {
+            super::mcp::McpShared::new(
+                &cwd,
+                controller_cfg.secret.clone(),
+                components.clone(),
+            )
+            .inspect_err(|e| {
+                error!("MCP OAuth disabled, cannot open its state: {e}")
+            })
+            .ok()
+        });
+        #[cfg(feature = "mcp")]
+        let (mcp_components, log_source) =
+            (components.clone(), self.log_source.clone());
         let handle = tokio::spawn(async move {
-            let mut router = Router::new()
+            let router = Router::new()
                 .route("/", get(handlers::hello::handle))
-                .route("/logs", get(handlers::log::handle))
-                .route("/traffic", get(handlers::traffic::handle))
                 .route("/user-stats", get(handlers::user_stats::handle))
                 .route("/version", get(handlers::version::handle))
                 .route("/memory", get(handlers::memory::handle))
                 .route("/restart", post(handlers::restart::handle))
+                .route("/upgrade", post(handlers::upgrade::handle))
+                .merge(handlers::config::geo_routes(global_state.clone()))
                 .nest("/ws", websocket::routes(app_state.clone()))
                 .nest(
                     "/configs",
@@ -144,13 +162,43 @@ impl Runner for ApiRunner {
                 )
                 .nest("/flows", handlers::flows::routes(components.clone()))
                 .nest("/cache", handlers::cache::routes(components.clone()))
-                .nest("/dns", handlers::dns::routes(components))
+                .nest("/dns", handlers::dns::routes(components));
+            let mut router = router
                 .layer(middleware::from_fn(
                     middlewares::fix_json_content_type::fix_content_type,
                 ))
                 .route_layer(cors)
                 .with_state(app_state)
-                .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()));
+                .layer(TraceLayer::new_for_http().make_span_with(
+                    // No query: it may hold the secret as `token`.
+                    |req: &axum::extract::Request| {
+                        tracing::debug_span!(
+                            target: "tower_http::trace::make_span",
+                            "request",
+                            method = %req.method(),
+                            path = req.uri().path(),
+                        )
+                    },
+                ));
+
+            #[cfg(feature = "mcp")]
+            if let Some(shared) = mcp_state {
+                let cancel = cancellation_token.child_token();
+                let tools = super::mcp::ClashMcp::new(
+                    mcp_components,
+                    router.clone(),
+                    super::mcp::LogBuffer::spawn(&log_source, cancel.clone()),
+                );
+                router = router.merge(
+                    super::mcp::routes(
+                        tools,
+                        shared,
+                        controller_cfg.secret.clone(),
+                        cancel,
+                    )
+                    .route_layer(mcp_cors),
+                );
+            }
 
             if let Some(external_ui) = controller_cfg
                 .external_ui
@@ -190,7 +238,7 @@ impl Runner for ApiRunner {
                     }
                     #[cfg(not(feature = "dashboard"))]
                     {
-                        warn!(
+                        tracing::warn!(
                             "external-ui directory '{}' is empty or missing and \
                              dashboard feature is not compiled in; UI will not be \
                              available",
@@ -231,12 +279,21 @@ impl Runner for ApiRunner {
                     router.clone(),
                     auth_secret,
                     cors_allow_origins,
+                    origin_policy,
                 )
             });
             // Handle IPC listening
             let ipc_fut = ipc_addr.as_ref().map(|ipc_path| {
                 let ipc_path = ipc_path.clone();
-                async move { ipc::serve_ipc(router, &ipc_path).await }
+                async move {
+                    ipc::serve_ipc(
+                        router,
+                        &ipc_path,
+                        #[cfg(windows)]
+                        controller_cfg.pipe_sddl.as_deref(),
+                    )
+                    .await
+                }
             });
 
             match (tcp_addr_display.as_deref(), ipc_addr_display.as_deref()) {
@@ -252,16 +309,20 @@ impl Runner for ApiRunner {
                 }
             }
 
-            let result = tokio::select! {
-                Some(result) = futures::future::OptionFuture::from(tcp_fut) => result,
-                Some(result) = futures::future::OptionFuture::from(ipc_fut) => result,
-                _ = cancellation_token.cancelled() => {
-                    info!("API server closed");
-                    Ok(())
+            // One listener failing leaves the other running.
+            let serve_tcp = async {
+                if let Some(Err(e)) = OptionFuture::from(tcp_fut).await {
+                    error!("TCP API server failed: {e}");
                 }
             };
-            if let Err(e) = result {
-                error!("API server failed to start, error: {}", e);
+            let serve_ipc = async {
+                if let Some(Err(e)) = OptionFuture::from(ipc_fut).await {
+                    error!("IPC API server failed: {e}");
+                }
+            };
+            tokio::select! {
+                _ = futures::future::join(serve_tcp, serve_ipc) => {}
+                _ = cancellation_token.cancelled() => info!("API server closed"),
             }
         });
         *self.task_handle.lock().unwrap() = Some(handle);

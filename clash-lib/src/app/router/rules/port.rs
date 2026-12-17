@@ -1,19 +1,7 @@
-use crate::{app::router::rules::RuleMatcher, session::Session};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PortRange {
-    Single(u16),
-    Range(u16, u16),
-}
-
-impl PortRange {
-    pub fn contains(&self, port: u16) -> bool {
-        match self {
-            Self::Single(p) => *p == port,
-            Self::Range(start, end) => port >= *start && port <= *end,
-        }
-    }
-}
+use crate::{
+    app::router::rules::RuleMatcher, config::internal::rule::PortRange,
+    session::Session,
+};
 
 #[derive(Clone)]
 pub struct Port {
@@ -55,24 +43,5 @@ impl RuleMatcher for Port {
 
     fn type_name(&self) -> &str {
         if self.is_src { "SRC-PORT" } else { "DST-PORT" }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_port_range_contains() {
-        let single = PortRange::Single(80);
-        assert!(single.contains(80));
-        assert!(!single.contains(81));
-
-        let range = PortRange::Range(8000, 8080);
-        assert!(range.contains(8000));
-        assert!(range.contains(8050));
-        assert!(range.contains(8080));
-        assert!(!range.contains(7999));
-        assert!(!range.contains(8081));
     }
 }

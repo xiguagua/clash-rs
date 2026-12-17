@@ -1,4 +1,5 @@
 use super::{ClashResolver, Client, EdnsClientSubnet, runtime::DnsRuntimeProvider};
+use crate::common::socket_mark::SocketMark;
 use std::{
     fmt::{Debug, Display, Formatter},
     net::{self, IpAddr},
@@ -10,25 +11,34 @@ use std::{
 use async_trait::async_trait;
 
 use hickory_net::{
-    DnsHandle, client, h2::HttpsClientStream, tcp::TcpClientStream,
-    tls::tls_client_connect, udp::UdpClientStream, xfer::FirstAnswer,
+    BufDnsStreamHandle, DnsHandle, client,
+    h2::HttpsClientStream,
+    tcp::TcpClientStream,
+    tls::tls_client_connect,
+    udp::UdpClientStream,
+    xfer::{DnsClientStream, DnsMultiplexer, FirstAnswer},
 };
 use hickory_proto::{
-    op::{self, DnsRequest, DnsRequestOptions, Message},
+    op::{DnsRequest, DnsRequestOptions, Message},
     rr::{
         RecordType,
         rdata::opt::{ClientSubnet, EdnsCode, EdnsOption},
     },
 };
 use rustls::{ClientConfig, pki_types::ServerName};
-use tokio::{sync::RwLock, task::JoinHandle};
-use tracing::{debug, info, instrument, trace, warn};
+use tokio::{
+    sync::{OnceCell, RwLock, Semaphore},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{info, instrument, warn};
 
 use crate::{
     Error,
     app::{
-        dns::{self, RuleDispatch},
-        net::OutboundInterface,
+        dns::{self, RuleDispatch, helper::is_server_failure},
+        net::{OutboundInterface, SharedOutboundInterface},
     },
     common::tls::{self, GLOBAL_ROOT_STORE},
     dns::{ThreadSafeDNSClient, dhcp::DhcpClient},
@@ -67,21 +77,68 @@ mod tests {
     };
     fn client_with_ecs(ecs: Option<EdnsClientSubnet>) -> DnsClient {
         let proxy = Arc::new(proxy::direct::Handler::new("test-proxy"));
-        let addr = net::SocketAddr::new(net::IpAddr::from([127, 0, 0, 1]), 53);
-        DnsClient {
-            inner: Arc::new(RwLock::new(Inner {
-                c: None,
-                bg_handle: None,
-            })),
-            cfg: DnsConfig::Udp(addr, None, proxy.clone(), None),
-            proxy,
-            host: url::Host::Domain("example.org".to_string()),
+        DnsClient::with_opts(Opts {
+            father: None,
+            host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
             port: 53,
             net: DNSNetMode::Udp,
             iface: None,
+            default_iface: None,
+            proxy,
             ecs,
+            fw_mark: None,
             rule_dispatch: None,
-        }
+        })
+    }
+
+    fn interface(name: &str, index: u32) -> OutboundInterface {
+        OutboundInterface::from(network_interface::NetworkInterface {
+            name: name.to_owned(),
+            addr: vec![],
+            mac_addr: None,
+            index,
+            internal: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn clients_follow_the_shared_interface_unless_pinned() {
+        let shared: SharedOutboundInterface =
+            Arc::new(RwLock::new(Some(interface("en0", 4))));
+        let mut client = client_with_ecs(None);
+        client.opts.default_iface = Some(shared.clone());
+        assert_eq!(client.effective_iface().await.unwrap().name, "en0");
+
+        *shared.write().await = Some(interface("en7", 9));
+        assert_eq!(client.effective_iface().await.unwrap().index, 9);
+
+        client.opts.iface = Some(interface("utun9", 30));
+        assert_eq!(client.effective_iface().await.unwrap().name, "utun9");
+    }
+
+    #[tokio::test]
+    async fn reset_drops_the_connection() {
+        let client = client_with_ecs(None);
+        let bg = tokio::spawn(std::future::pending::<()>());
+        client.inner.write().await.bg_handle = Some(bg);
+        client.reset().await;
+        let inner = client.inner.read().await;
+        assert!(inner.c.is_none() && inner.bg_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connection_overtaken_by_a_reset_is_not_kept() {
+        let client = client_with_ecs(None);
+        let generation = client.inner.read().await.generation;
+        let (c, bg) = client.rebuild_with_retries().await.unwrap();
+        client.reset().await;
+        assert!(client.publish(generation, c, bg).await.is_none());
+        assert!(client.live_client().await.is_none());
+
+        let generation = client.inner.read().await.generation;
+        let (c, bg) = client.rebuild_with_retries().await.unwrap();
+        assert!(client.publish(generation, c, bg).await.is_some());
+        assert!(client.live_client().await.is_some());
     }
 
     fn build_message(record_type: RecordType) -> Message {
@@ -95,6 +152,257 @@ mod tests {
         query.set_query_type(record_type);
         msg.add_query(query);
         msg
+    }
+
+    #[tokio::test]
+    async fn full_stream_batch_fits_while_old_queries_await_cleanup() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Withhold replies until both batches have reached the upstream.
+            let mut replies = Vec::new();
+            for _ in 0..2 * STREAM_QUERY_LIMIT {
+                let len = socket.read_u16().await.unwrap();
+                let mut bytes = vec![0; usize::from(len)];
+                socket.read_exact(&mut bytes).await.unwrap();
+                let mut msg = Message::from_vec(&bytes).unwrap();
+                msg.metadata.message_type = op::MessageType::Response;
+                let bytes = msg.to_vec().unwrap();
+                replies.extend_from_slice(
+                    &u16::try_from(bytes.len()).unwrap().to_be_bytes(),
+                );
+                replies.extend(bytes);
+            }
+            socket.write_all(&replies).await.unwrap();
+        });
+
+        let mut client = client_with_ecs(None);
+        client.opts.port = addr.port();
+        client.opts.net = DNSNetMode::Tcp;
+        client.stream_slots = Some(Semaphore::new(STREAM_QUERY_LIMIT));
+        let handle = client.connect().await.unwrap();
+        let mut msg = Message::query();
+        msg.add_query(op::Query::query(
+            Name::from_ascii("batch.test.").unwrap(),
+            RecordType::A,
+        ));
+        // Keep the old response streams alive to make delayed cleanup
+        // deterministic, independent of how the executor schedules the server.
+        let old: Vec<_> = (0..STREAM_QUERY_LIMIT)
+            .map(|_| handle.send(DnsRequest::new(msg.clone(), Default::default())))
+            .collect();
+        let replies = futures::future::try_join_all(
+            (0..STREAM_QUERY_LIMIT).map(|_| client.exchange(&msg)),
+        )
+        .await
+        .unwrap();
+        for reply in replies {
+            assert_eq!(reply.queries, msg.queries);
+        }
+        drop(old);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_udp_replies_are_fetched_over_tcp() -> anyhow::Result<()> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, UdpSocket},
+        };
+
+        // Windows reserves some UDP ports, so the same one may not be free.
+        let mut attempts_left = 10;
+        let (tcp, addr, udp) = loop {
+            let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let addr = tcp.local_addr()?;
+            match UdpSocket::bind(addr).await {
+                Ok(udp) => break (tcp, addr, udp),
+                Err(_) if attempts_left > 0 => attempts_left -= 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((len, peer)) = udp.recv_from(&mut buf).await {
+                let mut reply = Message::from_vec(&buf[..len])?;
+                reply.metadata.message_type = op::MessageType::Response;
+                reply.metadata.truncation = true;
+                udp.send_to(&reply.to_vec()?, peer).await?;
+            }
+            anyhow::Ok(())
+        });
+
+        let mut client = client_with_ecs(None);
+        client.opts.port = addr.port();
+        let query = build_message(RecordType::A);
+
+        let tcp_reply = |rcode| {
+            let tcp = &tcp;
+            async move {
+                let (mut socket, _) = tcp.accept().await?;
+                let len = socket.read_u16().await?;
+                let mut bytes = vec![0; usize::from(len)];
+                socket.read_exact(&mut bytes).await?;
+                let mut reply = Message::from_vec(&bytes)?;
+                reply.metadata.message_type = op::MessageType::Response;
+                reply.metadata.response_code = rcode;
+                let bytes = reply.to_vec()?;
+                socket.write_u16(u16::try_from(bytes.len())?).await?;
+                socket.write_all(&bytes).await?;
+                anyhow::Ok(())
+            }
+        };
+        // Without a TCP answer the cut reply is still better than none.
+        for (rcode, truncated) in [
+            (op::ResponseCode::NoError, false),
+            (op::ResponseCode::Refused, true),
+        ] {
+            let (reply, served) =
+                tokio::join!(client.exchange(&query), tcp_reply(rcode));
+            served?;
+            let reply = reply?;
+            assert_eq!(reply.metadata.truncation, truncated);
+            assert_eq!(reply.metadata.response_code, op::ResponseCode::NoError);
+        }
+
+        drop(tcp);
+        assert!(client.exchange(&query).await?.metadata.truncation);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nameserver_lookup_is_repeated_until_it_succeeds() -> anyhow::Result<()>
+    {
+        let mut father = dns::MockClashResolver::new();
+        let mut results = vec![
+            Ok(Some(IpAddr::from([192, 0, 2, 1]))),
+            Err(anyhow!("no network")),
+        ];
+        father
+            .expect_resolve()
+            .times(2)
+            .returning(move |_, _| results.pop().unwrap_or(Ok(None)));
+        let mut client = client_with_ecs(None);
+        client.opts.host = url::Host::Domain("dns.example".to_owned());
+        client.opts.father = Some(Arc::new(father));
+
+        assert!(client.server_addr().await.is_err());
+        for _ in 0..2 {
+            assert_eq!(client.server_addr().await?.to_string(), "192.0.2.1:53");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_exchange_queues_until_a_query_completes_or_is_cancelled() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+        use tokio_util::codec::LengthDelimitedCodec;
+
+        fn reply(bytes: &[u8]) -> bytes::Bytes {
+            let mut msg = Message::from_vec(bytes).unwrap();
+            msg.metadata.message_type = op::MessageType::Response;
+            msg.to_vec().unwrap().into()
+        }
+
+        let check_queue = |cancel: bool| async move {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let client = DnsClient::new_client(Opts {
+                host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
+                port: listener.local_addr().unwrap().port(),
+                net: DNSNetMode::Tcp,
+                proxy: Arc::new(proxy::direct::Handler::new("test-proxy")),
+                father: None,
+                iface: None,
+                default_iface: None,
+                ecs: None,
+                fw_mark: None,
+                rule_dispatch: None,
+            })
+            .await
+            .unwrap();
+            let exchange = || {
+                let client = client.clone();
+                async move { client.exchange(&build_message(RecordType::A)).await }
+            };
+            let mut active = JoinSet::new();
+            let to_cancel = active.spawn(exchange());
+            for _ in 1..STREAM_QUERY_LIMIT {
+                active.spawn(exchange());
+            }
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut wire = LengthDelimitedCodec::builder()
+                .length_field_length(2)
+                .new_framed(socket);
+            let first = wire.next().await.unwrap().unwrap();
+            for _ in 1..STREAM_QUERY_LIMIT {
+                wire.next().await.unwrap().unwrap();
+            }
+
+            let mut request = Message::query();
+            request.add_query(op::Query::query(
+                Name::from_ascii("queued.test.").unwrap(),
+                RecordType::AAAA,
+            ));
+            let mut queued = Box::pin(client.exchange(&request));
+            tokio::select! {
+                res = &mut queued => panic!("queued query finished early: {res:?}"),
+                frame = timeout(Duration::from_millis(100), wire.next()) => {
+                    assert!(frame.is_err(), "extra query reached a saturated upstream");
+                }
+            }
+
+            if cancel {
+                to_cancel.abort();
+                assert!(
+                    active
+                        .join_next()
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .is_cancelled()
+                );
+            } else {
+                wire.send(reply(&first)).await.unwrap();
+                active.join_next().await.unwrap().unwrap().unwrap();
+            }
+
+            let upstream = async {
+                let next = wire.next().await.unwrap().unwrap();
+                assert_eq!(
+                    Message::from_vec(&next).unwrap().queries,
+                    request.queries
+                );
+                wire.send(reply(&next)).await.unwrap();
+            };
+            let (response, ()) = tokio::join!(queued, upstream);
+            assert_eq!(response.unwrap().queries, request.queries);
+        };
+        for cancel in [false, true] {
+            timeout(Duration::from_secs(10), check_queue(cancel))
+                .await
+                .expect("TCP queue did not make progress");
+        }
+    }
+
+    #[test]
+    fn tls_server_name_accepts_every_host() -> anyhow::Result<()> {
+        for (host, expected) in [
+            ("dns.example", "dns.example"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+        ] {
+            let name = tls_server_name(&url::Host::parse(host)?)?;
+            assert_eq!(name.to_str(), expected);
+        }
+        Ok(())
     }
 
     #[test]
@@ -190,10 +498,13 @@ pub struct Opts {
     pub host: url::Host<String>,
     pub port: u16,
     pub net: DNSNetMode,
+    /// Interface the nameserver config pins this client to.
     pub iface: Option<OutboundInterface>,
+    /// Interface to follow when `iface` is unset; read on every reconnect.
+    pub default_iface: Option<SharedOutboundInterface>,
     pub proxy: Arc<dyn OutboundHandler>,
     pub ecs: Option<EdnsClientSubnet>,
-    pub fw_mark: Option<u32>,
+    pub fw_mark: Option<SocketMark>,
     /// When set, upstream dials consult the rule engine (see
     /// `DnsRuntimeProvider::pick_outbound`). Only populated for `nameserver`,
     /// `fallback`, and `nameserver-policy` clients when `dns.respect-rules`
@@ -202,98 +513,85 @@ pub struct Opts {
     pub rule_dispatch: Option<Arc<RuleDispatch>>,
 }
 
-type FwMark = Option<u32>;
-
-enum DnsConfig {
-    Udp(
-        net::SocketAddr,
-        Option<OutboundInterface>,
-        Arc<dyn OutboundHandler>,
-        FwMark,
-    ),
-    Tcp(
-        net::SocketAddr,
-        Option<OutboundInterface>,
-        Arc<dyn OutboundHandler>,
-        FwMark,
-    ),
-    Tls(
-        net::SocketAddr,
-        url::Host<String>,
-        Option<OutboundInterface>,
-        Arc<dyn OutboundHandler>,
-        FwMark,
-    ),
-    Https(
-        net::SocketAddr,
-        url::Host<String>,
-        Option<OutboundInterface>,
-        Arc<dyn OutboundHandler>,
-        FwMark,
-    ),
-}
-
-impl Display for DnsConfig {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match &self {
-            DnsConfig::Udp(addr, iface, proxy, _) => {
-                write!(f, "UDP: {}:{} ", addr.ip(), addr.port())?;
-                if let Some(iface) = iface {
-                    write!(f, "bind: {iface} ")?;
-                }
-                write!(f, "via proxy: {}", proxy.name())?;
-                Ok(())
-            }
-            DnsConfig::Tcp(addr, iface, proxy, _) => {
-                write!(f, "TCP: {}:{} ", addr.ip(), addr.port())?;
-                if let Some(iface) = iface {
-                    write!(f, "bind: {iface} ")?;
-                }
-                write!(f, "via proxy: {}", proxy.name())?;
-                Ok(())
-            }
-            DnsConfig::Tls(addr, host, iface, proxy, _) => {
-                write!(f, "TLS: {}:{} ", addr.ip(), addr.port())?;
-                if let Some(iface) = iface {
-                    write!(f, "bind: {iface} ")?;
-                }
-                write!(f, "host: {host}")?;
-                write!(f, "via proxy: {}", proxy.name())
-            }
-            DnsConfig::Https(addr, host, iface, proxy, _) => {
-                write!(f, "HTTPS: {}:{} ", addr.ip(), addr.port())?;
-                if let Some(iface) = iface {
-                    write!(f, "bind: {iface} ")?;
-                }
-                write!(f, "host: {host}")?;
-                write!(f, "via proxy: {}", proxy.name())
-            }
-        }
-    }
-}
-
+#[derive(Default)]
 struct Inner {
     c: Option<client::Client<DnsRuntimeProvider>>,
     bg_handle: Option<JoinHandle<()>>,
+    /// Bumped by `reset`: a connection set up before it may use the old
+    /// interface, and is not kept.
+    generation: u64,
 }
+
+const STREAM_QUERY_LIMIT: usize = 32;
+
+/// Leaves time to pass on the truncated reply before the client gives up.
+const TCP_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// DnsClient
 pub struct DnsClient {
+    stream_slots: Option<Semaphore>,
     inner: Arc<RwLock<Inner>>,
+    /// Serializes (re)connects so concurrent queries don't each rebuild the
+    /// stream, without holding `inner` across the connect and its retries.
+    rebuild_lock: tokio::sync::Mutex<()>,
 
-    cfg: DnsConfig,
-    proxy: Arc<dyn OutboundHandler>,
-
-    // debug purpose
-    host: url::Host<String>,
-    port: u16,
-    net: DNSNetMode,
-    iface: Option<OutboundInterface>,
-    ecs: Option<EdnsClientSubnet>,
-    rule_dispatch: Option<Arc<RuleDispatch>>,
+    opts: Opts,
+    /// The address of `opts.host`, looked up on the first connect.
+    ip: OnceCell<IpAddr>,
 }
 
 impl DnsClient {
+    async fn effective_iface(&self) -> Option<OutboundInterface> {
+        match (&self.opts.iface, &self.opts.default_iface) {
+            (Some(iface), _) => Some(iface.clone()),
+            (None, Some(default)) => default.read().await.clone(),
+            (None, None) => None,
+        }
+    }
+
+    /// The current client handle, if its background task is still running.
+    async fn live_client(&self) -> Option<client::Client<DnsRuntimeProvider>> {
+        let inner = self.inner.read().await;
+        match (&inner.c, &inner.bg_handle) {
+            (Some(c), Some(bg)) if !bg.is_finished() => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    /// Connects and publishes the new client. A connection that a reset
+    /// overtook may use the interface from before it: it is dropped, and
+    /// the connect repeated with the current one. Run under `rebuild_lock`.
+    async fn connect(&self) -> anyhow::Result<client::Client<DnsRuntimeProvider>> {
+        loop {
+            let generation = self.inner.read().await.generation;
+            let (client, bg) = self.rebuild_with_retries().await?;
+            if let Some(client) = self.publish(generation, client, bg).await {
+                return Ok(client);
+            }
+            info!(
+                "network changed while connecting, reconnecting: {}",
+                self.id()
+            );
+        }
+    }
+
+    /// Stores the client unless a reset happened since `generation`.
+    async fn publish(
+        &self,
+        generation: u64,
+        client: client::Client<DnsRuntimeProvider>,
+        bg: JoinHandle<()>,
+    ) -> Option<client::Client<DnsRuntimeProvider>> {
+        let mut inner = self.inner.write().await;
+        if inner.generation != generation {
+            bg.abort();
+            return None;
+        }
+        inner.c = Some(client.clone());
+        inner.bg_handle = Some(bg);
+        Some(client)
+    }
+
     /// Rebuild the DNS stream with retries, waiting between attempts.
     /// Observed on iOS: EADDRNOTAVAIL during network transitions can break
     /// DNS client connections; retrying gives the OS time to settle.
@@ -303,8 +601,12 @@ impl DnsClient {
         const MAX_RETRIES: u32 = 3;
         const RETRY_DELAY: Duration = Duration::from_millis(200);
 
+        let addr = self.server_addr().await?;
         for attempt in 0..=MAX_RETRIES {
-            match dns_stream_builder(&self.cfg, self.rule_dispatch.clone()).await {
+            let iface = self.effective_iface().await;
+            match dns_stream_builder(&self.opts, self.opts.net.clone(), addr, iface)
+                .await
+            {
                 Ok(result) => {
                     if attempt > 0 {
                         info!(
@@ -343,155 +645,71 @@ impl DnsClient {
 
 impl DnsClient {
     pub async fn new_client(opts: Opts) -> anyhow::Result<ThreadSafeDNSClient> {
-        // TODO: use proxy to connect?
-
         if matches!(opts.net, DNSNetMode::Dhcp) {
             let host = opts.host.to_string();
-            return Ok(Arc::new(DhcpClient::new(&host, opts.fw_mark).await));
+            return Ok(Arc::new(
+                DhcpClient::new(&host, opts.iface, opts.default_iface, opts.fw_mark)
+                    .await,
+            ));
         }
+        if let url::Host::Domain(domain) = &opts.host
+            && opts.father.is_none()
+        {
+            return Err(Error::DNSError(format!(
+                "unable to resolve DNS hostname {domain} without a default resolver"
+            ))
+            .into());
+        }
+        Ok(Arc::new(Self::with_opts(opts)))
+    }
 
-        let mut ip: Option<IpAddr> = None;
-        let need_resolve = match &opts.host {
-            url::Host::Domain(v) => Some(v),
-            url::Host::Ipv4(v) => {
-                ip = Some(net::IpAddr::V4(*v));
-                None
-            }
-            url::Host::Ipv6(v) => {
-                ip = Some(net::IpAddr::V6(*v));
-                None
-            }
-        };
-
-        let resolved_ip = match need_resolve {
-            Some(domain) => match opts.father {
-                Some(father) => match father.resolve(domain, false).await? {
-                    Some(ip) => Some(ip),
-                    _ => {
-                        return Err(Error::InvalidConfig(format!(
-                            "can't resolve default DNS: {}",
-                            domain
-                        ))
-                        .into());
-                    }
-                },
-                _ => {
-                    return Err(Error::DNSError(format!(
-                        "unable to resolve DNS hostname {} without a default \
-                         resolver",
-                        domain
-                    ))
-                    .into());
-                }
-            },
-            None => None,
-        };
-        let ip = ip.or(resolved_ip).ok_or_else(|| {
-            anyhow!(
-                "invalid DNS host: {}, unable to parse as IP and no default \
-                 resolver",
-                opts.host
-            )
-        })?;
-        match opts.net {
-            DNSNetMode::Udp => {
-                let cfg = DnsConfig::Udp(
-                    net::SocketAddr::new(ip, opts.port),
-                    opts.iface.clone(),
-                    opts.proxy.clone(),
-                    opts.fw_mark,
-                );
-                Ok(Arc::new(Self {
-                    inner: Arc::new(RwLock::new(Inner {
-                        c: None,
-                        bg_handle: None,
-                    })),
-                    cfg,
-                    proxy: opts.proxy,
-                    host: opts.host,
-                    port: opts.port,
-                    net: opts.net,
-                    iface: opts.iface,
-                    ecs: opts.ecs.clone(),
-                    rule_dispatch: opts.rule_dispatch.clone(),
-                }))
-            }
-            DNSNetMode::Tcp => {
-                let cfg = DnsConfig::Tcp(
-                    net::SocketAddr::new(ip, opts.port),
-                    opts.iface.clone(),
-                    opts.proxy.clone(),
-                    opts.fw_mark,
-                );
-                Ok(Arc::new(Self {
-                    inner: Arc::new(RwLock::new(Inner {
-                        c: None,
-                        bg_handle: None,
-                    })),
-
-                    cfg,
-                    proxy: opts.proxy,
-                    host: opts.host,
-                    port: opts.port,
-                    net: opts.net,
-                    iface: opts.iface,
-                    ecs: opts.ecs.clone(),
-                    rule_dispatch: opts.rule_dispatch.clone(),
-                }))
-            }
-            DNSNetMode::DoT => {
-                let cfg = DnsConfig::Tls(
-                    net::SocketAddr::new(ip, opts.port),
-                    opts.host.clone(),
-                    opts.iface.clone(),
-                    opts.proxy.clone(),
-                    opts.fw_mark,
-                );
-                Ok(Arc::new(Self {
-                    inner: Arc::new(RwLock::new(Inner {
-                        c: None,
-                        bg_handle: None,
-                    })),
-                    cfg,
-                    proxy: opts.proxy,
-                    host: opts.host,
-                    port: opts.port,
-                    net: opts.net,
-                    iface: opts.iface,
-                    ecs: opts.ecs.clone(),
-                    rule_dispatch: opts.rule_dispatch.clone(),
-                }))
-            }
-            DNSNetMode::DoH => {
-                let cfg = DnsConfig::Https(
-                    net::SocketAddr::new(ip, opts.port),
-                    opts.host.clone(),
-                    opts.iface.clone(),
-                    opts.proxy.clone(),
-                    opts.fw_mark,
-                );
-                Ok(Arc::new(Self {
-                    inner: Arc::new(RwLock::new(Inner {
-                        c: None,
-                        bg_handle: None,
-                    })),
-
-                    cfg,
-                    proxy: opts.proxy,
-                    host: opts.host,
-                    port: opts.port,
-                    net: opts.net,
-                    iface: opts.iface,
-                    ecs: opts.ecs.clone(),
-                    rule_dispatch: opts.rule_dispatch.clone(),
-                }))
-            }
-            DNSNetMode::Dhcp => unreachable!("."),
+    fn with_opts(opts: Opts) -> Self {
+        let stream_slots = matches!(opts.net, DNSNetMode::Tcp | DNSNetMode::DoT)
+            .then(|| Semaphore::new(STREAM_QUERY_LIMIT));
+        Self {
+            stream_slots,
+            inner: Default::default(),
+            rebuild_lock: Default::default(),
+            opts,
+            ip: OnceCell::new(),
         }
     }
 
+    /// Not looked up in advance: a failure then, such as no network at startup,
+    /// must not disable the nameserver for good.
+    async fn server_addr(&self) -> anyhow::Result<net::SocketAddr> {
+        let lookup = || async {
+            match (&self.opts.host, &self.opts.father) {
+                (url::Host::Ipv4(ip), _) => Ok((*ip).into()),
+                (url::Host::Ipv6(ip), _) => Ok((*ip).into()),
+                (url::Host::Domain(domain), Some(father)) => father
+                    .resolve(domain, false)
+                    .await?
+                    .ok_or_else(|| anyhow!("no address for nameserver {domain}")),
+                (url::Host::Domain(domain), None) => {
+                    Err(anyhow!("no resolver for nameserver {domain}"))
+                }
+            }
+        };
+        let ip = self.ip.get_or_try_init(lookup).await?;
+        Ok((*ip, self.opts.port).into())
+    }
+
+    /// Repeats a query whose UDP reply was cut off.
+    async fn exchange_over_tcp(&self, req: DnsRequest) -> anyhow::Result<Message> {
+        let (client, bg) = dns_stream_builder(
+            &self.opts,
+            DNSNetMode::Tcp,
+            self.server_addr().await?,
+            self.effective_iface().await,
+        )
+        .await?;
+        let _bg = AbortOnDropHandle::new(bg);
+        Ok(client.send(req).first_answer().await?.into_message())
+    }
+
     fn apply_edns_client_subnet(&self, message: &mut Message) {
-        let Some(ecs) = &self.ecs else {
+        let Some(ecs) = &self.opts.ecs else {
             return;
         };
 
@@ -547,11 +765,11 @@ impl DnsClient {
 impl Debug for DnsClient {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DnsClient")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("net", &self.net)
-            .field("iface", &self.iface)
-            .field("proxy", &self.proxy.name())
+            .field("host", &self.opts.host)
+            .field("port", &self.opts.port)
+            .field("net", &self.opts.net)
+            .field("iface", &self.opts.iface)
+            .field("proxy", &self.opts.proxy.name())
             .finish()
     }
 }
@@ -559,177 +777,171 @@ impl Debug for DnsClient {
 #[async_trait]
 impl Client for DnsClient {
     fn id(&self) -> String {
-        format!("{}#{}:{}", self.net, self.host, self.port)
+        format!("{}#{}:{}", self.opts.net, self.opts.host, self.opts.port)
+    }
+
+    async fn reset(&self) {
+        let mut inner = self.inner.write().await;
+        inner.generation += 1;
+        if let Some(bg) = inner.bg_handle.take() {
+            bg.abort();
+        }
+        inner.c = None;
     }
 
     #[instrument(skip(msg), level = "trace")]
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
-        let need_initialize = {
-            let inner = self.inner.read().await;
-            inner.c.is_none()
-                || inner.bg_handle.as_ref().is_none_or(|bg| bg.is_finished())
+        let _permit = match &self.stream_slots {
+            Some(slots) => Some(slots.acquire().await?),
+            None => None,
         };
-        if need_initialize {
-            let mut inner = self.inner.write().await;
-
-            match &inner.bg_handle {
-                Some(bg) => {
-                    if bg.is_finished() {
-                        warn!(
-                            "dns client background task is finished, likely \
-                             connection closed, restarting a new one"
-                        );
-                        let (client, bg) = self.rebuild_with_retries().await?;
-                        inner.c.replace(client);
-                        inner.bg_handle.replace(bg);
-                    } else {
-                        trace!(
-                            "dns client background task is still running, reusing \
-                             existing connection"
-                        );
+        // Neither lock is held across the upstream query: the client handle
+        // is cloned out, and (re)connects run under `rebuild_lock` only.
+        let client = match self.live_client().await {
+            Some(client) => client,
+            None => {
+                let _rebuild = self.rebuild_lock.lock().await;
+                // Another query may have rebuilt the stream while we waited.
+                match self.live_client().await {
+                    Some(client) => client,
+                    None => {
+                        if self.inner.read().await.bg_handle.is_some() {
+                            warn!(
+                                "dns client background task is finished, likely \
+                                 connection closed, restarting a new one"
+                            );
+                        } else {
+                            info!("initializing dns client: {self:?}");
+                        }
+                        self.connect().await?
                     }
                 }
-                _ => {
-                    // initializing client
-                    debug!("initializing dns client: {}", &self.cfg);
-                    let (client, bg) = self.rebuild_with_retries().await?;
-                    inner.c.replace(client);
-                    inner.bg_handle.replace(bg);
-                }
             }
-        }
+        };
 
         let mut outbound = msg.clone();
         self.apply_edns_client_subnet(&mut outbound);
-
-        let mut req = DnsRequest::new(outbound, DnsRequestOptions::default());
-        if req.metadata.id == 0 {
-            req.metadata.id = rand::random::<u16>();
+        if outbound.metadata.id == 0 {
+            outbound.metadata.id = rand::random();
         }
-        self.inner
-            .read()
-            .await
-            .c
-            .as_ref()
-            .unwrap()
-            .send(req)
+        let req = DnsRequest::new(outbound, DnsRequestOptions::default());
+        let response = client
+            .send(req.clone())
             .first_answer()
             .await
-            .map_err(|x| Error::DNSError(x.to_string()).into())
-            .map(|x: op::DnsResponse| x.into_message())
+            .map_err(|err| Error::DNSError(err.to_string()))?
+            .into_message();
+        if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
+            match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
+                Ok(Ok(full)) if !is_server_failure(&full) => return Ok(full),
+                Ok(Ok(full)) => warn!(
+                    "{}: retry over TCP failed: {}",
+                    self.id(),
+                    full.metadata.response_code
+                ),
+                Ok(Err(e)) => warn!("{}: retry over TCP failed: {e:#}", self.id()),
+                Err(_) => warn!("{}: retry over TCP timed out", self.id()),
+            }
+        }
+        Ok(response)
+    }
+}
+
+fn multiplexed_client(
+    stream: impl DnsClientStream,
+    sender: BufDnsStreamHandle,
+) -> (client::Client<DnsRuntimeProvider>, JoinHandle<()>) {
+    // Completed or cancelled queries can still occupy slots until the next
+    // multiplexer poll. Leave room for a full batch of replacements.
+    let mux = DnsMultiplexer::new(stream, sender)
+        .with_timeout(Duration::from_secs(5))
+        .with_max_active_requests(2 * STREAM_QUERY_LIMIT);
+    let (client, bg) = client::Client::from_sender(mux);
+    (client, tokio::spawn(bg))
+}
+
+/// `url::Host` prints an IPv6 address in brackets, which a server name can't
+/// have.
+fn tls_server_name(host: &url::Host<String>) -> Result<ServerName<'static>, Error> {
+    match host {
+        url::Host::Domain(name) => ServerName::try_from(name.clone())
+            .map_err(|e| Error::DNSError(e.to_string())),
+        url::Host::Ipv4(ip) => Ok(IpAddr::V4(*ip).into()),
+        url::Host::Ipv6(ip) => Ok(IpAddr::V6(*ip).into()),
     }
 }
 
 async fn dns_stream_builder(
-    cfg: &DnsConfig,
-    rule_dispatch: Option<Arc<RuleDispatch>>,
+    opts: &Opts,
+    net: DNSNetMode,
+    addr: net::SocketAddr,
+    iface: Option<OutboundInterface>,
 ) -> Result<(client::Client<DnsRuntimeProvider>, JoinHandle<()>), Error> {
-    let dns_resolver = Arc::new(dns::SystemResolver::new(false)?);
-    match cfg {
-        DnsConfig::Udp(addr, iface, proxy, fw_mark) => {
-            let stream = UdpClientStream::builder(
-                *addr,
-                DnsRuntimeProvider::new(
-                    proxy.clone(),
-                    dns_resolver,
-                    iface.clone(),
-                    *fw_mark,
-                    rule_dispatch.clone(),
-                ),
-            )
-            .with_timeout(Some(Duration::from_secs(5)))
-            .build();
+    let runtime = DnsRuntimeProvider::new(
+        opts.proxy.clone(),
+        Arc::new(dns::SystemResolver::new(false)?),
+        iface,
+        opts.fw_mark,
+        opts.rule_dispatch.clone(),
+    );
+    match net {
+        DNSNetMode::Udp => {
+            let stream = UdpClientStream::builder(addr, runtime)
+                .with_timeout(Some(Duration::from_secs(5)))
+                .build();
 
             let (x, y) = client::Client::<DnsRuntimeProvider>::from_sender(stream);
             Ok((x, tokio::spawn(y)))
         }
-        DnsConfig::Tcp(addr, iface, proxy, fw_mark) => {
+        DNSNetMode::Tcp => {
             let (stream_future, sender) = TcpClientStream::new(
-                *addr,
+                addr,
                 None,
                 Some(Duration::from_secs(5)),
-                DnsRuntimeProvider::new(
-                    proxy.clone(),
-                    dns_resolver,
-                    iface.clone(),
-                    *fw_mark,
-                    rule_dispatch.clone(),
-                ),
+                runtime,
             );
 
             let stream = stream_future
                 .await
                 .map_err(|x| Error::DNSError(x.to_string()))?;
-            let (x, y) = client::Client::<DnsRuntimeProvider>::new(stream, sender);
-            Ok((x, tokio::spawn(y)))
+            Ok(multiplexed_client(stream, sender))
         }
-        DnsConfig::Tls(addr, host, iface, proxy, fw_mark) => {
+        DNSNetMode::DoT => {
             let mut tls_config = ClientConfig::builder()
                 .with_root_certificates(GLOBAL_ROOT_STORE.clone())
                 .with_no_client_auth();
             tls_config.alpn_protocols = vec!["dot".into(), "h2".into()];
 
-            let addr = *addr;
-            let host = host.clone();
-            let iface = iface.clone();
-
-            let server_name = ServerName::try_from(host.to_string())
-                .map_err(|e| Error::DNSError(e.to_string()))?;
-            let (stream_future, sender) = tls_client_connect(
-                addr,
-                server_name,
-                Arc::new(tls_config),
-                DnsRuntimeProvider::new(
-                    proxy.clone(),
-                    dns_resolver,
-                    iface.clone(),
-                    *fw_mark,
-                    rule_dispatch.clone(),
-                ),
-            );
+            let server_name = tls_server_name(&opts.host)?;
+            let (stream_future, sender) =
+                tls_client_connect(addr, server_name, Arc::new(tls_config), runtime);
 
             let stream = stream_future
                 .await
                 .map_err(|x| Error::DNSError(x.to_string()))?;
-            let (x, y) = client::Client::<DnsRuntimeProvider>::with_timeout(
-                stream,
-                sender,
-                Duration::from_secs(5),
-            );
-            Ok((x, tokio::spawn(y)))
+            Ok(multiplexed_client(stream, sender))
         }
-        DnsConfig::Https(addr, host, iface, proxy, fw_mark) => {
+        DNSNetMode::DoH => {
             let mut tls_config = ClientConfig::builder()
                 .with_root_certificates(GLOBAL_ROOT_STORE.clone())
                 .with_no_client_auth();
             tls_config.alpn_protocols = vec!["h2".into()];
 
-            let host_ip = match host {
-                url::Host::Ipv4(ip) => Some(IpAddr::V4(*ip)),
-                url::Host::Ipv6(ip) => Some(IpAddr::V6(*ip)),
-                _ => None,
-            };
-            if host_ip == Some(addr.ip()) {
+            if !matches!(opts.host, url::Host::Domain(_)) {
                 tls_config.dangerous().set_certificate_verifier(Arc::new(
                     tls::NoHostnameTlsVerifier::new(),
                 ));
             }
-            let stream = HttpsClientStream::builder(
-                Arc::new(tls_config),
-                DnsRuntimeProvider::new(
-                    proxy.clone(),
-                    dns_resolver,
-                    iface.clone(),
-                    *fw_mark,
-                    rule_dispatch.clone(),
-                ),
-            )
-            .build(*addr, host.to_string().into(), "/dns-query".into())
-            .await
-            .map_err(|x| Error::DNSError(x.to_string()))?;
+            let stream = HttpsClientStream::builder(Arc::new(tls_config), runtime)
+                .build(addr, opts.host.to_string().into(), "/dns-query".into())
+                .await
+                .map_err(|x| Error::DNSError(x.to_string()))?;
 
             let (x, y) = client::Client::<DnsRuntimeProvider>::from_sender(stream);
             Ok((x, tokio::spawn(y)))
+        }
+        DNSNetMode::Dhcp => {
+            Err(Error::DNSError("DHCP has its own client".to_owned()))
         }
     }
 }

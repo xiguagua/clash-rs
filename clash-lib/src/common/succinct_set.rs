@@ -18,124 +18,76 @@ pub struct DomainSet {
 }
 
 impl DomainSet {
+    #[cfg(test)]
     pub fn has(&self, key: &str) -> bool {
-        let key = key
-            .chars()
-            .rev()
-            .map(|x| x.to_ascii_lowercase())
-            .collect::<Vec<_>>();
-        let mut node_id = 0;
-        let mut bm_idx = 0;
+        self.find(key).is_some()
+    }
 
-        struct Cursor {
-            bm_idx: usize,
-            index: usize,
+    /// The rule that matches `key`.
+    pub fn find(&self, key: &str) -> Option<String> {
+        if self.labels.is_empty() {
+            return None;
         }
+        let key = key.as_bytes();
+        // The set holds reversed domains.
+        let key_at = |i: usize| key[key.len() - 1 - i].to_ascii_lowercase();
 
-        let mut stack = vec![];
+        // The reversed rule up to the current node.
+        let mut path = Vec::with_capacity(key.len());
+        let rule = |path: &[u8]| {
+            let rule: Vec<u8> = path.iter().rev().copied().collect();
+            String::from_utf8_lossy(&rule).into_owned()
+        };
 
-        #[derive(PartialEq)]
-        enum State {
-            Restart,
-            Done,
-        }
-
-        let mut i: usize = 0;
-
-        while i < key.len()
-        // i++
-        {
-            let mut state = State::Restart;
-
-            'ctrl: while state == State::Restart {
-                state = State::Done;
-
-                let c = key[i];
-                loop
-                // bm_idx++
-                {
-                    if get_bit(&self.label_bit_map, bm_idx) {
-                        if !stack.is_empty() {
-                            let cursor: Cursor = stack.pop().unwrap();
-                            let next_node_id = count_zeros(
-                                &self.label_bit_map,
-                                &self.ranks,
-                                cursor.bm_idx + 1,
-                            );
-                            let mut next_bm_idx = select_ith_one(
-                                &self.label_bit_map,
-                                &self.ranks,
-                                &self.selects,
-                                next_node_id - 1,
-                            ) + 1;
-
-                            let mut j = cursor.index;
-                            while j < key.len() && key[j] != DOMAIN_STEP as char {
-                                j += 1;
-                            }
-                            if j == key.len() {
-                                if get_bit(&self.leaves, next_node_id as isize) {
-                                    return true;
-                                } else {
-                                    state = State::Restart;
-                                    continue 'ctrl;
-                                }
-                            }
-
-                            while next_bm_idx - next_node_id < self.labels.len() {
-                                if self.labels[next_bm_idx - next_node_id]
-                                    == DOMAIN_STEP
-                                {
-                                    bm_idx = next_bm_idx as isize;
-                                    node_id = next_node_id;
-                                    i = j;
-
-                                    state = State::Restart;
-                                    continue 'ctrl;
-                                }
-                                next_bm_idx += 1;
-                            }
-                        }
-                        return false;
-                    }
-
-                    if self.labels.is_empty() {
-                        return false;
-                    }
-
-                    if self.labels[bm_idx as usize - node_id] == COMPLEX_WILDCARD {
-                        return true;
-                    } else if self.labels[bm_idx as usize - node_id] == WILDCARD {
-                        let cursor = Cursor {
-                            bm_idx: bm_idx as usize,
-                            index: i,
-                        };
-                        stack.push(cursor);
-                    } else if self.labels[bm_idx as usize - node_id] == c as u8 {
-                        break;
-                    }
-
-                    bm_idx += 1;
+        // Branches still to try: a node, how much of the key led to it, and its
+        // label with the length of the path before it.
+        let mut pending = vec![(0, 0, None)];
+        while let Some((node_id, matched, step)) = pending.pop() {
+            if let Some((depth, label)) = step {
+                path.truncate(depth);
+                path.push(label);
+            }
+            if matched == key.len() {
+                if get_bit(&self.leaves, node_id as isize) {
+                    return Some(rule(&path));
                 }
-
-                node_id = count_zeros(
-                    &self.label_bit_map,
-                    &self.ranks,
-                    bm_idx as usize + 1,
-                );
-                bm_idx = select_ith_one(
-                    &self.label_bit_map,
-                    &self.ranks,
-                    &self.selects,
-                    node_id - 1,
-                ) as isize
-                    + 1;
-
-                i += 1;
+                continue;
+            }
+            // A node's labels follow the `1` that closes the previous node.
+            let first = match node_id {
+                0 => 0,
+                id => {
+                    select_ith_one(
+                        &self.label_bit_map,
+                        &self.ranks,
+                        &self.selects,
+                        id - 1,
+                    ) + 1
+                }
+            };
+            for bm_idx in first.. {
+                if get_bit(&self.label_bit_map, bm_idx as isize) {
+                    break;
+                }
+                let label = self.labels[bm_idx - node_id];
+                let matched = if label == COMPLEX_WILDCARD {
+                    path.push(label);
+                    return Some(rule(&path));
+                } else if label == WILDCARD && key_at(matched) != DOMAIN_STEP {
+                    (matched..key.len())
+                        .find(|i| key_at(*i) == DOMAIN_STEP)
+                        .unwrap_or(key.len())
+                } else if label == key_at(matched) {
+                    matched + 1
+                } else {
+                    continue;
+                };
+                // Labels lead to the nodes after the root in order.
+                let step = Some((path.len(), label));
+                pending.push((bm_idx - node_id + 1, matched, step));
             }
         }
-
-        get_bit(&self.leaves, node_id as isize)
+        None
     }
 
     #[cfg(test)]
@@ -148,11 +100,13 @@ impl DomainSet {
 }
 
 impl DomainSet {
+    /// `None` when the parts do not describe a trie. `find` indexes by them
+    /// without further checks.
     pub(crate) fn from_mrs_parts(
         leaves: Vec<u64>,
         label_bit_map: Vec<u64>,
         labels: Vec<u8>,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut set = Self {
             leaves,
             label_bit_map,
@@ -160,8 +114,45 @@ impl DomainSet {
             ranks: Vec::new(),
             selects: Vec::new(),
         };
+        if !set.is_well_formed() {
+            return None;
+        }
         set.init();
-        set
+        Some(set)
+    }
+
+    /// The bitmap lists the nodes breadth first, each as one `0` per label and
+    /// a closing `1`. Every label leads to one node, plus the root. The last
+    /// node is always a leaf, so both bitmaps have a fixed size.
+    fn is_well_formed(&self) -> bool {
+        if self.label_bit_map.is_empty() {
+            return self.labels.is_empty();
+        }
+        let nodes = self.labels.len() + 1;
+        let bits = self.labels.len() + nodes;
+        if self.label_bit_map.len() != bits.div_ceil(64)
+            || self.leaves.len() != nodes.div_ceil(64)
+        {
+            return false;
+        }
+        let (mut zeros, mut ones) = (0, 0);
+        for i in 0..bits {
+            if get_bit(&self.label_bit_map, i as isize) {
+                ones += 1;
+                // No label leads to the next node, so this must be the last.
+                if zeros < ones {
+                    break;
+                }
+            } else {
+                zeros += 1;
+            }
+        }
+        let total_ones: usize = self
+            .label_bit_map
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum();
+        ones == nodes && ones == total_ones
     }
 
     fn init(&mut self) {
@@ -230,11 +221,7 @@ impl DomainSet {
 
                 let next_label = this.labels[(bm_idx - node_id) as usize];
                 current_key.push(next_label as char);
-                let next_node_id = count_zeros(
-                    &this.label_bit_map,
-                    &this.ranks,
-                    bm_idx as usize + 1,
-                );
+                let next_node_id = (bm_idx - node_id) as usize + 1;
                 let next_bm_idx = select_ith_one(
                     &this.label_bit_map,
                     &this.ranks,
@@ -281,6 +268,9 @@ impl<T> From<StringTrie<T>> for DomainSet {
         keys.sort();
 
         let mut rv = DomainSet::default();
+        if keys.is_empty() {
+            return rv;
+        }
 
         let mut l_idx = 0;
 
@@ -350,11 +340,6 @@ fn set_bit(bm: &mut Vec<u64>, i: usize, v: bool) {
     bm[i >> 6] |= (v as u64) << (i & 63);
 }
 
-fn count_zeros(bm: &[u64], ranks: &[i32], i: usize) -> usize {
-    i - ranks[i >> 6] as usize
-        - (bm[i >> 6] & ((1 << (i & 63)) - 1)).count_ones() as usize
-}
-
 fn select_ith_one(bm: &[u64], ranks: &[i32], selects: &[i32], i: usize) -> usize {
     let base = selects[i >> 6] & !63;
     let mut find_ith_one = i as isize - ranks[base as usize >> 6] as isize;
@@ -419,6 +404,126 @@ mod tests {
     }
 
     #[test]
+    fn empty_set_matches_nothing() {
+        let set = super::DomainSet::from(super::StringTrie::<()>::new());
+        assert!(!set.has("example.com"));
+        assert!(!set.has(""));
+    }
+
+    #[test]
+    fn mrs_parts_must_describe_a_trie() {
+        let mut tree = super::StringTrie::new();
+        for d in ["+.example.com", "*.test.org", "a.b.net"] {
+            tree.insert(d, Arc::new(()));
+        }
+        let valid = super::DomainSet::from(tree);
+        let parts = || {
+            (
+                valid.leaves.clone(),
+                valid.label_bit_map.clone(),
+                valid.labels.clone(),
+            )
+        };
+        let build = |(l, b, s): (Vec<u64>, Vec<u64>, Vec<u8>)| {
+            super::DomainSet::from_mrs_parts(l, b, s)
+        };
+        assert!(build(parts()).is_some_and(|s| s.has("www.example.com")));
+        assert!(build((vec![], vec![], vec![])).is_some_and(|s| !s.has("a.com")));
+
+        let mut truncated_labels = parts();
+        truncated_labels.2.pop();
+        assert!(build(truncated_labels).is_none());
+        let mut truncated_bitmap = parts();
+        truncated_bitmap.1.pop();
+        assert!(build(truncated_bitmap).is_none());
+        let mut padded_bitmap = parts();
+        padded_bitmap.1.push(0);
+        assert!(build(padded_bitmap).is_none());
+        let mut all_zero = parts();
+        all_zero.1.fill(0);
+        assert!(build(all_zero).is_none());
+
+        let mut no_leaves = parts();
+        no_leaves.0.clear();
+        assert!(build(no_leaves).is_none());
+
+        // Every accepted bitmap of this size must be safe to search.
+        let mut accepted = 0;
+        for bits in 0..1 << 11 {
+            for labels in [b"+.*a*", b"*.*.*", b"*****", b"aaaaa"] {
+                let set = build((vec![bits], vec![bits], labels.to_vec()));
+                accepted += set.is_some() as usize;
+                for key in ["a", "a.a", "a.a.a.a", "..", ""] {
+                    set.as_ref().map(|s| s.has(key));
+                }
+            }
+        }
+        assert!(accepted > 0);
+    }
+
+    /// What `rule` means, without a trie: `*` is one label, `+.` any number of
+    /// labels and a leading dot at least one.
+    fn rule_matches(rule: &str, host: &str) -> bool {
+        let (min_extra, max_extra, rule) =
+            if let Some(rule) = rule.strip_prefix("+.") {
+                (0, usize::MAX, rule)
+            } else if let Some(rule) = rule.strip_prefix('.') {
+                (1, usize::MAX, rule)
+            } else {
+                (0, 0, rule)
+            };
+        let rule: Vec<_> = rule.split('.').collect();
+        let host: Vec<_> = host.split('.').collect();
+        host.len().checked_sub(rule.len()).is_some_and(|extra| {
+            (min_extra..=max_extra).contains(&extra)
+                && rule
+                    .iter()
+                    .zip(&host[extra..])
+                    .all(|(rule, host)| *rule == "*" || rule == host)
+        })
+    }
+
+    #[test]
+    fn random_sets_match_like_their_rules() {
+        use rand::{RngExt, SeedableRng, seq::IndexedRandom};
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let labels = ["a", "b", "ab", "ba", "c", "*", "*"];
+        for _ in 0..5000 {
+            let mut name = |labels: &[&str], max: usize| {
+                let len = rng.random_range(1..=max);
+                let name: Vec<_> = (0..len)
+                    .filter_map(|_| labels.choose(&mut rng))
+                    .copied()
+                    .collect();
+                (name.join("."), rng.random_range(0..10))
+            };
+            let rules: Vec<_> = (0..4)
+                .map(|_| match name(&labels, 3) {
+                    (rule, 0) => format!("+.{rule}"),
+                    (rule, 1) => format!(".{rule}"),
+                    (rule, _) => rule,
+                })
+                .collect();
+            let mut tree = super::StringTrie::new();
+            for rule in &rules {
+                tree.insert(rule, Arc::new(()));
+            }
+            let set = super::DomainSet::from(tree);
+            for _ in 0..10 {
+                let (host, _) = name(&labels[..5], 4);
+                let expected = rules.iter().any(|rule| rule_matches(rule, &host));
+                let found = set.find(&host);
+                assert_eq!(found.is_some(), expected, "{rules:?} {host}");
+                assert!(
+                    found.iter().all(|rule| rule_matches(rule, &host)),
+                    "{rules:?} {host} {found:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_domain_set_wildcard() {
         let mut tree = super::StringTrie::new();
         let domains = vec![
@@ -452,6 +557,8 @@ mod tests {
         assert!(!set.has("a.www.google.com"));
         assert!(!set.has("test.qq.com"));
         assert!(!set.has("test.test.test.qq.com"));
+        assert!(!set.has("test..baidu.com"));
+        assert!(!set.has("www.baidu."));
 
         test_dump(&key_src, &set);
     }

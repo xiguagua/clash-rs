@@ -6,13 +6,13 @@ use mockall::mock;
 use super::{AnyOutboundHandler, DialWithConnector, OutboundHandler, OutboundType};
 use crate::{
     app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::providers::{
             Provider, ProviderType, ProviderVehicleType,
             proxy_provider::ProxyProvider,
         },
     },
+    proxy::{ConnectedDatagram, ConnectedStream},
     session::Session,
 };
 
@@ -60,7 +60,7 @@ mock! {
             &self,
             sess: &Session,
             resolver: ThreadSafeDNSResolver,
-        ) -> io::Result<BoxedInstrumentedStream>;
+        ) -> io::Result<ConnectedStream>;
 
 
         /// connect to remote target via UDP
@@ -68,7 +68,7 @@ mock! {
             &self,
             sess: &Session,
             resolver: ThreadSafeDNSResolver,
-        ) -> io::Result<BoxedInstrumentedDatagram>;
+        ) -> io::Result<ConnectedDatagram>;
 
         /// relay related
         async fn support_connector(&self) -> crate::proxy::ConnectorType;

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
 use futures::Stream;
 use log::debug;
@@ -11,10 +9,7 @@ use std::{
 use tokio::sync::mpsc;
 
 use crate::{
-    UdpSocket,
-    debug::trace_ip_packet,
-    packet::IpPacket,
-    tcp_listener::{TcpListener, TcpStreamHandle},
+    UdpSocket, debug::trace_ip_packet, packet::IpPacket, tcp_listener::TcpListener,
 };
 
 /// Thin `Stream` wrapper around a bounded `mpsc::Receiver`.
@@ -31,25 +26,6 @@ impl Stream for ReceiverStream {
     }
 }
 
-pub(crate) enum IfaceEvent<'a> {
-    Icmp, // ICMP packet received
-    TcpStream(Box<(smoltcp::socket::tcp::Socket<'a>, Arc<TcpStreamHandle>)>), /* new TCP stream created */
-    TcpSocketReady, // at least one TCP socket is ready to read/write
-    TcpSocketClosed, /* TCP socket closed by the application, e.g. the TcpStream
-                     * is dropped */
-    DeviceReady, // Device generated some packets
-}
-impl std::fmt::Debug for IfaceEvent<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IfaceEvent::Icmp => write!(f, "IfaceEvent::Icmp"),
-            IfaceEvent::TcpStream(_) => write!(f, "IfaceEvent::TcpStream"),
-            IfaceEvent::TcpSocketReady => write!(f, "IfaceEvent::TcpSocketReady"),
-            IfaceEvent::TcpSocketClosed => write!(f, "IfaceEvent::TcpSocketClosed"),
-            IfaceEvent::DeviceReady => write!(f, "IfaceEvent::DeviceReady"),
-        }
-    }
-}
 /// IO of the stack:
 /// Sink to the stack with any IP packets
 /// it will be demultiplexed to the correct protocol handler and each handler
@@ -101,7 +77,21 @@ impl NetStack {
         crate::tcp_listener::TcpListener,
         crate::udp_socket::UdpSocket,
     ) {
-        let (tcp_packet_sender, tcp_packet_receiver) = mpsc::channel::<Packet>(4096);
+        Self::with_tcp_tx_capacity(4096)
+    }
+
+    /// Like [`NetStack::new`] with a custom bound on queued outbound TCP
+    /// packets. Exposed for tests that exercise TUN-side backpressure.
+    #[doc(hidden)]
+    pub fn with_tcp_tx_capacity(
+        tcp_tx_capacity: usize,
+    ) -> (
+        Self,
+        crate::tcp_listener::TcpListener,
+        crate::udp_socket::UdpSocket,
+    ) {
+        let (tcp_packet_sender, tcp_packet_receiver) =
+            mpsc::channel::<Packet>(tcp_tx_capacity);
         // UDP uses a separate bounded channel.  UDP is inherently lossy so
         // drop-on-full (via try_send) is correct; the bound prevents unbounded
         // memory growth if a remote floods responses faster than the consumer
@@ -159,13 +149,10 @@ impl futures::Sink<Packet> for StackSplitSink {
 
     fn poll_ready(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        if self.packet_container.is_none() {
-            std::task::Poll::Ready(Ok(()))
-        } else {
-            std::task::Poll::Pending
-        }
+        // Both inbound channels are unbounded, so flushing never waits.
+        self.poll_flush(cx)
     }
 
     fn start_send(
@@ -178,8 +165,11 @@ impl futures::Sink<Packet> for StackSplitSink {
 
         trace_ip_packet("tun inbound packet", item.data());
 
-        let packet = IpPacket::new_checked(item.data())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // One bad packet must not end the stream of good ones.
+        let Ok(packet) = IpPacket::new_checked(item.data()) else {
+            debug!("dropping invalid IP packet");
+            return Ok(());
+        };
 
         let protocol = packet.protocol();
         if matches!(
@@ -207,13 +197,12 @@ impl futures::Sink<Packet> for StackSplitSink {
         };
 
         match proto {
-            IpProtocol::Udp => match self.udp_inbound.send(item) {
-                Ok(()) => {}
-                Err(e) => {
+            IpProtocol::Udp => {
+                // The UDP socket is gone for good; drop the packet.
+                if let Err(e) = self.udp_inbound.send(item) {
                     debug!("Failed to send UDP packet: {e}");
-                    self.packet_container = Some((e.0, proto));
                 }
-            },
+            }
             IpProtocol::Tcp | IpProtocol::Icmp | IpProtocol::Icmpv6 => {
                 self.tcp_inbound.send(item).map_err(|e| {
                     debug!("Failed to send TCP packet: {e}");
@@ -229,9 +218,9 @@ impl futures::Sink<Packet> for StackSplitSink {
 
     fn poll_close(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::Poll::Ready(Ok(()))
+        self.poll_flush(cx)
     }
 }
 

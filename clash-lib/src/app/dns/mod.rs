@@ -16,18 +16,23 @@ mod filters;
 mod helper;
 pub mod resolver;
 mod rule_dispatch;
+mod rule_sets;
 mod runtime;
 mod server;
 
 pub use config::{Config, EdnsClientSubnet};
 
 pub use filters::PendingMmdb;
-pub use rule_dispatch::{PendingOutboundManager, PendingRouter, RuleDispatch};
+pub use rule_dispatch::RuleDispatch;
+pub use rule_sets::RuleSets;
 
-pub use resolver::{EnhancedResolver, SystemResolver, new as new_resolver};
+pub use resolver::{EnhancedResolver, SystemResolver};
 
 pub use server::DnsRunner;
-#[cfg(feature = "tun")]
+#[cfg(any(
+    feature = "tun",
+    all(feature = "tproxy", any(target_os = "linux", target_os = "android"))
+))]
 pub use server::exchange_with_resolver;
 
 #[async_trait]
@@ -35,6 +40,10 @@ pub trait Client: Sync + Send + Debug {
     /// used to identify the client for logging
     fn id(&self) -> String;
     async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message>;
+
+    /// Drop any established upstream connection so the next exchange opens
+    /// a new one.
+    async fn reset(&self) {}
 }
 
 type ThreadSafeDNSClient = Arc<dyn Client>;
@@ -84,6 +93,12 @@ pub trait ClashResolver: Sync + Send {
                 self.resolve_v6(host, enhanced),
                 self.resolve_v4(host, enhanced),
             );
+            // Preserve a failed dual-stack lookup. Returning an empty success
+            // makes DIRECT issue the same two timed-out questions again.
+            let (v6, v4) = match (v6, v4) {
+                (Err(_), Err(err)) => return Err(err),
+                results => results,
+            };
             let mut addrs = Vec::new();
             if let Ok(Some(v6)) = v6 {
                 addrs.push(std::net::IpAddr::V6(v6));
@@ -105,23 +120,70 @@ pub trait ClashResolver: Sync + Send {
     /// Used for DNS Server
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message>;
 
+    /// Like `exchange`, but never answers from the response cache.
+    async fn exchange_uncached(
+        &self,
+        message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        self.exchange(message).await
+    }
+
     /// Only used for look up fake IP
     async fn reverse_lookup(&self, ip: std::net::IpAddr) -> Option<String>;
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool;
+    /// Whether `ip` falls within the resolver's allocatable fake-IP lease
+    /// range, even if its mapping has been evicted or flushed from the store.
+    async fn is_fake_ip_range(&self, _ip: std::net::IpAddr) -> bool {
+        false
+    }
     fn fake_ip_enabled(&self) -> bool;
+    /// Whether `host` is eligible for a fake IP. This includes names set in
+    /// `hosts`: their upstream service records could bypass that override.
+    async fn answers_with_fake_ip(&self, _host: &str) -> bool {
+        false
+    }
+
+    /// The reply to an A or AAAA query from `hosts` or the fake-IP pool. `None`
+    /// means the query has to be forwarded upstream.
+    async fn local_response(&self, _request: &op::Message) -> Option<op::Message> {
+        None
+    }
 
     fn ipv6(&self) -> bool;
     fn set_ipv6(&self, enable: bool);
 
     fn kind(&self) -> ResolverKind;
 
+    /// Asks `proxy-server-nameserver`, if it is set. See
+    /// [`proxy_server_resolver`].
+    fn proxy_server_resolver(&self) -> Option<ThreadSafeDNSResolver> {
+        None
+    }
+
     /// Clear all in-memory caches (DNS response cache, reverse lookup cache).
     /// Called under memory pressure to free RSS.  Default no-op for resolvers
     /// that don't cache (e.g. SystemResolver).
     async fn clear_cache(&self) {}
 
+    /// Called when the rule provider `name` has new rules, as answers cached
+    /// before that may come from the wrong nameserver.
+    async fn rule_set_loaded(&self, _name: &str) {}
+
+    /// Drop established upstream connections, e.g. after the network changed.
+    async fn reset_connections(&self) {}
+
     /// Clear all fake-ip mappings. Default no-op for resolvers without fake-ip.
     async fn flush_fakeip(&self) {}
+}
+
+/// The resolver that a proxy uses for the address of its own server, as opposed
+/// to the destinations of its connections.
+pub fn proxy_server_resolver(
+    resolver: &ThreadSafeDNSResolver,
+) -> ThreadSafeDNSResolver {
+    resolver
+        .proxy_server_resolver()
+        .unwrap_or_else(|| resolver.clone())
 }
 
 /// Returns the IP address if `host` is a valid IP literal, otherwise `None`.

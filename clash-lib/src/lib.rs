@@ -4,53 +4,36 @@
 #[cfg(feature = "tun")]
 use crate::proxy::tun;
 use crate::{
-    app::{
-        dispatcher::{Dispatcher, StatisticsManager},
-        dns::{self, SystemResolver, ThreadSafeDNSResolver, config::DNSListenAddr},
-        inbound::manager::InboundManager,
-        logging::LogEvent,
-        net::init_net_config,
-        outbound::manager::OutboundManager,
-        profile,
-        router::Router,
-    },
-    common::{
-        auth, dashboard,
-        geodata::{DEFAULT_GEOSITE_DOWNLOAD_URL, GeoDataLookup},
-        http::new_http_client,
-        mmdb::{
-            self, DEFAULT_ASN_MMDB_DOWNLOAD_URL, DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL,
-        },
-    },
-    config::{
-        InternalConfig,
-        def::{self, LogLevel},
-        internal::proxy::OutboundProxy,
-    },
+    app::{dispatcher::Dispatcher, dns, logging},
+    config::{InternalConfig, def},
     runner::Runner,
 };
 
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, LazyLock, OnceLock, RwLock},
 };
 use thiserror::Error;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
-use tracing::{debug, error, info, warn};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tracing::{error, info, warn};
 
-pub mod app;
-pub mod config;
-
+mod app;
 mod common;
+mod components;
+mod config;
 mod proxy;
 mod runner;
 mod session;
 
-use crate::common::{geodata, mmdb::MmdbLookup};
+pub use app::logging::{EventCollector, LogEvent, setup_logging};
+pub use components::RuntimeComponents;
+use components::create_components;
 pub use config::{
     DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,
-    def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef},
+    def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef, LogLevel},
+    listener::InboundOpts,
+    safe_paths::SafePaths,
 };
 
 #[derive(Error, Debug)]
@@ -127,6 +110,55 @@ impl TokioRuntime {
     }
 }
 
+/// Process-level settings that also apply to replacement configurations.
+#[derive(Default)]
+pub struct StartupOverrides {
+    pub controller_ipc: Option<String>,
+    #[cfg(windows)]
+    pub controller_pipe_sddl: Option<String>,
+    pub compatibility: bool,
+    /// The process is the clash-rs binary itself rather than an application
+    /// that embeds the library. Only then may `/restart` and `/upgrade`
+    /// re-run or replace the executable.
+    pub standalone: bool,
+    /// Directory the process was launched from, when it has since changed its
+    /// working directory. A restart returns there, as relative command-line
+    /// arguments refer to it.
+    pub launch_dir: Option<PathBuf>,
+}
+
+impl StartupOverrides {
+    const COMPAT_CACHE: &str = "clash-rs-cache.db";
+    const COMPAT_GEOSITE: &str = "geosite.dat";
+    const COMPAT_MMDB: &str = "Country.mmdb";
+
+    fn profile_cache_name(&self) -> &'static str {
+        if self.compatibility {
+            Self::COMPAT_CACHE
+        } else {
+            "cache.db"
+        }
+    }
+
+    fn apply(&self, config: &mut InternalConfig) {
+        let general = &mut config.general;
+        if let Some(ipc) = &self.controller_ipc {
+            general.controller.external_controller_ipc = Some(ipc.clone());
+        }
+        #[cfg(windows)]
+        general
+            .controller
+            .pipe_sddl
+            .clone_from(&self.controller_pipe_sddl);
+        if self.compatibility {
+            general.mmdb.get_or_insert_with(|| Self::COMPAT_MMDB.into());
+            general
+                .geosite
+                .get_or_insert_with(|| Self::COMPAT_GEOSITE.into());
+        }
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum Config {
     Def(ClashConfigDef),
@@ -136,15 +168,27 @@ pub enum Config {
 }
 
 impl Config {
+    fn checked(mut config: InternalConfig) -> Result<InternalConfig> {
+        #[cfg(feature = "tun")]
+        if config.tun.enable {
+            tun::validate_device_id(&config.tun.device_id)?;
+        }
+        if let Some(root) = config::safe_paths::SafePaths::current() {
+            root.validate(&mut config)?;
+        }
+        Ok(config)
+    }
+
     pub fn try_parse(self) -> Result<InternalConfig> {
-        match self {
+        let config = match self {
             Config::Def(c) => c.try_into(),
             Config::Internal(c) => Ok(c),
             Config::File(file) => {
                 TryInto::<def::Config>::try_into(PathBuf::from(file))?.try_into()
             }
             Config::Str(s) => s.parse::<def::Config>()?.try_into(),
-        }
+        }?;
+        Self::checked(config)
     }
 
     /// Like [`try_parse`] but additionally validates that the YAML source
@@ -160,16 +204,18 @@ impl Config {
             // check for unknown fields.
             other => return other.try_parse(),
         };
-        def::check_unknown_fields(&yaml)?.try_into()
+        Self::checked(def::check_unknown_fields(&yaml)?.try_into()?)
     }
 }
 
+enum ConfigCommand {
+    Reload(Box<Config>, oneshot::Sender<Result<()>>),
+    /// Answers whether any GeoData source is configured (and so updated).
+    UpdateGeo(oneshot::Sender<anyhow::Result<bool>>),
+}
+
 pub struct GlobalState {
-    log_level: LogLevel,
-    #[cfg(feature = "tun")]
-    tunnel_runner: ArcRunner,
-    dns_listener: ArcRunner,
-    reload_tx: mpsc::Sender<(Config, oneshot::Sender<()>)>,
+    reload_tx: mpsc::Sender<ConfigCommand>,
     cwd: String,
     /// Path to the config file used at startup. Used by the dashboard "Reload"
     /// button which sends an empty path to mean "reload current config".
@@ -177,6 +223,18 @@ pub struct GlobalState {
 }
 
 pub fn start_scaffold(opts: Options) -> Result<()> {
+    start_scaffold_with_overrides(opts, StartupOverrides::default())
+}
+
+pub fn start_scaffold_with_overrides(
+    opts: Options,
+    overrides: StartupOverrides,
+) -> Result<()> {
+    #[cfg(windows)]
+    if overrides.standalone {
+        app::process::wait_for_previous_process();
+    }
+
     let rt = opts
         .rt
         .as_ref()
@@ -191,9 +249,7 @@ pub fn start_scaffold(opts: Options) -> Result<()> {
     });
     let config: InternalConfig = opts.config.try_parse()?;
     let cwd = opts.cwd.unwrap_or_else(|| ".".to_string());
-    let (log_tx, _) = broadcast::channel(100);
-
-    let log_collector = app::logging::EventCollector::new(vec![log_tx.clone()]);
+    let log_collector = app::logging::EventCollector::new(vec![LOG_TX.clone()]);
 
     app::logging::setup_logging(
         config.general.log_level,
@@ -207,16 +263,38 @@ pub fn start_scaffold(opts: Options) -> Result<()> {
         let mut token_guard = SHUTDOWN_TOKEN.lock().unwrap();
         token_guard.push(shutdown_token.clone());
     }
-    rt.block_on(async {
-        match start(config, cwd, config_path, log_tx, shutdown_token).await {
+    let result = rt.block_on(async {
+        match start(
+            config,
+            cwd,
+            config_path,
+            LOG_TX.clone(),
+            shutdown_token,
+            overrides,
+        )
+        .await
+        {
             Err(e) => {
                 eprintln!("start error: {e}");
                 Err(e)
             }
             Ok(_) => Ok(()),
         }
-    })
+    });
+    // Dropping the runtime would wait for any blocking task, such as a route
+    // command that hangs, without limit.
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
 }
+
+/// Log events for the API of `start_scaffold`. Kept across restarts, as the
+/// subscriber that feeds it is installed once per process.
+static LOG_TX: LazyLock<broadcast::Sender<LogEvent>> =
+    LazyLock::new(|| broadcast::channel(100).0);
+
+/// How long to wait for leftover tasks once an instance has stopped.
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(1);
 
 /// Start a Clash instance in a background thread with independent lifecycle.
 /// Returns the thread handle and a CancellationToken to shut it down.
@@ -247,11 +325,17 @@ pub fn start_scaffold_instance(
 
         let (log_tx, _) = tokio::sync::broadcast::channel(100);
 
-        if let Err(e) =
-            rt.block_on(start(config, cwd, config_path, log_tx, token_clone))
-        {
+        if let Err(e) = rt.block_on(start(
+            config,
+            cwd,
+            config_path,
+            log_tx,
+            token_clone,
+            StartupOverrides::default(),
+        )) {
             eprintln!("Clash instance error: {}", e);
         }
+        rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     });
 
     Ok((handle, token))
@@ -278,121 +362,200 @@ static CRYPTO_PROVIDER_LOCK: OnceLock<()> = OnceLock::new();
 
 pub fn setup_default_crypto_provider() {
     CRYPTO_PROVIDER_LOCK.get_or_init(|| {
-        #[cfg(feature = "aws-lc-rs")]
-        {
-            _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-        {
-            _ = rustls::crypto::ring::default_provider().install_default();
-        }
+        _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
 pub async fn start(
-    config: InternalConfig,
+    mut config: InternalConfig,
     cwd: String,
     config_path: Option<String>,
     log_tx: broadcast::Sender<LogEvent>,
     shutdown_token: tokio_util::sync::CancellationToken,
+    overrides: StartupOverrides,
 ) -> Result<()> {
     setup_default_crypto_provider();
 
     let cwd = PathBuf::from(cwd);
 
+    #[cfg(windows)]
+    let overrides = StartupOverrides {
+        controller_pipe_sddl: overrides
+            .controller_pipe_sddl
+            .or_else(|| config.general.controller.pipe_sddl.take()),
+        ..overrides
+    };
+    overrides.apply(&mut config);
     // things we need to clone before consuming config
     let controller_cfg = config.general.controller.clone();
-    let log_level = config.general.log_level;
 
-    let components = create_components(cwd.clone(), config).await?;
+    let cache_name = overrides.profile_cache_name();
+    let components =
+        create_components(cwd.clone(), cache_name, config, None).await?;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
+    let process = app::process::ProcessControl::new(
+        overrides.standalone,
+        overrides.launch_dir.clone(),
+    );
 
-    let global_state = Arc::new(Mutex::new(GlobalState {
-        log_level,
-        #[cfg(feature = "tun")]
-        tunnel_runner: components.tun_runner.clone(),
-        dns_listener: components.dns_listener.clone(),
+    let global_state = Arc::new(GlobalState {
         reload_tx,
         cwd: cwd.to_string_lossy().to_string(),
         config_path,
-    }));
+    });
 
     let shared_components = Arc::new(RwLock::new(Arc::new(components)));
+
+    // Stops the API server and the reload loop, on shutdown and on restart.
+    // `shutdown_token` itself is only cancelled from outside.
+    let stop_token = shutdown_token.child_token();
 
     let mut api_runner = Arc::new(app::api::ApiRunner::new(
         controller_cfg.clone(),
         log_tx.clone(),
         shared_components.clone(),
         global_state.clone(),
+        process.clone(),
         cwd.to_string_lossy().to_string(),
-        Some(shutdown_token.child_token()),
+        Some(stop_token.child_token()),
     ));
 
-    // api_runner is not part of components because it requires components to be
-    // initialized before it can be initialized. start it manually.
-    api_runner.run_async();
-
+    // Keep reloads queued until the initial activation finishes.
     {
-        let mut g = global_state.lock().await;
-        let c = shared_components.read().unwrap();
-        #[cfg(feature = "tun")]
-        {
-            g.tunnel_runner = c.tun_runner.clone();
-        }
-        g.dns_listener = c.dns_listener.clone();
+        let components = shared_components.read().unwrap().clone();
+        start_controller_and_activate(&api_runner, &components).await?;
     }
 
-    shared_components.read().unwrap().start_all();
-
     let cwd_clone = cwd.clone();
+    let final_components = shared_components.clone();
 
-    let reload_token = shutdown_token.child_token();
-    let shutdown_components = shared_components.clone();
-    tokio::spawn(async move {
+    let reload_token = stop_token.child_token();
+    let reload_process = process.clone();
+    let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
-        // Listen for config reload signal and reload config
-        while let Some((config, done)) = reload_rx.recv().await {
+        // Listen for config reload signal and reload config. A reload under
+        // way is finished before shutting down, so that the components
+        // left running are the ones stopped.
+        loop {
+            let command = tokio::select! {
+                biased;
+                () = reload_token.cancelled() => break,
+                command = reload_rx.recv() => match command {
+                    Some(command) => command,
+                    None => break,
+                },
+            };
+            let (config, done) = match command {
+                ConfigCommand::Reload(config, done) => (*config, done),
+                ConfigCommand::UpdateGeo(done) => {
+                    let components = shared_components.read().unwrap().clone();
+                    // May download for a while: do not hold up shutting down.
+                    tokio::select! {
+                        biased;
+                        () = reload_token.cancelled() => break,
+                        result = components.update_geo() => {
+                            let _ = done.send(result);
+                        }
+                    }
+                    continue;
+                }
+            };
             info!("reloading config");
-            let config = match config.try_parse() {
+            let mut config = match config.try_parse() {
                 Ok(c) => c,
                 Err(e) => {
                     error!("failed to reload config: {}", e);
+                    let _ = done.send(Err(e));
                     continue;
                 }
             };
 
+            overrides.apply(&mut config);
             let new_controller_cfg = config.general.controller.clone();
-
-            // Flush any coalesced cache.db mutations before create_components
-            // reads cache.db from disk (old components keep running in case
-            // create_components fails).
-            let cache_store = shared_components.read().unwrap().cache_store.clone();
-            cache_store.flush().await;
-
-            let new_components =
-                match create_components(cwd_clone.clone(), config).await {
-                    Ok(c) => Arc::new(c),
-                    Err(e) => {
-                        error!("failed to reload config: {}", e);
-                        continue;
-                    }
-                };
+            let log_level = config.general.log_level;
 
             let old_components = shared_components.read().unwrap().clone();
-
-            old_components.stop_all().await;
-            new_components.start_all();
+            // The new components read the file.
+            old_components.cache_store.flush().await;
+            #[cfg(feature = "tun")]
+            let tun_reload = tun::TunReload::before_bootstrap(
+                &old_components.tun_runner,
+                config.tun.enable,
+            )
+            .await;
+            // Finished even when shutting down: it may already have started
+            // background tasks, which only stopping the components ends.
+            let new_components = match create_components(
+                cwd_clone.clone(),
+                cache_name,
+                config,
+                Some(&old_components),
+            )
+            .await
+            {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    // Shutting down meanwhile: no TUN to bring back.
+                    #[cfg(feature = "tun")]
+                    if !reload_token.is_cancelled() {
+                        tun_reload.bootstrap_failed().await;
+                    }
+                    error!("failed to reload config: {}", e);
+                    let _ = done.send(Err(e));
+                    continue;
+                }
+            };
+            #[cfg(feature = "tun")]
+            let previous_tun = tun_reload.suspend().await;
+            // Shutting down meanwhile (stopping the previous TUN may take a
+            // while): activate nothing. Shutdown stops the previous
+            // components, whose TUN is suspended.
+            if reload_token.is_cancelled() {
+                new_components.stop_listeners().await;
+                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                break;
+            }
+            let activation = async {
+                #[cfg(feature = "tun")]
+                previous_tun
+                    .start_replacement(&new_components.tun_runner)
+                    .await?;
+                if logging::manages_log_level() {
+                    logging::set_log_level(log_level)?;
+                }
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(e) =
+                new_components.stop_on_failed_activation(activation).await
+            {
+                #[cfg(feature = "tun")]
+                if reload_token.is_cancelled() {
+                    new_components.tun_runner.stop().await;
+                } else {
+                    previous_tun
+                        .activation_failed(&new_components.tun_runner)
+                        .await;
+                }
+                error!("failed to activate reloaded config: {e}");
+                let _ = done.send(Err(e));
+                continue;
+            }
+            // Shutting down while the new TUN started: stop it rather than
+            // switch over.
+            if reload_token.is_cancelled() {
+                #[cfg(feature = "tun")]
+                new_components.tun_runner.stop().await;
+                new_components.stop_listeners().await;
+                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                break;
+            }
+            old_components.stop_listeners().await;
+            new_components.apply_runtime_settings().await;
+            new_components.start_listeners();
             tokio::task::yield_now().await;
             *shared_components.write().unwrap() = new_components.clone();
-            {
-                let mut g = global_state.lock().await;
-                #[cfg(feature = "tun")]
-                {
-                    g.tunnel_runner = new_components.tun_runner.clone();
-                }
-                g.dns_listener = new_components.dns_listener.clone();
-            }
 
             if new_controller_cfg != current_controller_cfg {
                 info!("controller config changed, restarting API server");
@@ -403,6 +566,7 @@ pub async fn start(
                     log_tx.clone(),
                     shared_components.clone(),
                     global_state.clone(),
+                    reload_process.clone(),
                     cwd_clone.to_string_lossy().to_string(),
                     Some(reload_token.child_token()),
                 ));
@@ -411,461 +575,75 @@ pub async fn start(
                 current_controller_cfg = new_controller_cfg;
             }
 
-            let _ = done.send(());
+            let _ = done.send(Ok(()));
         }
+        // Release the API listener before the process restarts or `start`
+        // returns.
+        api_runner.shutdown();
+        let _ = api_runner.join().await;
         Ok::<(), Error>(())
     });
 
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => { result.map_err(Error::Io)?; }
-        _ = shutdown_token.cancelled() => {}
+    // Signals are the host's to handle: clash-bin cancels the token on
+    // Ctrl-C and SIGTERM.
+    let restarting = tokio::select! {
+        () = shutdown_token.cancelled() => false,
+        () = process.restart_requested() => true,
+    };
+
+    info!("shutting down");
+    stop_token.cancel();
+    // Owns all that is left to stop: a reload under way stops what it built
+    // once it sees the shutdown, then the components in use are stopped.
+    let mut stop = Box::pin(async move {
+        let _ = reload_task.await;
+        let components = final_components.read().unwrap().clone();
+        #[cfg(feature = "tun")]
+        components.tun_runner.stop().await;
+        components.stop_listeners().await;
+        components.statistics_manager.stop().await;
+        components.cache_store.stop().await;
+    });
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut stop)
+        .await
+        .is_err()
+    {
+        let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
+        error!("{msg}, exiting anyway");
+        // Clean-up goes on for as long as the runtime runs: a host process
+        // that keeps it gets everything stopped once the stuck call returns.
+        // Do not start another instance on top of it.
+        tokio::spawn(stop);
+        return Err(Error::Operation(msg));
     }
-    let components_to_flush = shutdown_components.read().unwrap().clone();
-    components_to_flush.cache_store.stop().await;
+    // A shutdown asked for while cleaning up for a restart wins over it.
+    if restarting && !shutdown_token.is_cancelled() {
+        let e = process.exec_self();
+        error!("failed to restart: {e}");
+        return Err(Error::Io(e));
+    }
     Ok(())
 }
 
-pub struct RuntimeComponents {
-    pub cache_store: profile::ThreadSafeCacheFile,
-    pub dns_resolver: ThreadSafeDNSResolver,
-    pub outbound_manager: Arc<OutboundManager>,
-    pub router: Arc<Router>,
-    pub dispatcher: Arc<Dispatcher>,
-    pub statistics_manager: Arc<StatisticsManager>,
-
-    #[cfg(feature = "tun")]
-    pub tun_runner: ArcRunner,
-    pub dns_listener: ArcRunner,
-    pub inbound_manager: Arc<InboundManager>,
-    pub dns_listen: DNSListenAddr,
-    pub dns_enabled: bool,
+async fn start_controller_and_activate(
+    api: &app::api::ApiRunner,
+    components: &RuntimeComponents,
+) -> Result<()> {
+    // Recreating a Wintun adapter can exceed the service manager's
+    // deadline for opening the controller pipe.
+    api.run_async();
+    if let Err(e) = components.activate().await {
+        api.shutdown();
+        let _ = api.join().await;
+        return Err(e);
+    }
+    Ok(())
 }
 
-impl RuntimeComponents {
-    pub fn start_all(&self) {
-        #[cfg(feature = "tun")]
-        self.tun_runner.run_async();
-        self.dns_listener.run_async();
-        self.inbound_manager.run_async();
-    }
-
-    pub async fn stop_all(&self) {
-        #[cfg(feature = "tun")]
-        {
-            self.tun_runner.shutdown();
-            let _ = self.tun_runner.join().await;
-        }
-        self.dns_listener.shutdown();
-        let _ = self.dns_listener.join().await;
-        self.inbound_manager.shutdown();
-        let _ = self.inbound_manager.join().await;
-        self.statistics_manager.stop().await;
-        self.cache_store.stop().await;
-    }
-}
-
-async fn create_components(
-    cwd: PathBuf,
-    config: InternalConfig,
-) -> Result<RuntimeComponents> {
-    if config.tun.enable {
-        debug!("tun enabled, initializing default outbound interface");
-        init_net_config(config.tun.so_mark).await;
-    }
-
-    let cancellation_token = tokio_util::sync::CancellationToken::new();
-
-    debug!("initializing cache store");
-    let cache_store = profile::ThreadSafeCacheFile::new(
-        cwd.join("cache.db").as_path().to_str().unwrap(),
-        config.profile.store_selected,
-    );
-
-    let system_resolver = Arc::new(
-        SystemResolver::new(config.dns.ipv6)
-            .map_err(|x| Error::DNSError(x.to_string()))?,
-    );
-
-    debug!("initializing bootstrap outbounds");
-
-    let plain_outbounds = OutboundManager::load_plain_outbounds(
-        config
-            .proxies
-            .into_values()
-            .filter_map(|x| match x {
-                OutboundProxy::ProxyServer(s) => Some(s),
-                _ => None,
-            })
-            .collect(),
-    );
-
-    // Create a shared outbound registry seeded with plain outbounds.
-    // After OutboundManager is initialized it will be extended with all
-    // handlers (plain + proxy groups + provider proxies), so DNS clients
-    // and the HTTP client can use any of them for bootstrap traffic.
-    let outbound_registry = Arc::new(tokio::sync::RwLock::new(
-        plain_outbounds
-            .iter()
-            .map(|x| (x.name().to_string(), x.clone()))
-            .collect(),
-    ));
-
-    let client =
-        new_http_client(system_resolver.clone(), Some(outbound_registry.clone()))
-            .map_err(|x| Error::DNSError(x.to_string()))?;
-
-    // Download the dashboard if both `external-ui` and `external-ui-url` are
-    // configured and the directory is absent or empty. This is done here so
-    // it can use the proxy-aware HTTP client (plain outbound handlers are
-    // already loaded into the registry at this point).
-    if let (Some(ui_path), Some(download_url)) = (
-        &config.general.controller.external_ui,
-        &config.general.controller.external_ui_download_url,
-    ) {
-        let dir = cwd.join(ui_path);
-        let url = download_url.clone();
-        dashboard::download_dashboard(dir, &url, &client)
-            .await
-            .unwrap_or_else(|e| warn!("dashboard download failed: {}", e));
-    }
-
-    debug!("initializing dns resolver");
-    // Clone the dns.listen for the DNS Server later before we consume the
-    // config TODO: we should separate the DNS resolver and DNS server
-    // config here
-    let dns_listen = config.dns.listen.clone();
-    let dns_enable = config.dns.enable;
-
-    // Extract the country MMDB file/url config early so they can be consumed
-    // here, while the actual MMDB loading happens after OutboundManager (like
-    // geodata and asn_mmdb) so it benefits from the fully-populated outbound
-    // registry when downloading the file.
-    let country_mmdb_file = config.general.mmdb;
-    let country_mmdb_download_url = config.general.mmdb_download_url;
-
-    // Create a shared pending handle that the DNS resolver's GeoIPFilter holds.
-    // It starts empty and is populated once the MMDB is loaded below.
-    let pending_country_mmdb: Option<dns::PendingMmdb> = country_mmdb_file
-        .as_ref()
-        .map(|_| Arc::new(OnceLock::new()));
-
-    // When `dns.respect-rules` is true, share a `RuleDispatch` between the
-    // resolver and the (later-built) router + outbound manager. The DNS
-    // runtime provider consults the OnceLocks at dial time and falls back to
-    // DIRECT until they are populated.
-    let rule_dispatch: Option<Arc<dns::RuleDispatch>> = if config.dns.respect_rules {
-        Some(dns::RuleDispatch::new())
-    } else {
-        None
-    };
-
-    let dns_resolver = dns::new_resolver(
-        config.dns,
-        Some(cache_store.clone()),
-        pending_country_mmdb.clone(),
-        outbound_registry.clone(),
-        rule_dispatch.clone(),
-    )
-    .await;
-
-    debug!("initializing outbound manager");
-    let outbound_manager = Arc::new(
-        OutboundManager::new_with_rate_limits(
-            plain_outbounds,
-            config
-                .proxy_groups
-                .into_values()
-                .filter_map(|x| match x {
-                    OutboundProxy::ProxyGroup(g) => Some(g),
-                    _ => None,
-                })
-                .collect(),
-            config.proxy_providers,
-            config.proxy_names,
-            dns_resolver.clone(),
-            cache_store.clone(),
-            cwd.to_string_lossy().to_string(),
-            config.general.routing_mask,
-            outbound_registry.clone(),
-            config.proxy_rate_limits,
-        )
-        .await?,
-    );
-
-    if let Some(rd) = &rule_dispatch
-        && rd.outbound_manager.set(outbound_manager.clone()).is_err()
-    {
-        warn!(
-            "RuleDispatch outbound_manager OnceLock was already set — this is \
-             unexpected and indicates a double-initialization bug"
-        );
-    }
-
-    debug!("initializing mmdb");
-    let country_mmdb = if let Some(ref mmdb_file) = country_mmdb_file {
-        let mmdb = Arc::new(
-            mmdb::Mmdb::new(
-                cwd.join(mmdb_file),
-                country_mmdb_download_url
-                    .unwrap_or(DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL.to_string()),
-                client.clone(),
-            )
-            .await?,
-        ) as MmdbLookup;
-        // Populate the shared handle so the DNS resolver's GeoIPFilter can use
-        // it. Any inflight DNS fallback-IP filtering that ran before this point
-        // will have been permissive (MMDB absent = pass-through), which is the
-        // safe default during startup.
-        if let Some(pending) = &pending_country_mmdb
-            && pending.set(mmdb.clone()).is_err()
-        {
-            warn!(
-                "country MMDB OnceLock was already set — this is unexpected and \
-                 indicates a double-initialization bug"
-            );
-        }
-        Some(mmdb)
-    } else {
-        debug!("country mmdb not set, skipping");
-        None
-    };
-
-    debug!("initializing geosite");
-    let geodata = if let Some(geosite_file) = config.general.geosite {
-        Some(Arc::new(
-            geodata::GeoData::new(
-                cwd.join(&geosite_file),
-                config
-                    .general
-                    .geosite_download_url
-                    .unwrap_or(DEFAULT_GEOSITE_DOWNLOAD_URL.to_string()),
-                client.clone(),
-            )
-            .await?,
-        ) as GeoDataLookup)
-    } else {
-        debug!("geosite not set, skipping");
-        None
-    };
-
-    debug!("initializing country asn mmdb");
-    let asn_mmdb = if let Some(asn_mmdb_name) = config.general.asn_mmdb {
-        Some(Arc::new(
-            mmdb::Mmdb::new(
-                cwd.join(&asn_mmdb_name),
-                config
-                    .general
-                    .asn_mmdb_download_url
-                    .unwrap_or(DEFAULT_ASN_MMDB_DOWNLOAD_URL.to_string()),
-                client.clone(),
-            )
-            .await?,
-        ) as MmdbLookup)
-    } else {
-        debug!("ASN mmdb not found and not configured for download, skipping");
-        None
-    };
-
-    debug!("initializing router");
-    let router = Arc::new(
-        Router::new(
-            config.rules,
-            config.rule_providers,
-            dns_resolver.clone(),
-            country_mmdb,
-            asn_mmdb,
-            geodata,
-            cwd.to_string_lossy().to_string(),
-        )
-        .await,
-    );
-
-    if let Some(rd) = &rule_dispatch
-        && rd.router.set(router.clone()).is_err()
-    {
-        warn!(
-            "RuleDispatch router OnceLock was already set — this is unexpected and \
-             indicates a double-initialization bug"
-        );
-    }
-
-    let statistics_manager = StatisticsManager::new();
-
-    // Inject the DNS resolver so statistics_manager can clear DNS caches
-    // under memory pressure (see check_memory_pressure).
-    statistics_manager
-        .set_dns_resolver(dns_resolver.clone())
-        .await;
-
-    debug!("initializing dispatcher");
-    let dispatcher = Arc::new(Dispatcher::new(
-        outbound_manager.clone(),
-        router.clone(),
-        dns_resolver.clone(),
-        config.general.mode,
-        statistics_manager.clone(),
-        config.experimental.as_ref().and_then(|e| e.tcp_buffer_size),
-    ));
-
-    let closed_flows_cap = config
-        .experimental
-        .as_ref()
-        .and_then(|e| e.closed_flows_cap)
-        .unwrap_or(crate::app::dispatcher::DEFAULT_CLOSED_FLOWS_CAP);
-    crate::app::dispatcher::set_closed_flows_cap(closed_flows_cap);
-
-    // Set AnyTLS buffer sizes from experimental config (or reset to defaults)
-    let duplex = config
-        .experimental
-        .as_ref()
-        .and_then(|exp| exp.anytls_duplex_buffer_size)
-        .unwrap_or(16 * 1024);
-    let relay = config
-        .experimental
-        .as_ref()
-        .and_then(|exp| exp.anytls_relay_buffer_size)
-        .unwrap_or(4 * 1024);
-    crate::proxy::anytls::set_buffer_config(duplex, relay);
-
-    debug!("initializing authenticator");
-    let authenticator = Arc::new(auth::PlainAuthenticator::new(config.users));
-
-    debug!("initializing inbound manager");
-    let inbound_manager = Arc::new(
-        InboundManager::new(
-            dispatcher.clone(),
-            authenticator,
-            config.listeners,
-            Some(cancellation_token.child_token()),
-            Some(dns_resolver.clone()),
-        )
-        .await,
-    );
-    if !config.inbound_providers.is_empty() {
-        debug!("loading inbound providers");
-        inbound_manager
-            .load_inbound_providers(
-                cwd.to_string_lossy().to_string(),
-                config.inbound_providers,
-                dns_resolver.clone(),
-            )
-            .await;
-    }
-
-    #[cfg(feature = "tun")]
-    debug!("initializing tun runner");
-    #[cfg(feature = "tun")]
-    let tun_runner: ArcRunner = Arc::new(tun::TunRunner::new(
-        config.tun,
-        dispatcher.clone(),
-        dns_resolver.clone(),
-        Some(cancellation_token.child_token()),
-    )?);
-
-    debug!("initializing dns listener");
-    let dns_listener: ArcRunner = Arc::new(dns::DnsRunner::new(
-        dns_enable,
-        dns_listen.clone(),
-        dns_resolver.clone(),
-        &cwd,
-        Some(cancellation_token.child_token()),
-    ));
-
-    info!("all components initialized");
-    Ok(RuntimeComponents {
-        cache_store,
-        dns_resolver,
-        outbound_manager,
-        router,
-        dispatcher,
-        statistics_manager,
-        inbound_manager,
-        #[cfg(feature = "tun")]
-        tun_runner,
-        dns_listener,
-        dns_listen,
-        dns_enabled: dns_enable,
-    })
-}
+/// How long shutting down may take before the process exits regardless. Only
+/// a stuck route command, device or download could take this long.
+const SHUTDOWN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 #[cfg(test)]
-mod tests {
-    use crate::{Config, Options, TokioRuntime, shutdown, start_scaffold};
-    use std::{sync::Once, thread, time::Duration};
-
-    static INIT: Once = Once::new();
-
-    pub fn initialize() {
-        INIT.call_once(|| {
-            env_logger::init();
-            crate::setup_default_crypto_provider();
-        });
-    }
-
-    #[test]
-    fn tokio_runtime_with_threads_mapping() {
-        assert_eq!(TokioRuntime::with_threads(0), TokioRuntime::MultiThread);
-        assert_eq!(TokioRuntime::with_threads(1), TokioRuntime::SingleThread);
-        assert_eq!(
-            TokioRuntime::with_threads(2),
-            TokioRuntime::MultiThreadWithWorkers(2)
-        );
-        assert_eq!(
-            TokioRuntime::with_threads(4),
-            TokioRuntime::MultiThreadWithWorkers(4)
-        );
-    }
-
-    #[test]
-    fn tokio_runtime_build_honors_worker_count() {
-        let single = TokioRuntime::SingleThread.build().unwrap();
-        assert_eq!(
-            single.handle().runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::CurrentThread
-        );
-
-        let two = TokioRuntime::MultiThreadWithWorkers(2).build().unwrap();
-        assert_eq!(
-            two.handle().runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
-        );
-        assert_eq!(two.metrics().num_workers(), 2);
-
-        let clamped = TokioRuntime::MultiThreadWithWorkers(0).build().unwrap();
-        assert_eq!(
-            clamped.handle().runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
-        );
-        assert_eq!(clamped.metrics().num_workers(), 1);
-    }
-
-    #[test]
-    fn start_and_stop() {
-        let conf = r#"
-        socks-port: 7891
-        bind-address: 127.0.0.1
-        mmdb: "tests/data/Country.mmdb"
-        proxies:
-          - {name: DIRECT_alias, type: direct}
-          - {name: REJECT_alias, type: reject}
-        "#;
-
-        let handle = thread::spawn(|| {
-            start_scaffold(Options {
-                config: Config::Str(conf.to_string()),
-                cwd: None,
-                rt: None,
-                log_file: None,
-                config_path: None,
-            })
-            .unwrap()
-        });
-
-        thread::spawn(|| {
-            thread::sleep(Duration::from_secs(3));
-            assert!(shutdown());
-        });
-
-        handle.join().unwrap();
-    }
-}
+mod tests;

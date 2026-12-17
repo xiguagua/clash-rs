@@ -1,5 +1,6 @@
 mod grpc;
 mod h2;
+pub(crate) mod message_io;
 mod reality;
 #[cfg(feature = "shadowsocks")]
 mod shadow_tls;
@@ -22,7 +23,7 @@ pub use simple_obfs::{
     SimpleOBFSMode, SimpleOBFSOption, SimpleObfsHttp, SimpleObfsTLS,
 };
 pub use splice_tls::VisionOptions;
-pub use tls::Client as TlsClient;
+pub use tls::{Client as TlsClient, TLSOptions};
 #[cfg(feature = "shadowsocks")]
 pub use v2ray::{V2RayOBFSOption, V2rayWsClient};
 pub use ws::Client as WsClient;
@@ -36,7 +37,7 @@ pub trait Transport: Send + Sync {
     ) -> std::io::Result<super::AnyStream>;
 
     /// Like `proxy_stream`, but additionally returns a `VisionOptions` for
-    /// transports that support XTLS-splice (Reality).  The default
+    /// transports that support XTLS-splice (TLS and Reality).  The default
     /// implementation delegates to `proxy_stream` and returns `None`,
     /// meaning no splice is available.
     async fn proxy_stream_spliced(
@@ -99,6 +100,7 @@ impl TransportLayer {
         stream: super::AnyStream,
     ) -> std::io::Result<(super::AnyStream, Option<VisionOptions>)> {
         match self {
+            Self::Tls(t) => Transport::proxy_stream_spliced(t, stream).await,
             Self::Reality(t) => Transport::proxy_stream_spliced(t, stream).await,
             other => Ok((other.wrap(stream).await?, None)),
         }

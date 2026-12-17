@@ -58,7 +58,6 @@ async fn integration_test() {
         then.status(200).body("Mock response for testing");
     });
 
-    // 使用 reqwest 客户端发送请求
     let client = reqwest::Client::new();
 
     let response = client
@@ -83,7 +82,6 @@ async fn integration_test() {
 
     wait_port_ready(8899).expect("Proxy port is not ready");
 
-    // 使用 reqwest 通过 SOCKS5 代理发送请求
     let proxy = reqwest::Proxy::all("socks5://127.0.0.1:8899")
         .expect("Failed to create proxy");
 
@@ -437,4 +435,69 @@ async fn integration_test_udp_session_isolation() {
 
     assert_eq!(data_a, b"from-A", "client A received wrong payload");
     assert_eq!(data_b, b"from-B", "client B received wrong payload");
+}
+
+/// `ws://` through the HTTP proxy: after `101` the connection is a tunnel.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_proxy_forwards_protocol_upgrades() -> anyhow::Result<()> {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target = server.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = server.accept().await?;
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await?);
+        }
+        // The first frame may come with the response.
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\r\nhello",
+            )
+            .await?;
+        let (mut r, mut w) = stream.split();
+        tokio::io::copy(&mut r, &mut w).await?;
+        anyhow::Ok(String::from_utf8(request)?)
+    });
+
+    let port = common::alloc_ports(1);
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(format!(
+                "port: {port}\nbind-address: 127.0.0.1\nmode: direct\n"
+            )),
+            cwd: None,
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port],
+    )?;
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    client
+        .write_all(
+            format!(
+                "GET ws://{target}/ws HTTP/1.1\r\nHost: {target}\r\nConnection: \
+                 Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let echoed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut response = vec![];
+        while !response.ends_with(b"\r\n\r\nhello") {
+            response.push(client.read_u8().await?);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 101"));
+        client.write_all(b"ping").await?;
+        client.shutdown().await?;
+        let mut echoed = vec![];
+        client.read_to_end(&mut echoed).await?;
+        anyhow::Ok(echoed)
+    })
+    .await??;
+    assert_eq!(echoed, b"ping");
+    let request = server.await??.to_lowercase();
+    assert!(request.contains("upgrade: websocket"), "{request}");
+    Ok(())
 }

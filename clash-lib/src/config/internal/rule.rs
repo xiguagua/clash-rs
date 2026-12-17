@@ -1,5 +1,20 @@
-use crate::{Error, app::router::rules::port::PortRange};
+use crate::{Error, common::domain_name::normalize_domain};
 use std::{fmt::Display, str::FromStr};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortRange {
+    Single(u16),
+    Range(u16, u16),
+}
+
+impl PortRange {
+    pub fn contains(&self, port: u16) -> bool {
+        match self {
+            Self::Single(p) => *p == port,
+            Self::Range(start, end) => port >= *start && port <= *end,
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct RuleOptions {
@@ -80,6 +95,10 @@ pub enum RuleKind {
         ipnet: ipnet::IpNet,
         target: String,
     },
+    IpAsn {
+        asn: u32,
+        target: String,
+    },
     SrcCidr {
         ipnet: ipnet::IpNet,
         target: String,
@@ -137,7 +156,8 @@ impl From<RuleKind> for RuleType {
     }
 }
 
-fn split_rule_tokens(line: &str) -> Vec<&str> {
+/// Split on commas outside parentheses.
+pub(crate) fn split_rule_tokens(line: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = 0usize;
     let mut depth = 0i32;
@@ -154,6 +174,57 @@ fn split_rule_tokens(line: &str) -> Vec<&str> {
     }
     tokens.push(line[start..].trim());
     tokens
+}
+
+/// Inspect leaf types without constructing matchers or loading rule providers.
+/// Skip each leaf's entire payload, including balanced regex groups.
+pub(crate) fn composite_leaves(
+    mut expression: &str,
+) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        loop {
+            let inner = expression.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '(' | ')' | ',')
+            });
+            let (kind, rest) = inner.split_once(',')?;
+            let kind = kind.trim();
+            expression = rest;
+            if matches!(kind, "AND" | "OR" | "NOT") {
+                continue;
+            }
+            let mut depth = 0;
+            for (end, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => {
+                        expression = &rest[end + 1..];
+                        return Some((kind, rest[..end].trim()));
+                    }
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            return None;
+        }
+    })
+}
+
+// Profiles can be shared across platforms. Recognize both Unix and Windows
+// paths regardless of the host running the configuration check.
+fn process_path_warning(path: &str) -> Option<String> {
+    if path.starts_with('/')
+        || path.starts_with(r"\\")
+        || matches!(
+            path.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+        )
+    {
+        return None;
+    }
+    Some(format!(
+        "PROCESS-PATH {path:?} no longer matches name fragments. Use the full \
+         executable path or PROCESS-NAME for an exact process name."
+    ))
 }
 
 /// Parses port configurations into a list of [`PortRange`].
@@ -214,6 +285,7 @@ impl RuleType {
             | RuleKind::GeoIP { target, .. }
             | RuleKind::GeoSite { target, .. }
             | RuleKind::IpCidr { target, .. }
+            | RuleKind::IpAsn { target, .. }
             | RuleKind::SrcCidr { target, .. }
             | RuleKind::SRCPort { target, .. }
             | RuleKind::DSTPort { target, .. }
@@ -259,6 +331,7 @@ impl Display for RuleType {
             RuleKind::GeoIP { .. } => write!(f, "GEOIP"),
             RuleKind::GeoSite { .. } => write!(f, "GEOSITE"),
             RuleKind::IpCidr { .. } => write!(f, "IP-CIDR"),
+            RuleKind::IpAsn { .. } => write!(f, "IP-ASN"),
             RuleKind::SrcCidr { .. } => write!(f, "SRC-IP-CIDR"),
             RuleKind::SRCPort { .. } => write!(f, "SRC-PORT"),
             RuleKind::DSTPort { .. } => write!(f, "DST-PORT"),
@@ -287,11 +360,49 @@ impl RuleType {
         target: &str,
         params: Option<Vec<&str>>,
     ) -> Result<Self, Error> {
+        let rule = Self::from_parts(proto, payload, target, params)?;
+        for warning in rule.process_path_warnings() {
+            // Initial CLI parsing runs before logging is configured.
+            if tracing::dispatcher::get_default(|d| {
+                d.is::<tracing::subscriber::NoSubscriber>()
+            }) {
+                eprintln!("warning: {warning}");
+            } else {
+                tracing::warn!("{warning}");
+            }
+        }
+        Ok(rule)
+    }
+
+    // Configuration-only checks finish before the router builds composites.
+    fn process_path_warnings(&self) -> impl Iterator<Item = String> {
+        let (direct, expr) = match self.kind() {
+            RuleKind::ProcessPath { process_path, .. } => {
+                (Some(process_path.as_str()), "")
+            }
+            RuleKind::Composite { expression, .. } => (None, expression.as_str()),
+            _ => (None, ""),
+        };
+        let nested = composite_leaves(expr)
+            .filter_map(|(kind, path)| (kind == "PROCESS-PATH").then_some(path));
+        direct
+            .into_iter()
+            .chain(nested)
+            .filter_map(process_path_warning)
+    }
+
+    /// Composite leaves already had migration checks on the enclosing rule.
+    pub(crate) fn from_parts(
+        proto: &str,
+        payload: &str,
+        target: &str,
+        params: Option<Vec<&str>>,
+    ) -> Result<Self, Error> {
         let options = RuleOptions::parse(params)?;
 
         let kind = match proto {
             "DOMAIN" => Ok(RuleKind::Domain {
-                domain: payload.to_string(),
+                domain: normalize_domain(payload),
                 target: target.to_string(),
             }),
             "DOMAIN-REGEX" => Ok(RuleKind::DomainRegex {
@@ -302,11 +413,11 @@ impl RuleType {
                 target: target.to_string(),
             }),
             "DOMAIN-SUFFIX" => Ok(RuleKind::DomainSuffix {
-                domain_suffix: payload.to_string(),
+                domain_suffix: normalize_domain(payload),
                 target: target.to_string(),
             }),
             "DOMAIN-KEYWORD" => Ok(RuleKind::DomainKeyword {
-                domain_keyword: payload.to_string(),
+                domain_keyword: normalize_keyword(payload),
                 target: target.to_string(),
             }),
             "GEOSITE" => Ok(RuleKind::GeoSite {
@@ -319,6 +430,12 @@ impl RuleType {
             }),
             "IP-CIDR" | "IP-CIDR6" => Ok(RuleKind::IpCidr {
                 ipnet: payload.parse()?,
+                target: target.to_string(),
+            }),
+            "IP-ASN" => Ok(RuleKind::IpAsn {
+                asn: payload.parse().map_err(|_| {
+                    Error::InvalidConfig(format!("invalid AS number: {payload}"))
+                })?,
                 target: target.to_string(),
             }),
             "SRC-IP-CIDR" => Ok(RuleKind::SrcCidr {
@@ -402,12 +519,17 @@ impl RuleType {
             ))),
         }?;
 
+        // `no-resolve` applies to IP based rules and to RULE-SET (commonly
+        // used with ipcidr providers, e.g.
+        // `RULE-SET,cncidr,DIRECT,no-resolve`).
         if options.no_resolve
             && !matches!(
                 &kind,
                 RuleKind::GeoIP { .. }
                     | RuleKind::IpCidr { .. }
+                    | RuleKind::IpAsn { .. }
                     | RuleKind::SrcCidr { .. }
+                    | RuleKind::RuleSet { .. }
             )
         {
             return Err(Error::InvalidConfig(format!(
@@ -447,9 +569,54 @@ impl FromStr for RuleType {
     }
 }
 
+/// A part of a name, mapped as IDNA maps the names it is compared with.
+fn normalize_keyword(keyword: &str) -> String {
+    if !keyword.is_ascii() {
+        // A part can be invalid as a whole label.
+        let (mapped, result) = idna::domain_to_unicode(keyword);
+        if result.is_ok() && !mapped.is_empty() {
+            return mapped;
+        }
+    }
+    keyword.to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_process_paths_are_visible_before_router_startup() {
+        let expr = "((DOMAIN-REGEX,^(a,b)$),(NOT,((PROCESS-PATH, curl \
+                    ))),(PROCESS-PATH,/bin/curl))";
+        let rule = format!("AND,{expr},REJECT").parse::<RuleType>().unwrap();
+        let warnings: Vec<_> = rule.process_path_warnings().collect();
+        assert_eq!(warnings, [process_path_warning("curl").unwrap()]);
+    }
+
+    #[test]
+    fn process_path_warns_about_legacy_fragments_without_rewriting_them() {
+        for path in ["", "curl", "bin/curl", r"C:curl.exe"] {
+            let warning = process_path_warning(path).unwrap();
+            assert!(warning.contains("PROCESS-NAME"));
+            let rule = format!("PROCESS-PATH,{path},REJECT")
+                .parse::<RuleType>()
+                .unwrap();
+            assert!(matches!(
+                rule.kind,
+                RuleKind::ProcessPath { process_path, target }
+                    if process_path == path && target == "REJECT"
+            ));
+        }
+        for path in [
+            "/usr/bin/curl",
+            r"C:\bin\curl.exe",
+            "d:/curl.exe",
+            r"\\host\share\curl.exe",
+        ] {
+            assert!(process_path_warning(path).is_none(), "{path}");
+        }
+    }
 
     #[test]
     fn test_network_rule_parsing() {
@@ -508,6 +675,32 @@ mod tests {
             .unwrap();
         assert_eq!(rule.target(), "interface=en0");
         assert_eq!(rule.interface(), None);
+    }
+
+    #[test]
+    fn test_no_resolve_option_accepted() {
+        let rule =
+            RuleType::try_from("RULE-SET,cncidr,DIRECT,no-resolve".to_string())
+                .unwrap();
+        assert_eq!(rule.target(), "DIRECT");
+        assert!(rule.options.no_resolve);
+
+        assert!(
+            RuleType::try_from(
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve,no-resolve".to_string()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_ip_asn_rule() {
+        let rule =
+            RuleType::try_from("IP-ASN,62041,PROXY,no-resolve".to_string()).unwrap();
+        assert_eq!(rule.target(), "PROXY");
+        assert!(rule.options.no_resolve);
+        assert!(matches!(rule.kind, RuleKind::IpAsn { asn: 62041, .. }));
+        assert!(RuleType::try_from("IP-ASN,AS62041,PROXY".to_string()).is_err());
     }
 
     #[test]
@@ -611,5 +804,51 @@ mod tests {
         assert!(parse_ports("").is_err());
         assert!(RuleType::try_from("DST-PORT,70000,DIRECT".to_string()).is_err());
         assert!(RuleType::try_from("DST-PORT,100-50,DIRECT".to_string()).is_err());
+    }
+
+    #[test]
+    fn domain_rules_have_one_form() -> Result<(), crate::Error> {
+        let payload = |kind, payload| -> Result<String, crate::Error> {
+            Ok(match RuleType::new(kind, payload, "DIRECT", None)?.kind() {
+                RuleKind::Domain { domain, .. } => domain.clone(),
+                RuleKind::DomainSuffix { domain_suffix, .. } => {
+                    domain_suffix.clone()
+                }
+                RuleKind::DomainKeyword { domain_keyword, .. } => {
+                    domain_keyword.clone()
+                }
+                _ => String::new(),
+            })
+        };
+        for kind in ["DOMAIN", "DOMAIN-SUFFIX"] {
+            assert_eq!(payload(kind, "B\u{fc}cher.test.")?, "xn--bcher-kva.test");
+        }
+        for (keyword, expected) in [
+            ("Mail.", "mail."),
+            ("B\u{dc}CHER.", "b\u{fc}cher."),
+            ("bu\u{308}cher", "b\u{fc}cher"),
+            // No final sigma at the end of a part
+            ("\u{39f}\u{3a3}", "\u{3bf}\u{3c3}"),
+            ("\u{301}Bar", "\u{301}bar"),
+            // Must not become empty, which matches everything
+            ("\u{ad}", "\u{ad}"),
+        ] {
+            assert_eq!(payload("DOMAIN-KEYWORD", keyword)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_port_range_contains() {
+        let single = PortRange::Single(80);
+        assert!(single.contains(80));
+        assert!(!single.contains(81));
+
+        let range = PortRange::Range(8000, 8080);
+        assert!(range.contains(8000));
+        assert!(range.contains(8050));
+        assert!(range.contains(8080));
+        assert!(!range.contains(7999));
+        assert!(!range.contains(8081));
     }
 }

@@ -9,14 +9,16 @@ target/
 /bazel-*
 /output/
 rust-project.json
-/build/
+/qemu-test/
 docs
+!/.github/docs/
 .history
 
 # don't check in this real config
 ignore*.yaml
 config.yaml
 cache.db
+clash-rs-cache.db
 Country.mmdb
 ruleset/
 geosite.dat

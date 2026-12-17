@@ -9,9 +9,11 @@ use tracing::{debug, error, warn};
 
 use crate::{
     app::remote_content_manager::providers::rule_provider::{
-        RuleSetBehavior, cidr_trie::CidrTrie, provider::RuleContent,
+        cidr_trie::CidrTrie,
+        provider::{RuleContent, RuleSet},
     },
     common::succinct_set::DomainSet,
+    config::def::RuleSetBehavior,
 };
 
 // MRS Magic bytes for version 1
@@ -26,15 +28,6 @@ const BEHAVIOR_DOMAIN: u8 = 0x00;
 const BEHAVIOR_IPCIDR: u8 = 0x01;
 
 impl RuleSetBehavior {
-    /// Convert behavior to byte representation used in MRS format
-    pub fn to_mrs_byte(self) -> Option<u8> {
-        match self {
-            RuleSetBehavior::Domain => Some(BEHAVIOR_DOMAIN),
-            RuleSetBehavior::Ipcidr => Some(BEHAVIOR_IPCIDR),
-            RuleSetBehavior::Classical => None, // Classical is not supported by MRS
-        }
-    }
-
     /// Create behavior from MRS byte representation
     pub fn from_mrs_byte(b: u8) -> Result<Self> {
         match b {
@@ -49,7 +42,7 @@ impl RuleSetBehavior {
 pub fn rules_mrs_parse(
     buf: &[u8],
     expected_behavior: RuleSetBehavior,
-) -> Result<RuleContent> {
+) -> Result<RuleSet> {
     // 1. Decompress using Zstandard
     let cursor = Cursor::new(buf);
     let mut reader = BufReader::new(
@@ -101,13 +94,17 @@ pub fn rules_mrs_parse(
     }
 
     // --- Payload Parsing ---
-    match actual_behavior {
+    let content = match actual_behavior {
         RuleSetBehavior::Domain => parse_domain_payload(&mut reader),
         RuleSetBehavior::Ipcidr => parse_ipcidr_payload(&mut reader),
         RuleSetBehavior::Classical => {
             bail!("Classical behavior is not supported by MRS format")
         }
-    }
+    }?;
+    Ok(RuleSet {
+        content,
+        rule_count: count as u64,
+    })
 }
 
 // --- Domain Payload Parsing ---
@@ -132,7 +129,8 @@ fn parse_domain_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
     let labels_len = read_u64_length(reader, "Labels")?;
     let labels = read_byte_vec(reader, labels_len, "Labels")?;
 
-    let domain_set = DomainSet::from_mrs_parts(leaves, label_bitmap, labels);
+    let domain_set = DomainSet::from_mrs_parts(leaves, label_bitmap, labels)
+        .context("Corrupt MRS domain set")?;
     Ok(RuleContent::Domain(domain_set))
 }
 
@@ -204,10 +202,19 @@ fn read_u64_length<R: Read>(reader: &mut R, field_name: &str) -> Result<usize> {
     let len = reader
         .read_i64::<BigEndian>()
         .with_context(|| format!("Failed to read MRS {field_name} length"))?;
-    if len < 0 {
-        bail!("Invalid negative length for {}: {}", field_name, len);
+    usize::try_from(len)
+        .with_context(|| format!("Invalid length for {field_name}: {len}"))
+}
+
+fn check_field_size(bytes: usize, field_name: &str) -> Result<()> {
+    const MAX_FIELD_BYTES: usize = 512 * 1024 * 1024;
+    if bytes > MAX_FIELD_BYTES {
+        bail!(
+            "{field_name} data length ({bytes}) exceeds maximum allowed size \
+             ({MAX_FIELD_BYTES})"
+        );
     }
-    Ok(len as usize)
+    Ok(())
 }
 
 fn read_u64_vec<R: Read>(
@@ -215,6 +222,7 @@ fn read_u64_vec<R: Read>(
     count: usize,
     field_name: &str,
 ) -> Result<Vec<u64>> {
+    check_field_size(count.saturating_mul(8), field_name)?;
     let mut vec = Vec::with_capacity(count);
     for i in 0..count {
         let val = reader.read_u64::<BigEndian>().with_context(|| {
@@ -230,15 +238,7 @@ fn read_byte_vec<R: Read>(
     len: usize,
     field_name: &str,
 ) -> Result<Vec<u8>> {
-    const MAX_BYTE_VEC_LEN: usize = 512 * 1024 * 1024; // 512 MiB limit
-    if len > MAX_BYTE_VEC_LEN {
-        bail!(
-            "{} data length ({}) exceeds maximum allowed size ({})",
-            field_name,
-            len,
-            MAX_BYTE_VEC_LEN
-        );
-    }
+    check_field_size(len, field_name)?;
     let mut vec = vec![0u8; len];
     reader.read_exact(&mut vec).with_context(|| {
         format!("Failed to read {field_name} data ({len} bytes)")
@@ -383,6 +383,17 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+    #[test]
+    fn huge_length_is_an_error() {
+        let mut file = MRS_MAGIC_BYTES.to_vec();
+        file.push(BEHAVIOR_DOMAIN);
+        file.extend([0; 16]); // rule count, extra length
+        file.push(DOMAIN_SET_VERSION);
+        file.extend(i64::MAX.to_be_bytes());
+        let parsed = zstd::encode_all(&file[..], 0)
+            .map(|buf| rules_mrs_parse(&buf, RuleSetBehavior::Domain));
+        assert!(matches!(parsed, Ok(Err(_))));
+    }
     #[test]
     fn test_range_to_cidrs_single_ip_v4() {
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));

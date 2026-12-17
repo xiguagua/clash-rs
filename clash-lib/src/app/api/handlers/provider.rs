@@ -3,7 +3,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
     sync::Arc,
-    time::Duration,
 };
 
 use axum::{
@@ -22,7 +21,11 @@ use std::sync::RwLock;
 use crate::{
     RuntimeComponents,
     app::{
-        api::AppState, outbound::manager::ThreadSafeOutboundManager,
+        api::{
+            AppState,
+            handlers::{proxy::test_delay, utils::DelayRequest},
+        },
+        outbound::manager::ThreadSafeOutboundManager,
         remote_content_manager::providers::proxy_provider::ArcProxyProvider,
         router::ArcRouter,
     },
@@ -190,35 +193,12 @@ async fn get_proxy(
     axum::response::Json(outbound_manager.get_proxy(&proxy).await)
 }
 
-#[derive(Deserialize)]
-struct DelayRequest {
-    url: String,
-    timeout: u16,
-}
 async fn get_proxy_delay(
     State(state): State<ProviderState>,
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(q): Query<DelayRequest>,
 ) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager();
-    let timeout = Duration::from_millis(q.timeout.into());
-    let n = proxy.name().to_owned();
-    let result = outbound_manager
-        .url_test(&vec![proxy], &q.url, timeout, true)
-        .await;
-    match result.first().unwrap() {
-        Ok((actual, overall)) => {
-            let mut r = HashMap::new();
-            r.insert("delay".to_owned(), actual.as_millis());
-            r.insert("overall".to_owned(), overall.as_millis());
-            axum::response::Json(r).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            format!("get delay for {n} failed with error: {err}"),
-        )
-            .into_response(),
-    }
+    test_delay(&state.outbound_manager(), proxy, &q).await
 }
 
 // ── Rule provider routes ────────────────────────────────────────────────────
@@ -335,6 +315,8 @@ struct MatchQuery {
 struct MatchResponse {
     #[serde(rename = "match")]
     matched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
 }
 
 async fn match_rule_provider(
@@ -358,22 +340,19 @@ async fn match_rule_provider(
         }
     };
 
-    let sess = Session {
+    let mut sess = Session {
         network: Network::Tcp,
         typ: Type::Http,
         source: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         destination,
-        resolved_ip: None,
-        so_mark: None,
-        iface: None,
-        asn: None,
-        country: None,
-        traffic_stats: None,
-        inbound_user: None,
+        ..Default::default()
     };
+    router.populate_geo(&mut sess);
 
+    let rule = p.find_rule(&sess);
     axum::response::Json(MatchResponse {
-        matched: p.search(&sess),
+        matched: rule.is_some(),
+        rule,
     })
     .into_response()
 }

@@ -1,17 +1,14 @@
-use std::{fmt::Debug, pin::Pin, task::Poll, time::SystemTime};
+use std::{io, time::SystemTime};
 
-use aes_gcm::Aes128Gcm;
 use bytes::{BufMut, BytesMut};
-use chacha20poly1305::ChaCha20Poly1305;
-use futures::ready;
-
 use md5::Md5;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{
     common::{
-        crypto::{self, AeadCipherHelper},
+        crypto::{self, AeadAlgorithm},
         errors::map_io_error,
+        io::chunked::{ChunkDecoder, ChunkEncoder, Frame},
         utils,
     },
     proxy::vmess::vmess_impl::MAX_CHUNK_SIZE,
@@ -21,7 +18,7 @@ use crate::{
 use super::{
     CHUNK_SIZE, COMMAND_TCP, COMMAND_UDP, OPTION_CHUNK_STREAM, SECURITY_AES_128_GCM,
     SECURITY_CHACHA20_POLY1305, SECURITY_NONE, Security, VERSION,
-    cipher::{AeadCipher, VmessSecurity},
+    cipher::AeadCipher,
     header,
     kdf::{
         self, KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV,
@@ -32,536 +29,368 @@ use super::{
     user::ID,
 };
 
-pub struct VmessStream<S> {
-    stream: S,
-    aead_read_cipher: Option<AeadCipher>,
-    aead_write_cipher: Option<AeadCipher>,
-    dst: SocksAddr,
-    id: ID,
-    req_body_iv: Vec<u8>,
-    req_body_key: Vec<u8>,
-    resp_body_iv: Vec<u8>,
+/// Encrypted response-header length: u16 plus the GCM tag.
+const AEAD_RESP_LEN_SIZE: usize = 18;
+const GCM_TAG_SIZE: usize = 16;
+
+enum ReadPhase {
+    /// Legacy (non-AEAD) 4-byte response header.
+    LegacyHeader,
+    /// AEAD response header: encrypted length, then encrypted header.
+    AeadHeader,
+    Body,
+}
+
+/// VMess body framing: `[len: u16][AEAD(payload)]`, preceded on the read
+/// side by the response header.
+pub struct VmessCodec {
+    read_cipher: Option<AeadCipher>,
+    write_cipher: Option<AeadCipher>,
+    phase: ReadPhase,
     resp_body_key: Vec<u8>,
+    resp_body_iv: Vec<u8>,
     resp_v: u8,
-    security: u8,
-    is_aead: bool,
-    is_udp: bool,
-
-    read_state: ReadState,
-    read_pos: usize,
-    read_buf: BytesMut,
-
-    write_state: WriteState,
-    write_buf: BytesMut,
 }
 
-impl<S> Debug for VmessStream<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VmessStream")
-            .field("dst", &self.dst)
-            .field("is_aead", &self.is_aead)
-            .field("is_udp", &self.is_udp)
-            .finish()
+fn invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+impl VmessCodec {
+    fn check_resp_header(&self, h: &[u8]) -> io::Result<()> {
+        if h.len() < 4 {
+            return Err(invalid("invalid response - header too short"));
+        }
+        if h[0] != self.resp_v {
+            return Err(invalid("invalid response - version mismatch"));
+        }
+        if h[2] != 0 {
+            return Err(invalid("invalid response - dynamic port not supported"));
+        }
+        Ok(())
+    }
+
+    /// Largest UDP packet; it has a chunk of its own.
+    pub(super) fn max_packet(&self) -> usize {
+        CHUNK_SIZE - self.overhead(&self.write_cipher)
+    }
+
+    fn overhead(&self, c: &Option<AeadCipher>) -> usize {
+        c.as_ref().map_or(0, |c| c.overhead_len())
     }
 }
 
-enum ReadState {
-    AeadWaitingHeaderSize,
-    AeadWaitingHeader(usize),
-    StreamWaitingLength,
-    StreamWaitingData(usize),
-    StreamFlushingData(usize),
-}
+impl ChunkDecoder for VmessCodec {
+    fn header_len(&self) -> usize {
+        match self.phase {
+            ReadPhase::LegacyHeader => 4,
+            ReadPhase::AeadHeader => AEAD_RESP_LEN_SIZE,
+            ReadPhase::Body => 2,
+        }
+    }
 
-enum WriteState {
-    BuildingData,
-    FlushingData(usize, (usize, usize)),
-}
+    fn body_len(&mut self, header: &[u8]) -> io::Result<usize> {
+        match self.phase {
+            ReadPhase::LegacyHeader => Ok(0),
+            ReadPhase::AeadHeader => {
+                let key = &kdf::vmess_kdf_1_one_shot(
+                    &self.resp_body_key,
+                    KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_KEY,
+                )[..16];
+                let iv = &kdf::vmess_kdf_1_one_shot(
+                    &self.resp_body_iv,
+                    KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV,
+                )[..12];
+                let len = crypto::aes_gcm_decrypt(key, iv, header, None)
+                    .map_err(map_io_error)?;
+                if len.len() < 2 {
+                    return Err(invalid("invalid response header length"));
+                }
+                Ok(u16::from_be_bytes([len[0], len[1]]) as usize + GCM_TAG_SIZE)
+            }
+            ReadPhase::Body => {
+                let len = u16::from_be_bytes([header[0], header[1]]) as usize;
+                if len > MAX_CHUNK_SIZE {
+                    return Err(invalid("invalid response - chunk size too large"));
+                }
+                // The length is plaintext and unauthenticated; a chunk must at
+                // least hold the AEAD tag.
+                if len < self.overhead(&self.read_cipher) {
+                    return Err(invalid(
+                        "invalid response - chunk size smaller than tag",
+                    ));
+                }
+                Ok(len)
+            }
+        }
+    }
 
-use crate::common::io::{ReadExactBase, ReadExt};
+    fn decode(&mut self, frame: &mut [u8]) -> io::Result<Frame> {
+        match self.phase {
+            ReadPhase::LegacyHeader => {
+                crypto::aes_cfb_decrypt(
+                    &self.resp_body_key,
+                    &self.resp_body_iv,
+                    frame,
+                )
+                .map_err(map_io_error)?;
+                self.check_resp_header(frame)?;
+                self.phase = ReadPhase::Body;
+                Ok(Frame::Data(0..0))
+            }
+            ReadPhase::AeadHeader => {
+                let key = &kdf::vmess_kdf_1_one_shot(
+                    &self.resp_body_key,
+                    KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY,
+                )[..16];
+                let iv = &kdf::vmess_kdf_1_one_shot(
+                    &self.resp_body_iv,
+                    KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV,
+                )[..12];
+                let h = crypto::aes_gcm_decrypt(
+                    key,
+                    iv,
+                    &frame[AEAD_RESP_LEN_SIZE..],
+                    None,
+                )
+                .map_err(map_io_error)?;
+                self.check_resp_header(&h)?;
+                self.phase = ReadPhase::Body;
+                Ok(Frame::Data(0..0))
+            }
+            ReadPhase::Body => {
+                let overhead = self.overhead(&self.read_cipher);
+                if let Some(cipher) = self.read_cipher.as_mut() {
+                    cipher.decrypt_inplace(&mut frame[2..])?;
+                }
+                let end = frame.len() - overhead;
+                if end == 2 {
+                    // empty chunk: end of stream
+                    return Ok(Frame::Eof);
+                }
+                Ok(Frame::Data(2..end))
+            }
+        }
+    }
 
-impl<S: AsyncRead + Unpin> ReadExactBase for VmessStream<S> {
-    type I = S;
+    fn read_reserve(&self) -> usize {
+        // room for several chunks per inner read
+        64 * 1024
+    }
 
-    fn decompose(&mut self) -> (&mut Self::I, &mut BytesMut, &mut usize) {
-        (&mut self.stream, &mut self.read_buf, &mut self.read_pos)
+    fn eof_ok(&self) -> bool {
+        // the response header is mandatory
+        matches!(self.phase, ReadPhase::Body)
     }
 }
 
-impl<S> VmessStream<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    pub(crate) async fn new(
-        stream: S,
-        id: &ID,
-        dst: &SocksAddr,
-        security: &Security,
-        is_aead: bool,
-        is_udp: bool,
-    ) -> std::io::Result<VmessStream<S>> {
-        let mut rand_bytes = [0u8; 33];
-        utils::rand_fill(&mut rand_bytes[..]);
-        let req_body_iv = rand_bytes[0..16].to_vec();
-        let req_body_key = rand_bytes[16..32].to_vec();
-        let resp_v = rand_bytes[32];
-
-        let (resp_body_key, resp_body_iv) = if is_aead {
-            (
-                utils::sha256(req_body_key.as_slice())[0..16].to_vec(),
-                utils::sha256(req_body_iv.as_slice())[0..16].to_vec(),
-            )
-        } else {
-            (
-                utils::md5(req_body_key.as_slice()),
-                utils::md5(req_body_iv.as_slice()),
-            )
-        };
-
-        let (aead_read_cipher, aead_write_cipher) = match *security {
-            SECURITY_NONE => (None, None),
-            SECURITY_AES_128_GCM => {
-                let write_cipher = VmessSecurity::Aes128Gcm(
-                    Aes128Gcm::new_with_slice(&req_body_key),
-                );
-                let write_cipher = AeadCipher::new(&req_body_iv, write_cipher);
-                let reader_cipher = VmessSecurity::Aes128Gcm(
-                    Aes128Gcm::new_with_slice(&resp_body_key),
-                );
-                let read_cipher = AeadCipher::new(&resp_body_iv, reader_cipher);
-                (Some(read_cipher), Some(write_cipher))
-            }
-            SECURITY_CHACHA20_POLY1305 => {
-                let mut key = [0u8; 32];
-                key[..16].copy_from_slice(&utils::md5(&req_body_key));
-                let tmp = utils::md5(&key[..16]);
-                key[16..].copy_from_slice(&tmp);
-
-                let write_cipher = VmessSecurity::ChaCha20Poly1305(
-                    ChaCha20Poly1305::new_with_slice(&key),
-                );
-                let write_cipher = AeadCipher::new(&req_body_iv, write_cipher);
-
-                let mut key = [0u8; 32];
-                key[..16].copy_from_slice(&utils::md5(&resp_body_key));
-                let tmp = utils::md5(&key[..16]);
-                key[16..].copy_from_slice(&tmp);
-
-                let reader_cipher = VmessSecurity::ChaCha20Poly1305(
-                    ChaCha20Poly1305::new_with_slice(&key),
-                );
-                let read_cipher = AeadCipher::new(&resp_body_iv, reader_cipher);
-
-                (Some(read_cipher), Some(write_cipher))
-            }
-            _ => {
-                return Err(std::io::Error::other("unsupported security"));
-            }
-        };
-
-        let mut stream = Self {
-            stream,
-            aead_read_cipher,
-            aead_write_cipher,
-            dst: dst.to_owned(),
-            id: id.to_owned(),
-            req_body_iv,
-            req_body_key,
-            resp_body_iv,
-            resp_body_key,
-            resp_v,
-            security: *security,
-            is_aead,
-            is_udp,
-
-            read_state: ReadState::AeadWaitingHeaderSize,
-            read_pos: 0,
-            read_buf: BytesMut::new(),
-
-            write_state: WriteState::BuildingData,
-            write_buf: BytesMut::new(),
-        };
-
-        stream.send_handshake_request().await?;
-
-        Ok(stream)
+impl ChunkEncoder for VmessCodec {
+    fn max_payload(&self) -> usize {
+        // Keep the whole chunk, length prefix included, within CHUNK_SIZE so
+        // one chunk fills one TLS record.
+        self.max_packet() - 2
     }
-}
 
-impl<S> VmessStream<S>
-where
-    S: AsyncWrite + Unpin,
-{
-    async fn send_handshake_request(&mut self) -> std::io::Result<()> {
-        use hmac::{Hmac, Mac};
-        type HmacMd5 = Hmac<Md5>;
-        let &mut Self {
-            ref mut stream,
-            ref req_body_key,
-            ref req_body_iv,
-            ref resp_v,
-            ref security,
-            ref dst,
-            ref is_aead,
-            ref is_udp,
-            ref id,
-            ..
-        } = self;
-
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("check your system clock")
-            .as_secs();
-
-        let mut mbuf = BytesMut::new();
-
-        if !is_aead {
-            use hmac::KeyInit;
-            let mut mac = HmacMd5::new_from_slice(id.uuid.as_bytes())
-                .expect("key len expected to be 16");
-            mac.update(now.to_be_bytes().as_slice());
-            mbuf.put_slice(&mac.finalize().into_bytes());
+    fn encode(&mut self, payload: &[u8], dst: &mut BytesMut) -> io::Result<()> {
+        let overhead = self.overhead(&self.write_cipher);
+        dst.reserve(2 + payload.len() + overhead);
+        dst.put_u16((payload.len() + overhead) as u16);
+        let start = dst.len();
+        dst.put_slice(payload);
+        if let Some(cipher) = self.write_cipher.as_mut() {
+            // room for the tag, written by encrypt_inplace
+            dst.put_bytes(0, overhead);
+            cipher.encrypt_inplace(&mut dst[start..])?;
         }
-
-        let mut buf = BytesMut::new();
-        buf.put_u8(VERSION);
-        buf.put_slice(req_body_iv);
-        buf.put_slice(req_body_key);
-        buf.put_u8(*resp_v);
-        buf.put_u8(OPTION_CHUNK_STREAM);
-
-        let p = utils::rand_range(0..16);
-        buf.put_u8((p << 4) as u8 | security);
-
-        buf.put_u8(0);
-
-        if *is_udp {
-            buf.put_u8(COMMAND_UDP);
-        } else {
-            buf.put_u8(COMMAND_TCP);
-        }
-
-        dst.write_to_buf_vmess(&mut buf);
-
-        if p > 0 {
-            let mut padding = vec![0u8; p as usize];
-            utils::rand_fill(&mut padding[..]);
-            buf.put_slice(&padding);
-        }
-
-        let sum = const_fnv1a_hash::fnv1a_hash_32(&buf, None);
-        buf.put_slice(&sum.to_be_bytes());
-
-        if !is_aead {
-            let mut data = buf.to_vec();
-            crypto::aes_cfb_encrypt(
-                &id.cmd_key[..],
-                &hash_timestamp(now)[..],
-                &mut data,
-            )
-            .map_err(map_io_error)?;
-
-            mbuf.put_slice(data.as_slice());
-            let out = mbuf.freeze();
-            stream.write_all(&out).await?;
-        } else {
-            let out = header::seal_vmess_aead_header(
-                id.cmd_key,
-                buf.freeze().to_vec(),
-                now,
-            )
-            .map_err(map_io_error)?;
-            stream.write_all(&out).await?;
-        }
-
-        stream.flush().await?;
-
         Ok(())
     }
 }
 
-impl<S> AsyncRead for VmessStream<S>
+/// Sends the request header; the codec carries the body that follows.
+pub(crate) async fn handshake<S>(
+    stream: &mut S,
+    id: &ID,
+    dst: &SocksAddr,
+    security: &Security,
+    is_aead: bool,
+    is_udp: bool,
+) -> io::Result<VmessCodec>
 where
-    S: AsyncRead + Unpin + Send,
+    S: AsyncWrite + Unpin,
 {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        loop {
-            match self.read_state {
-                ReadState::AeadWaitingHeaderSize => {
-                    let this = &mut *self;
-                    let resp_body_key = this.resp_body_key.clone();
-                    let resp_body_iv = this.resp_body_iv.clone();
-                    let resp_v = this.resp_v;
-
-                    if !this.is_aead {
-                        ready!(this.poll_read_exact(cx, 4))?;
-                        let mut buf = this.read_buf.split().freeze().to_vec();
-                        crypto::aes_cfb_decrypt(
-                            &resp_body_key,
-                            &resp_body_iv,
-                            &mut buf,
-                        )
-                        .map_err(map_io_error)?;
-                        if buf[0] != resp_v {
-                            return Poll::Ready(Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "invalid response - non aead invalid resp_v",
-                            )));
-                        }
-
-                        if buf[2] != 0 {
-                            return Poll::Ready(Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "invalid response - dynamic port not supported",
-                            )));
-                        }
-
-                        this.read_state = ReadState::StreamWaitingLength;
-                    } else {
-                        ready!(this.poll_read_exact(cx, 18))?;
-
-                        let aead_response_header_length_encryption_key =
-                            &kdf::vmess_kdf_1_one_shot(
-                                &resp_body_key,
-                                KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_KEY,
-                            )[..16];
-                        let aead_response_header_length_encryption_iv =
-                            &kdf::vmess_kdf_1_one_shot(
-                                &resp_body_iv,
-                                KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV,
-                            )[..12];
-
-                        let decrypted_response_header_len = crypto::aes_gcm_decrypt(
-                            aead_response_header_length_encryption_key,
-                            aead_response_header_length_encryption_iv,
-                            this.read_buf.split().as_ref(),
-                            None,
-                        )
-                        .map_err(map_io_error)?;
-
-                        if decrypted_response_header_len.len() < 2 {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "invalid response header length",
-                            ))
-                            .into();
-                        }
-
-                        this.read_state = ReadState::AeadWaitingHeader(
-                            u16::from_be_bytes(
-                                decrypted_response_header_len[..2]
-                                    .try_into()
-                                    .unwrap(),
-                            ) as usize,
-                        );
-                    }
-                }
-
-                ReadState::AeadWaitingHeader(header_size) => {
-                    let this = &mut *self;
-                    ready!(this.poll_read_exact(cx, header_size + 16))?;
-
-                    let resp_body_key = this.resp_body_key.clone();
-                    let resp_body_iv = this.resp_body_iv.clone();
-
-                    let aead_response_header_payload_encryption_key =
-                        &kdf::vmess_kdf_1_one_shot(
-                            &resp_body_key,
-                            KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY,
-                        )[..16];
-                    let aead_response_header_payload_encryption_iv =
-                        &kdf::vmess_kdf_1_one_shot(
-                            &resp_body_iv,
-                            KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV,
-                        )[..12];
-
-                    let buf = crypto::aes_gcm_decrypt(
-                        aead_response_header_payload_encryption_key,
-                        aead_response_header_payload_encryption_iv,
-                        this.read_buf.split().as_ref(),
-                        None,
-                    )
-                    .map_err(map_io_error)?;
-
-                    if buf.len() < 4 {
-                        return Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid response - header too short",
-                        )));
-                    }
-
-                    if buf[0] != this.resp_v {
-                        return Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid response - version mismatch",
-                        )));
-                    }
-
-                    if buf[2] != 0 {
-                        return Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid response - dynamic port not supported",
-                        )));
-                    }
-
-                    this.read_state = ReadState::StreamWaitingLength;
-                }
-
-                ReadState::StreamWaitingLength => {
-                    let this = &mut *self;
-                    ready!(this.poll_read_exact(cx, 2))?;
-                    let len = u16::from_be_bytes(
-                        this.read_buf.split().as_ref().try_into().unwrap(),
-                    ) as usize;
-
-                    if len > MAX_CHUNK_SIZE {
-                        return Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid response - chunk size too large",
-                        )));
-                    }
-
-                    this.read_state = ReadState::StreamWaitingData(len);
-                }
-
-                ReadState::StreamWaitingData(size) => {
-                    let this = &mut *self;
-                    ready!(this.poll_read_exact(cx, size))?;
-
-                    match this.aead_read_cipher {
-                        Some(ref mut cipher) => {
-                            cipher.decrypt_inplace(&mut this.read_buf)?;
-                            let data_len = size - cipher.security.overhead_len();
-                            this.read_buf.truncate(data_len);
-                            this.read_state =
-                                ReadState::StreamFlushingData(data_len);
-                        }
-                        _ => {
-                            this.read_state = ReadState::StreamFlushingData(size);
-                        }
-                    }
-                }
-
-                ReadState::StreamFlushingData(size) => {
-                    let to_read = std::cmp::min(buf.remaining(), size);
-                    let payload = self.read_buf.split_to(to_read);
-                    buf.put_slice(&payload);
-                    if to_read < size {
-                        // there're unread data, continues in next poll
-                        self.read_state =
-                            ReadState::StreamFlushingData(size - to_read);
-                    } else {
-                        // all data consumed, ready to read next chunk
-                        self.read_state = ReadState::StreamWaitingLength;
-                    }
-
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
+    // the header carries the domain length in one byte
+    if let SocksAddr::Domain(domain, _) = dst
+        && domain.len() > u8::MAX as usize
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vmess: domain name longer than 255 bytes",
+        ));
     }
+
+    let mut rand_bytes = [0u8; 33];
+    utils::rand_fill(&mut rand_bytes[..]);
+    let req_body_iv = &rand_bytes[0..16];
+    let req_body_key = &rand_bytes[16..32];
+    let resp_v = rand_bytes[32];
+
+    let (resp_body_key, resp_body_iv) = if is_aead {
+        (
+            utils::sha256(req_body_key)[0..16].to_vec(),
+            utils::sha256(req_body_iv)[0..16].to_vec(),
+        )
+    } else {
+        (utils::md5(req_body_key), utils::md5(req_body_iv))
+    };
+
+    let (read_cipher, write_cipher) = match *security {
+        SECURITY_NONE => (None, None),
+        SECURITY_AES_128_GCM => (
+            Some(AeadCipher::new(
+                AeadAlgorithm::Aes128Gcm,
+                &resp_body_key,
+                &resp_body_iv,
+            )?),
+            Some(AeadCipher::new(
+                AeadAlgorithm::Aes128Gcm,
+                req_body_key,
+                req_body_iv,
+            )?),
+        ),
+        SECURITY_CHACHA20_POLY1305 => {
+            let chacha_key = |k: &[u8]| {
+                let mut key = [0u8; 32];
+                key[..16].copy_from_slice(&utils::md5(k));
+                let tmp = utils::md5(&key[..16]);
+                key[16..].copy_from_slice(&tmp);
+                key
+            };
+            (
+                Some(AeadCipher::new(
+                    AeadAlgorithm::ChaCha20Poly1305,
+                    &chacha_key(&resp_body_key),
+                    &resp_body_iv,
+                )?),
+                Some(AeadCipher::new(
+                    AeadAlgorithm::ChaCha20Poly1305,
+                    &chacha_key(req_body_key),
+                    req_body_iv,
+                )?),
+            )
+        }
+        _ => {
+            return Err(io::Error::other("unsupported security"));
+        }
+    };
+
+    send_handshake_request(
+        stream,
+        id,
+        dst,
+        req_body_key,
+        req_body_iv,
+        resp_v,
+        *security,
+        is_aead,
+        is_udp,
+    )
+    .await?;
+
+    Ok(VmessCodec {
+        read_cipher,
+        write_cipher,
+        phase: if is_aead {
+            ReadPhase::AeadHeader
+        } else {
+            ReadPhase::LegacyHeader
+        },
+        resp_body_key,
+        resp_body_iv,
+        resp_v,
+    })
 }
 
-impl<S> AsyncWrite for VmessStream<S>
-where
-    S: AsyncWrite + Unpin + Send,
-{
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        loop {
-            match self.write_state {
-                WriteState::BuildingData => {
-                    let this = &mut *self;
-                    let mut overhead_len = 0;
-                    if let Some(ref mut cipher) = this.aead_write_cipher {
-                        overhead_len = cipher.security.overhead_len();
-                    }
+#[allow(clippy::too_many_arguments)]
+async fn send_handshake_request<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    id: &ID,
+    dst: &SocksAddr,
+    req_body_key: &[u8],
+    req_body_iv: &[u8],
+    resp_v: u8,
+    security: u8,
+    is_aead: bool,
+    is_udp: bool,
+) -> io::Result<()> {
+    use hmac::{Hmac, Mac};
+    type HmacMd5 = Hmac<Md5>;
 
-                    let max_payload_size = CHUNK_SIZE - overhead_len;
-                    let consume_len = std::cmp::min(buf.len(), max_payload_size);
-                    let payload_len = consume_len + overhead_len;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("check your system clock")
+        .as_secs();
 
-                    let size_bytes = 2;
-                    this.write_buf.reserve(size_bytes + payload_len);
-                    this.write_buf.put_u16(payload_len as u16);
+    let mut mbuf = BytesMut::new();
 
-                    let mut piece2 = this.write_buf.split_off(size_bytes);
-
-                    piece2.put_slice(&buf[..consume_len]);
-                    if let Some(ref mut cipher) = this.aead_write_cipher {
-                        piece2.extend_from_slice(
-                            vec![0u8; cipher.security.overhead_len()].as_ref(),
-                        );
-                        cipher.encrypt_inplace(&mut piece2)?;
-                    }
-
-                    this.write_buf.unsplit(piece2);
-
-                    // ready to write data
-                    self.write_state = WriteState::FlushingData(
-                        consume_len,
-                        (this.write_buf.len(), 0),
-                    );
-                }
-
-                // consumed is the consumed plaintext length we're going to
-                // return to caller. total is total length of
-                // the ciphertext data chunk we're going to write to remote.
-                // written is the number of ciphertext bytes were written.
-                WriteState::FlushingData(consumed, (total, written)) => {
-                    let this = &mut *self;
-
-                    // There would be trouble if the caller change the buf upon
-                    // pending, but I believe that's not a
-                    // usual use case.
-                    let nw = ready!(tokio_util::io::poll_write_buf(
-                        Pin::new(&mut this.stream),
-                        cx,
-                        &mut this.write_buf
-                    ))?;
-                    if nw == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
-                            "failed to write whole data",
-                        ))
-                        .into();
-                    }
-
-                    if written + nw >= total {
-                        // data chunk written, go to next chunk
-                        this.write_state = WriteState::BuildingData;
-                        return Poll::Ready(Ok(consumed));
-                    }
-
-                    this.write_state =
-                        WriteState::FlushingData(consumed, (total, written + nw));
-                }
-            }
-        }
+    if !is_aead {
+        use hmac::KeyInit;
+        let mut mac = HmacMd5::new_from_slice(id.uuid.as_bytes())
+            .expect("key len expected to be 16");
+        mac.update(now.to_be_bytes().as_slice());
+        mbuf.put_slice(&mac.finalize().into_bytes());
     }
 
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        let Self { stream, .. } = self.get_mut();
-        Pin::new(stream).poll_flush(cx)
+    let mut buf = BytesMut::new();
+    buf.put_u8(VERSION);
+    buf.put_slice(req_body_iv);
+    buf.put_slice(req_body_key);
+    buf.put_u8(resp_v);
+    buf.put_u8(OPTION_CHUNK_STREAM);
+
+    let p = utils::rand_range(0..16);
+    buf.put_u8((p << 4) as u8 | security);
+
+    buf.put_u8(0);
+
+    if is_udp {
+        buf.put_u8(COMMAND_UDP);
+    } else {
+        buf.put_u8(COMMAND_TCP);
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        let Self { stream, .. } = self.get_mut();
-        Pin::new(stream).poll_shutdown(cx)
+    dst.write_to_buf_vmess(&mut buf);
+
+    if p > 0 {
+        let mut padding = vec![0u8; p as usize];
+        utils::rand_fill(&mut padding[..]);
+        buf.put_slice(&padding);
     }
+
+    let sum = const_fnv1a_hash::fnv1a_hash_32(&buf, None);
+    buf.put_slice(&sum.to_be_bytes());
+
+    if !is_aead {
+        let mut data = buf.to_vec();
+        crypto::aes_cfb_encrypt(
+            &id.cmd_key[..],
+            &hash_timestamp(now)[..],
+            &mut data,
+        )
+        .map_err(map_io_error)?;
+
+        mbuf.put_slice(data.as_slice());
+        let out = mbuf.freeze();
+        stream.write_all(&out).await?;
+    } else {
+        let out =
+            header::seal_vmess_aead_header(id.cmd_key, buf.freeze().to_vec(), now)
+                .map_err(map_io_error)?;
+        stream.write_all(&out).await?;
+    }
+
+    stream.flush().await?;
+
+    Ok(())
 }
 
 fn hash_timestamp(timestamp: u64) -> [u8; 16] {
@@ -575,7 +404,450 @@ fn hash_timestamp(timestamp: u64) -> [u8; 16] {
     hasher.finalize().into()
 }
 
-impl<S> crate::proxy::ProxyStream for VmessStream<S> where
-    S: AsyncRead + AsyncWrite + Unpin + Send
-{
+#[cfg(test)]
+pub(super) mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use futures::task::noop_waker;
+    use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+
+    use super::*;
+    use crate::common::{
+        crypto::RustCryptoAead,
+        io::chunked::{
+            ChunkedStream,
+            tests::{Scripted, Step},
+        },
+    };
+
+    const IV: [u8; 16] = [7u8; 16];
+    const AES_KEY: [u8; 16] = [1u8; 16];
+    const CHACHA_KEY: [u8; 32] = [2u8; 32];
+
+    #[derive(Clone, Copy)]
+    pub(in super::super) enum Sec {
+        None,
+        Aes,
+        ChaCha,
+    }
+
+    pub(in super::super) fn cipher(sec: Sec) -> Option<AeadCipher> {
+        match sec {
+            Sec::None => None,
+            Sec::Aes => Some(
+                AeadCipher::new(AeadAlgorithm::Aes128Gcm, &AES_KEY, &IV).unwrap(),
+            ),
+            Sec::ChaCha => Some(
+                AeadCipher::new(AeadAlgorithm::ChaCha20Poly1305, &CHACHA_KEY, &IV)
+                    .unwrap(),
+            ),
+        }
+    }
+
+    fn body_stream(
+        inner: Scripted,
+        read: Option<AeadCipher>,
+        write: Option<AeadCipher>,
+    ) -> ChunkedStream<Scripted, VmessCodec> {
+        ChunkedStream::new(inner, codec(read, write))
+    }
+
+    pub(in super::super) fn codec(
+        read: Option<AeadCipher>,
+        write: Option<AeadCipher>,
+    ) -> VmessCodec {
+        VmessCodec {
+            read_cipher: read,
+            write_cipher: write,
+            phase: ReadPhase::Body,
+            resp_body_key: vec![],
+            resp_body_iv: vec![],
+            resp_v: 0,
+        }
+    }
+
+    /// Encode chunks with the RustCrypto reference implementation, so
+    /// reading them back also checks wire compatibility of the backend.
+    pub(in super::super) fn encode(sec: Sec, chunks: &[&[u8]]) -> Vec<u8> {
+        let reference = match sec {
+            Sec::None => None,
+            Sec::Aes => Some(
+                RustCryptoAead::new(AeadAlgorithm::Aes128Gcm, &AES_KEY).unwrap(),
+            ),
+            Sec::ChaCha => Some(
+                RustCryptoAead::new(AeadAlgorithm::ChaCha20Poly1305, &CHACHA_KEY)
+                    .unwrap(),
+            ),
+        };
+        let mut out = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            let mut body = c.to_vec();
+            if let Some(r) = &reference {
+                let mut nonce = [0u8; 12];
+                nonce[..2].copy_from_slice(&(i as u16).to_be_bytes());
+                nonce[2..].copy_from_slice(&IV[2..12]);
+                body.resize(c.len() + 16, 0);
+                r.seal_in_place(&nonce, &[], &mut body).unwrap();
+            }
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            out.extend_from_slice(&body);
+        }
+        out
+    }
+
+    fn payloads() -> Vec<Vec<u8>> {
+        [1usize, 100, 16368, 5, 9000, 16368, 3]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (0..*n).map(|j| (j * 13 + i) as u8).collect())
+            .collect()
+    }
+
+    fn concat(p: &[Vec<u8>]) -> Vec<u8> {
+        p.iter().flatten().copied().collect()
+    }
+
+    fn poll_once(
+        s: &mut ChunkedStream<Scripted, VmessCodec>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        Pin::new(s).poll_read(&mut cx, buf)
+    }
+
+    #[tokio::test]
+    async fn coalesced_chunks_in_one_read() {
+        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
+            let p = payloads();
+            let refs: Vec<&[u8]> = p.iter().map(|v| v.as_slice()).collect();
+            let wire = encode(sec, &refs);
+            let mut s = body_stream(
+                Scripted::new(vec![Step::Data(wire)]),
+                cipher(sec),
+                None,
+            );
+
+            // a single poll_read returns every chunk that fits
+            let mut storage = vec![0u8; 128 * 1024];
+            let mut buf = ReadBuf::new(&mut storage);
+            assert!(matches!(poll_once(&mut s, &mut buf), Poll::Ready(Ok(()))));
+            assert_eq!(buf.filled(), concat(&p).as_slice());
+
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn chunks_split_across_reads() {
+        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
+            for piece in [1usize, 2, 7, 1000, 16385] {
+                let p = payloads();
+                let refs: Vec<&[u8]> = p.iter().map(|v| v.as_slice()).collect();
+                let wire = encode(sec, &refs);
+                let steps = wire
+                    .chunks(piece)
+                    .flat_map(|c| [Step::Data(c.to_vec()), Step::Pending])
+                    .collect();
+                let mut s = body_stream(Scripted::new(steps), cipher(sec), None);
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).await.unwrap();
+                assert_eq!(out, concat(&p), "piece size {piece}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn small_caller_buffer() {
+        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
+            let p = payloads();
+            let refs: Vec<&[u8]> = p.iter().map(|v| v.as_slice()).collect();
+            let wire = encode(sec, &refs);
+            let mut s = body_stream(
+                Scripted::new(vec![Step::Data(wire)]),
+                cipher(sec),
+                None,
+            );
+            let mut out = Vec::new();
+            let mut small = [0u8; 10];
+            loop {
+                let n = s.read(&mut small).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                assert!(n <= small.len());
+                out.extend_from_slice(&small[..n]);
+            }
+            assert_eq!(out, concat(&p));
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_mid_chunk_is_error() {
+        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
+            for cut in [1usize, 2, 10] {
+                let mut wire = encode(sec, &[b"first", b"second chunk"]);
+                wire.truncate(wire.len() - cut);
+                let mut s = body_stream(
+                    Scripted::new(vec![Step::Data(wire)]),
+                    cipher(sec),
+                    None,
+                );
+                let mut storage = [0u8; 64];
+                let n = s.read(&mut storage).await.unwrap();
+                assert_eq!(&storage[..n], b"first");
+                let err = s.read(&mut storage).await.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+            }
+        }
+        // a lone partial length prefix is also mid-chunk
+        let mut s = body_stream(
+            Scripted::new(vec![Step::Data(vec![0])]),
+            cipher(Sec::Aes),
+            None,
+        );
+        let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn clean_eof_and_end_marker() {
+        // EOF at a chunk boundary
+        let wire = encode(Sec::Aes, &[b"abc"]);
+        let mut s = body_stream(
+            Scripted::new(vec![Step::Data(wire)]),
+            cipher(Sec::Aes),
+            None,
+        );
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"abc");
+
+        // empty chunk ends the stream even if more bytes follow
+        let wire = encode(Sec::ChaCha, &[b"abc", b"", b"ignored"]);
+        let mut s = body_stream(
+            Scripted::new(vec![Step::Data(wire)]),
+            cipher(Sec::ChaCha),
+            None,
+        );
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"abc");
+    }
+
+    #[test]
+    fn returns_produced_data_when_inner_pending() {
+        let wire = encode(Sec::Aes, &[b"hello", b"world"]);
+        let (a, b) = wire.split_at(wire.len() - 4);
+        let mut s = body_stream(
+            Scripted::new(vec![
+                Step::Data(a.to_vec()),
+                Step::Pending,
+                Step::Data(b.to_vec()),
+            ]),
+            cipher(Sec::Aes),
+            None,
+        );
+        let mut storage = [0u8; 64];
+        let mut buf = ReadBuf::new(&mut storage);
+        assert!(matches!(poll_once(&mut s, &mut buf), Poll::Ready(Ok(()))));
+        assert_eq!(buf.filled(), b"hello");
+
+        let mut buf = ReadBuf::new(&mut storage);
+        assert!(matches!(poll_once(&mut s, &mut buf), Poll::Ready(Ok(()))));
+        assert_eq!(buf.filled(), b"world");
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_chunks_after_delivering_good_ones() {
+        let mut wire = encode(Sec::Aes, &[b"good", b"tampered"]);
+        let last = wire.len() - 1;
+        wire[last] ^= 0x80;
+        let mut s = body_stream(
+            Scripted::new(vec![Step::Data(wire)]),
+            cipher(Sec::Aes),
+            None,
+        );
+        let mut storage = [0u8; 64];
+        let n = s.read(&mut storage).await.unwrap();
+        assert_eq!(&storage[..n], b"good");
+        let err = s.read(&mut storage).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // length smaller than the tag
+        let mut s = body_stream(
+            Scripted::new(vec![Step::Data(vec![0, 15])]),
+            cipher(Sec::Aes),
+            None,
+        );
+        let err = s.read(&mut storage).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // length larger than allowed
+        let len = (MAX_CHUNK_SIZE as u16 + 1).to_be_bytes();
+        let mut s = body_stream(
+            Scripted::new(vec![Step::Data(len.to_vec())]),
+            cipher(Sec::Aes),
+            None,
+        );
+        let err = s.read(&mut storage).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn write_then_read_round_trip() {
+        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
+            let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7) as u8).collect();
+            let mut w = body_stream(Scripted::new(vec![]), None, cipher(sec));
+            w.write_all(&data).await.unwrap();
+            let wire = std::mem::take(&mut w.get_mut().written);
+
+            // the written chunks match the reference encoder
+            let refs: Vec<&[u8]> = data
+                .chunks(
+                    CHUNK_SIZE
+                        - 2
+                        - match sec {
+                            Sec::None => 0,
+                            _ => 16,
+                        },
+                )
+                .collect();
+            assert_eq!(wire, encode(sec, &refs));
+
+            let mut r = body_stream(
+                Scripted::new(vec![Step::Data(wire)]),
+                cipher(sec),
+                None,
+            );
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, data);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_domain_longer_than_255_bytes() {
+        let id = super::super::user::new_id(&uuid::Uuid::nil());
+        for (len, ok) in [(255usize, true), (256, false)] {
+            let dst = SocksAddr::Domain("a".repeat(len), 443);
+            for aead in [true, false] {
+                let mut inner = Scripted::new(vec![]);
+                let res = handshake(
+                    &mut inner,
+                    &id,
+                    &dst,
+                    &SECURITY_AES_128_GCM,
+                    aead,
+                    false,
+                )
+                .await;
+                if ok {
+                    res.unwrap();
+                    assert!(!inner.written.is_empty());
+                } else {
+                    let err = res.err().unwrap();
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                    assert!(inner.written.is_empty());
+                }
+            }
+        }
+    }
+
+    const RESP_KEY: [u8; 16] = [3u8; 16];
+    const RESP_IV: [u8; 16] = [4u8; 16];
+
+    pub(in super::super) fn resp_header(aead: bool, resp_v: u8) -> Vec<u8> {
+        let plain = [resp_v, 0, 0, 0];
+        if !aead {
+            let mut h = plain.to_vec();
+            crypto::aes_cfb_encrypt(&RESP_KEY, &RESP_IV, &mut h).unwrap();
+            return h;
+        }
+        let k = |salt| kdf::vmess_kdf_1_one_shot(&RESP_KEY, salt);
+        let iv = |salt| kdf::vmess_kdf_1_one_shot(&RESP_IV, salt);
+        let mut out = crypto::aes_gcm_encrypt(
+            &k(KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_KEY)[..16],
+            &iv(KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV)[..12],
+            &(plain.len() as u16).to_be_bytes(),
+            None,
+        )
+        .unwrap();
+        out.extend(
+            crypto::aes_gcm_encrypt(
+                &k(KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY)[..16],
+                &iv(KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV)[..12],
+                &plain,
+                None,
+            )
+            .unwrap(),
+        );
+        out
+    }
+
+    /// Expects a response header with `resp_v` 42 first.
+    pub(in super::super) fn header_codec(aead: bool) -> VmessCodec {
+        VmessCodec {
+            read_cipher: cipher(Sec::Aes),
+            write_cipher: None,
+            phase: if aead {
+                ReadPhase::AeadHeader
+            } else {
+                ReadPhase::LegacyHeader
+            },
+            resp_body_key: RESP_KEY.to_vec(),
+            resp_body_iv: RESP_IV.to_vec(),
+            resp_v: 42,
+        }
+    }
+
+    fn header_stream(
+        inner: Scripted,
+        aead: bool,
+    ) -> ChunkedStream<Scripted, VmessCodec> {
+        ChunkedStream::new(inner, header_codec(aead))
+    }
+
+    #[tokio::test]
+    async fn response_header_then_body_split_anywhere() {
+        for aead in [true, false] {
+            let mut wire = resp_header(aead, 42);
+            wire.extend(encode(Sec::Aes, &[b"hello", b"world"]));
+            for cut in 1..wire.len() {
+                let inner = Scripted::new(vec![
+                    Step::Data(wire[..cut].to_vec()),
+                    Step::Pending,
+                    Step::Data(wire[cut..].to_vec()),
+                ]);
+                let mut s = header_stream(inner, aead);
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).await.unwrap();
+                assert_eq!(out, b"helloworld", "aead {aead} cut {cut}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_before_response_header_is_error() {
+        for aead in [true, false] {
+            let mut s = header_stream(Scripted::new(vec![]), aead);
+            let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_header_mismatch_is_rejected() {
+        for aead in [true, false] {
+            let wire = resp_header(aead, 7);
+            let mut s = header_stream(Scripted::new(vec![Step::Data(wire)]), aead);
+            let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
 }

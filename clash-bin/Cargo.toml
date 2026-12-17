@@ -7,47 +7,55 @@ homepage = { workspace = true }
 authors = { workspace = true }
 
 [features]
-default = ["standard", "aws-lc-rs", "dashboard"]
-standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale", "clash-lib/zero_copy", "tproxy", "tun", "redir"]
+default = ["standard", "dashboard"]
+standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale", "clash-lib/zero_copy", "tproxy", "tun", "redir", "mcp"]
 
-plus = ["standard", "onion"]
+plus = ["standard", "onion", "plugin"]
 perf = ["plus", "jemallocator"]
 
-android = ["shadowsocks", "tuic", "aws-lc-rs", "wireguard", "clash-lib/zero_copy", "tproxy"] # Android build failed with libc
-bsd = ["shadowsocks", "tuic", "ring", "clash-lib/zero_copy", "tun"]  # enable tun via FIB multi-table routing
+android = ["shadowsocks", "tuic", "wireguard", "clash-lib/zero_copy", "tproxy"]
+bsd = ["shadowsocks", "tuic", "clash-lib/zero_copy", "tun"]  # enable tun via FIB multi-table routing
 
 shadowsocks = ["clash-lib/shadowsocks"]
 ssh = ["clash-lib/ssh"]
 tuic = ["clash-lib/tuic"]
+naive = ["clash-lib/naive"]
+naive-dynamic = ["naive", "clash-lib/naive-dynamic"]
+naive-static = ["naive", "clash-lib/naive-static"]
+naive-download = ["naive", "clash-lib/naive-download"]
 onion = ["clash-lib/onion"]
 shadowquic = ["clash-lib/shadowquic"]
 wireguard = ["clash-lib/wireguard"]
 tailscale = ["clash-lib/tailscale"]
+plugin = ["clash-lib/plugin"]
 tproxy = ["clash-lib/tproxy"]
 redir = ["clash-lib/redir"]
 tun = ["clash-lib/tun"]
 
 bench = ["clash-lib/bench"]
 dashboard = ["clash-lib/dashboard"]
+mcp = ["clash-lib/mcp"]
 dhat-heap = ["dep:dhat"]
 telemetry = ["clash-lib/telemetry"]
 jemallocator = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 
-aws-lc-rs = ["dep:aws-lc-rs", "clash-lib/aws-lc-rs"]
-ring = ["clash-lib/ring"]
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 
 clash-lib = { path = "../clash-lib", default-features = false }
 
 dhat = { version = "0.3", optional = true }
-tikv-jemallocator = { version = "0.7", optional = true }
-tikv-jemalloc-ctl = { version = "0.7", optional = true }
 
 sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 human-panic = "2.0"
+ctrlc = { version = "3", features = ["termination"] }
+tracing = "0.1"
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemalloc-ctl = { version = "0.7", optional = true }
 
-aws-lc-rs = { version = "1.16", optional = true, default-features = false }
+[dev-dependencies]
+tempfile = "3"

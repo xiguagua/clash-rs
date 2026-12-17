@@ -116,7 +116,6 @@ impl TryFrom<&OutboundSsh> for Handler {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
                 connector: s.common_opts.connect_via.clone(),
-                ..Default::default()
             },
             server: s.common_opts.server.to_owned(),
             username: s.username.clone(),

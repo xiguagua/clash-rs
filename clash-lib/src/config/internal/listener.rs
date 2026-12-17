@@ -1,4 +1,6 @@
-use crate::common::utils::default_bool_true;
+use crate::common::{
+    http::HttpHeaders, socket_mark::SocketMark, utils::default_bool_true,
+};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::collections::HashMap;
@@ -60,6 +62,8 @@ pub enum InboundOpts {
         common_opts: CommonInboundOpts,
         network: Vec<String>,
         target: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proxy: Option<String>,
     },
     #[cfg(feature = "shadowsocks")]
     #[serde(alias = "shadowsocks")]
@@ -175,13 +179,15 @@ impl PartialEq for InboundOpts {
                     common_opts: a,
                     network: na,
                     target: ta,
+                    proxy: pa,
                 },
                 InboundOpts::Tunnel {
                     common_opts: b,
                     network: nb,
                     target: tb,
+                    proxy: pb,
                 },
-            ) => a == b && na == nb && ta == tb,
+            ) => a == b && na == nb && ta == tb && pa == pb,
             #[cfg(feature = "shadowsocks")]
             (
                 InboundOpts::Shadowsocks {
@@ -269,10 +275,12 @@ impl std::hash::Hash for InboundOpts {
                 common_opts,
                 network,
                 target,
+                proxy,
             } => {
                 common_opts.hash(state);
                 network.hash(state);
                 target.hash(state);
+                proxy.hash(state);
             }
             #[cfg(feature = "shadowsocks")]
             InboundOpts::Shadowsocks {
@@ -401,6 +409,20 @@ pub struct InboundHttpProvider {
     pub url: String,
     pub interval: Option<u64>,
     pub path: Option<String>,
+    /// Extra HTTP request headers sent when fetching `url`. Each name maps
+    /// to a list of values (a single string is also accepted). A
+    /// `User-Agent` set here replaces the default `clash-rs/<version>`.
+    #[serde(default, skip_serializing_if = "HttpHeaders::is_empty")]
+    pub header: HttpHeaders,
+}
+
+impl InboundHttpProvider {
+    pub(crate) fn cache_path(&mut self) -> &mut String {
+        self.path.get_or_insert_with(|| {
+            let hash = crate::common::utils::md5_str(self.url.as_bytes());
+            format!("inbound_providers/{hash}.yaml")
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -438,9 +460,9 @@ impl TryFrom<HashMap<String, Value>> for InboundProviderDef {
 pub struct CommonInboundOpts {
     pub name: String,
     pub listen: BindAddress,
-    #[serde(default)]
-    pub allow_lan: bool,
+    /// Unset follows the top-level `allow-lan`.
+    pub allow_lan: Option<bool>,
     pub port: u16,
     /// Linux routing mark
-    pub fw_mark: Option<u32>,
+    pub fw_mark: Option<SocketMark>,
 }

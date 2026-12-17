@@ -15,24 +15,32 @@ pub use system::SystemResolver;
 
 use super::{Config, ThreadSafeDNSResolver};
 use crate::{
-    app::profile::ThreadSafeCacheFile,
+    app::{net::SharedOutboundInterface, profile::ThreadSafeCacheFile},
     dns::{RuleDispatch, filters::PendingMmdb},
     print_and_exit,
     proxy::utils::OutboundHandlerRegistry,
 };
 
-pub async fn new(
+pub(crate) async fn new(
     cfg: Config,
     store: Option<ThreadSafeCacheFile>,
     mmdb: Option<PendingMmdb>,
     outbounds: OutboundHandlerRegistry,
     rule_dispatch: Option<Arc<RuleDispatch>>,
+    interface: Option<SharedOutboundInterface>,
 ) -> ThreadSafeDNSResolver {
     if cfg.enable {
         match store {
             Some(store) => Arc::new(
-                EnhancedResolver::new(cfg, store, mmdb, outbounds, rule_dispatch)
-                    .await,
+                EnhancedResolver::new(
+                    cfg,
+                    store,
+                    mmdb,
+                    outbounds,
+                    rule_dispatch,
+                    interface,
+                )
+                .await,
             ),
             _ => print_and_exit!("enhanced resolver requires cache store"),
         }

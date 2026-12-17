@@ -1,4 +1,4 @@
-use crate::{Error, common::mmdb::DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL};
+use crate::{Error, app::mmdb::DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -10,10 +10,11 @@ use tracing::debug;
 use crate::{
     Config,
     app::{
-        dns::{self, ClashResolver, PendingMmdb, SystemResolver},
-        profile,
+        dns,
+        dns::{ClashResolver, PendingMmdb, SystemResolver},
+        http_client::HttpClient,
+        mmdb, profile,
     },
-    common::{http::new_http_client, mmdb},
 };
 
 pub fn root_dir() -> PathBuf {
@@ -42,7 +43,7 @@ pub async fn build_dns_resolver() -> anyhow::Result<Arc<dyn ClashResolver>> {
     let system_resolver = Arc::new(
         SystemResolver::new(false).map_err(|x| Error::DNSError(x.to_string()))?,
     );
-    let client = new_http_client(system_resolver, None)
+    let client = HttpClient::new(system_resolver, None, None)
         .map_err(|x| Error::DNSError(x.to_string()))?;
 
     let mmdb: Arc<dyn mmdb::MmdbLookupTrait + Send + Sync> = Arc::new(
@@ -71,6 +72,7 @@ pub async fn build_dns_resolver() -> anyhow::Result<Arc<dyn ClashResolver>> {
             cache_store,
             Some(pending_mmdb),
             Arc::new(RwLock::new(HashMap::new())),
+            None,
             None,
         )
         .await,

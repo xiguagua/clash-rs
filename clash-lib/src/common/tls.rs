@@ -1,11 +1,13 @@
 use rustls::{
-    RootCertStore,
-    client::{WebPkiServerVerifier, danger::ServerCertVerifier},
+    ClientConfig, RootCertStore,
+    client::{WantsClientCert, WebPkiServerVerifier, danger::ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
 use tracing::warn;
 
 use std::sync::{Arc, LazyLock};
+
+use super::tls_fingerprint::ClientFingerprint;
 
 pub static GLOBAL_ROOT_STORE: LazyLock<Arc<RootCertStore>> =
     LazyLock::new(global_root_store);
@@ -13,6 +15,18 @@ pub static GLOBAL_ROOT_STORE: LazyLock<Arc<RootCertStore>> =
 fn global_root_store() -> Arc<RootCertStore> {
     let root_store = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
     Arc::new(root_store)
+}
+
+pub(crate) fn is_inline_pem(value: &str) -> bool {
+    value.contains("-----BEGIN")
+}
+
+pub(crate) fn read_pem(value: &str) -> std::io::Result<String> {
+    if is_inline_pem(value) {
+        Ok(value.to_owned())
+    } else {
+        std::fs::read_to_string(value)
+    }
 }
 
 /// Load a PEM certificate chain and private key from either inline PEM strings
@@ -26,27 +40,19 @@ pub fn load_cert_and_key(
     cert: &str,
     key: &str,
 ) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let cert_pem = if cert.contains("-----BEGIN") {
-        cert.to_owned()
-    } else {
-        std::fs::read_to_string(cert).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("failed to read certificate '{cert}': {e}"),
-            )
-        })?
-    };
+    let cert_pem = read_pem(cert).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("failed to read certificate '{cert}': {e}"),
+        )
+    })?;
 
-    let key_pem = if key.contains("-----BEGIN") {
-        key.to_owned()
-    } else {
-        std::fs::read_to_string(key).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("failed to read private key '{key}': {e}"),
-            )
-        })?
-    };
+    let key_pem = read_pem(key).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("failed to read private key '{key}': {e}"),
+        )
+    })?;
 
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut cert_pem.as_bytes())
@@ -132,30 +138,53 @@ pub fn build_tls_client_config(
     verifier: Arc<dyn ServerCertVerifier>,
     tls_cert: Option<&str>,
     tls_key: Option<&str>,
-) -> std::io::Result<rustls::ClientConfig> {
-    match (tls_cert, tls_key) {
+    fingerprint: Option<ClientFingerprint>,
+) -> std::io::Result<ClientConfig> {
+    let builder = client_config_builder(verifier, fingerprint)?;
+
+    let mut config = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
             let (certs, private_key) = load_cert_and_key(cert, key)?;
-            rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
+            builder
                 .with_client_auth_cert(certs, private_key)
                 .map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("invalid mTLS client cert/key: {e}"),
                     )
-                })
+                })?
         }
-        (None, None) => Ok(rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "tls-cert and tls-key must both be set or both omitted",
-        )),
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "tls-cert and tls-key must both be set or both omitted",
+            ));
+        }
+    };
+
+    if let Some(fingerprint) = fingerprint {
+        fingerprint.apply(&mut config);
     }
+    Ok(config)
+}
+
+/// Start a client config. Call [`ClientFingerprint::apply`] on the result.
+pub fn client_config_builder(
+    verifier: Arc<dyn ServerCertVerifier>,
+    fingerprint: Option<ClientFingerprint>,
+) -> std::io::Result<rustls::ConfigBuilder<ClientConfig, WantsClientCert>> {
+    let builder = match fingerprint {
+        Some(fingerprint) => {
+            ClientConfig::builder_with_provider(fingerprint.crypto_provider()?)
+                .with_safe_default_protocol_versions()
+                .map_err(std::io::Error::other)?
+        }
+        None => ClientConfig::builder(),
+    };
+    Ok(builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier))
 }
 
 #[derive(Debug)]
@@ -167,9 +196,13 @@ pub struct DefaultTlsVerifier {
 
 impl DefaultTlsVerifier {
     pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
+        let fingerprint = fingerprint
+            .filter(|x| !x.is_empty())
+            .map(|x| x.trim().replace(':', "").to_ascii_lowercase());
         Self {
+            // A pin is worthless unless the server proves it has the key.
+            skip: skip && fingerprint.is_none(),
             fingerprint,
-            skip,
             pki: WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
                 .build()
                 .unwrap(),
@@ -194,6 +227,8 @@ impl ServerCertVerifier for DefaultTlsVerifier {
                     "cert hash mismatch: found: {cert_hex}\nexcept: {fingerprint}"
                 )));
             }
+            // The pin identifies the server, which may be self-signed.
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
 
         if self.skip {
@@ -298,5 +333,108 @@ impl ServerCertVerifier for NoHostnameTlsVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_certificate_needs_no_trusted_issuer() {
+        crate::setup_default_crypto_provider();
+        let cert = rustls::pki_types::CertificateDer::from(b"self-signed".to_vec());
+        let digest = crate::common::utils::sha256(&cert);
+        let colons = digest
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let verify = |fingerprint: String| {
+            DefaultTlsVerifier::new(Some(fingerprint), false).verify_server_cert(
+                &cert,
+                &[],
+                &"example.com".try_into().unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+        };
+        assert!(verify(colons).is_ok());
+        assert!(verify(crate::common::utils::encode_hex(&digest)).is_ok());
+        assert!(verify("00".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn pinned_server_must_hold_the_private_key() {
+        use rustls::{pki_types::PrivateKeyDer, sign::CertifiedKey};
+
+        #[derive(Debug)]
+        struct Resolver(Arc<CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Resolver {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+
+        crate::setup_default_crypto_provider();
+        let new_cert = || {
+            rcgen::generate_simple_self_signed(["example.com".to_owned()]).unwrap()
+        };
+        let (pinned, other) = (new_cert(), new_cert());
+        let der = pinned.cert.der().clone();
+        let pin =
+            crate::common::utils::encode_hex(&crate::common::utils::sha256(&der));
+
+        let handshake = |key: Vec<u8>, pin: &str, skip: bool| {
+            let key = PrivateKeyDer::try_from(key).unwrap();
+            let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+            let key = provider.key_provider.load_private_key(key).unwrap();
+            let server = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(Resolver(Arc::new(
+                    CertifiedKey::new(vec![der.clone()], key),
+                ))));
+            let client = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(DefaultTlsVerifier::new(
+                    Some(pin.to_owned()),
+                    skip,
+                )))
+                .with_no_client_auth();
+            let mut server =
+                rustls::ServerConnection::new(Arc::new(server)).unwrap();
+            let mut client = rustls::ClientConnection::new(
+                Arc::new(client),
+                "example.com".try_into().unwrap(),
+            )
+            .unwrap();
+            while client.is_handshaking() {
+                let mut buf = Vec::new();
+                client.write_tls(&mut buf).unwrap();
+                server.read_tls(&mut buf.as_slice()).unwrap();
+                server.process_new_packets().unwrap();
+                let mut buf = Vec::new();
+                server.write_tls(&mut buf).unwrap();
+                client.read_tls(&mut buf.as_slice()).unwrap();
+                client.process_new_packets()?;
+            }
+            Ok::<_, rustls::Error>(())
+        };
+        let (key, other_key) = (
+            pinned.signing_key.serialize_der(),
+            other.signing_key.serialize_der(),
+        );
+        for skip in [false, true] {
+            handshake(key.clone(), &pin, skip).unwrap();
+            assert!(handshake(other_key.clone(), &pin, skip).is_err());
+        }
+        // A malformed pin never matches; an empty one is no pin.
+        assert!(handshake(key.clone(), ":", true).is_err());
+        assert!(handshake(key.clone(), " ", true).is_err());
+        handshake(key.clone(), "", true).unwrap();
+        assert!(handshake(key, "", false).is_err());
     }
 }
